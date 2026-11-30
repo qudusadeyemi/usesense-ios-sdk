@@ -92,6 +92,22 @@ enum DoorPhotoCapture {
         }
     }
 
+    /// What the camera's accuracy line says, in kinds VoiceOver is told
+    /// about: a new number of metres is not a new kind.
+    enum AccuracyKind: Equatable {
+        case finding, found, approximate, off, notConfirmed
+    }
+
+    static func accuracyKind(_ update: LocationFixer.Update?) -> AccuracyKind {
+        guard let update else { return .finding }
+        switch update.state {
+        case .ready: return update.approximate ? .approximate : .found
+        case .acquiring, .idle, .awaitingPermission: return .finding
+        case .denied: return .off
+        case .unavailable, .unconfirmed: return .notConfirmed
+        }
+    }
+
     /// When the shutter fired, from the camera's EXIF (`DateTimeOriginal`,
     /// with its sub-seconds and offset when given), else `fallback`. The
     /// camera's review step ("Use Photo") can come well after the shutter,

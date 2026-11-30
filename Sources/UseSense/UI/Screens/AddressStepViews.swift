@@ -82,7 +82,7 @@ final class DoorPhotoModel: ObservableObject {
     /// Set when no photo can be taken (contract `camera_error`).
     @Published var cameraError: DoorPhotoCapture.CameraError?
 
-    var announce: (String) -> Void = { UIAccessibility.post(notification: .announcement, argument: $0) }
+    var announce: @MainActor (String) -> Void = { AccessibilityAnnouncer.announce($0) }
 
     init(spec: DoorPhotoCaptureSpec) {
         self.spec = spec
@@ -236,6 +236,7 @@ final class DoorCameraOverlay: UIView {
         accuracy.font = .preferredFont(forTextStyle: .subheadline)
         guidance.text = DoorPhotoCapture.guidance
         accuracy.text = DoorPhotoCapture.accuracyText(nil)
+        accuracy.accessibilityTraits.insert(.updatesFrequently)
         addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 60),
@@ -247,10 +248,23 @@ final class DoorCameraOverlay: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func setAccuracy(_ text: String) {
-        guard accuracy.text != text else { return }
-        accuracy.text = text
-        UIAccessibility.post(notification: .announcement, argument: text)
+    /// Where VoiceOver announcements go. The announcer in the app.
+    var announce: (String) -> Void = { AccessibilityAnnouncer.announce($0) }
+    private var announcedKind: DoorPhotoCapture.AccuracyKind = DoorPhotoCapture.accuracyKind(nil)
+
+    /// Shows the reading under the guidance. The label follows every
+    /// change; VoiceOver hears only a change of kind (found, approximate,
+    /// off...), never each metre of accuracy, which would talk over the
+    /// camera the whole time it is open.
+    func setAccuracy(_ update: LocationFixer.Update?) {
+        let text = DoorPhotoCapture.accuracyText(update)
+        if accuracy.text != text { accuracy.text = text }
+        let kind = DoorPhotoCapture.accuracyKind(update)
+        guard kind != announcedKind else { return }
+        announcedKind = kind
+        announce(text)
     }
+
+    var accuracyText: String? { accuracy.text }
 }
 #endif

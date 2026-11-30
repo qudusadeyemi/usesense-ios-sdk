@@ -26,8 +26,10 @@ final class AddressCaptureModel: ObservableObject {
         var recordConsent: () async -> Void
         var submit: ([String: Any]) -> Void
         var cancel: () -> Void
-        var announce: (String) -> Void = { UIAccessibility.post(notification: .announcement, argument: $0) }
-        var screenChanged: () -> Void = { UIAccessibility.post(notification: .screenChanged, argument: nil) }
+        /// Main-actor closures: VoiceOver is posted to from the main thread
+        /// only, through the announcer, whoever calls these.
+        var announce: @MainActor (String) -> Void = { AccessibilityAnnouncer.announce($0) }
+        var screenChanged: @MainActor () -> Void = { AccessibilityAnnouncer.post(.screenChanged, argument: nil) }
     }
 
     let spec: AddressCaptureSpec

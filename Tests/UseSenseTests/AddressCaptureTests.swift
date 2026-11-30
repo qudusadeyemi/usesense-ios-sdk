@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import UseSenseSDK
 
 /// The `address` capture kind (address_capture_v1): decoding, the country
@@ -448,5 +449,50 @@ final class AddressReferenceClientTests: XCTestCase {
         let body = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: String]
         XCTAssertEqual(body?["purpose"], "address.claim")
         XCTAssertEqual(body?["screen_id"], "ios/address/claim-intro")
+    }
+}
+
+/// I10: VoiceOver posts from the address step reach UIAccessibility on the
+/// main thread only, whoever triggers them.
+@MainActor
+final class AccessibilityAnnouncerTests: XCTestCase {
+    private var original: ((UIAccessibility.Notification, Any?) -> Void)!
+
+    override func setUp() {
+        super.setUp()
+        original = AccessibilityAnnouncer.sink
+    }
+
+    override func tearDown() {
+        AccessibilityAnnouncer.sink = original
+        super.tearDown()
+    }
+
+    func test_theAddressStepsDefaultAnnouncementsGoThroughTheAnnouncer() {
+        var posted: [String] = []
+        var screenChanges = 0
+        AccessibilityAnnouncer.sink = { notification, argument in
+            if notification == .announcement, let text = argument as? String { posted.append(text) }
+            if notification == .screenChanged { screenChanges += 1 }
+        }
+        let deps = AddressCaptureModel.Dependencies(
+            loadProfile: { _ in throw URLError(.cancelled) },
+            loadRegions: { _, _, _ in throw URLError(.cancelled) },
+            recordConsent: {}, submit: { _ in }, cancel: {}
+        )
+        deps.announce("Hello")
+        deps.screenChanged()
+        XCTAssertEqual(posted, ["Hello"])
+        XCTAssertEqual(screenChanges, 1)
+    }
+
+    func test_aPostFromAnotherThreadLandsOnTheMainThread() {
+        let landed = expectation(description: "posted")
+        AccessibilityAnnouncer.sink = { _, _ in
+            XCTAssertTrue(Thread.isMainThread)
+            landed.fulfill()
+        }
+        DispatchQueue.global().async { AccessibilityAnnouncer.announce("From the background") }
+        wait(for: [landed], timeout: 2)
     }
 }

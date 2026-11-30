@@ -969,7 +969,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         doorCollector?.cancel()
         let display = LocationBurstCollector()
         doorCollector = display
-        display.onUpdate = { [weak overlay] update in overlay?.setAccuracy(DoorPhotoCapture.accuracyText(update)) }
+        display.onUpdate = { [weak overlay] update in overlay?.setAccuracy(update) }
         display.start(timeoutMs: DoorPhotoCapture.cameraBurstMs, accuracyTargetM: nil)
         #endif
 

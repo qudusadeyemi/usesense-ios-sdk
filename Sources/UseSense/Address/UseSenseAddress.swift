@@ -360,7 +360,7 @@ final class AddressProgressModel: ObservableObject {
     }
 
     private func announce(_ text: String) {
-        UIAccessibility.post(notification: .announcement, argument: text)
+        AccessibilityAnnouncer.announce(text)
     }
 
     func load() async {

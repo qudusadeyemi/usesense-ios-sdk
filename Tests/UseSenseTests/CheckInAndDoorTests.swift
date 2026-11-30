@@ -372,6 +372,25 @@ final class DoorPhotoCaptureTests: XCTestCase {
         XCTAssertEqual(AddressConsent.doorCapture.textVersion, "ios-door-capture-2")
     }
 
+    /// I9: the camera overlay tells VoiceOver when the kind of reading
+    /// changes, not every time the accuracy moves by a metre.
+    @MainActor func test_theCameraOverlayAnnouncesAChangeOfKind_notEveryMetre() {
+        let overlay = DoorCameraOverlay(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        var heard: [String] = []
+        overlay.announce = { heard.append($0) }
+        func ready(_ m: Double, approximate: Bool = false) -> LocationFixer.Update {
+            LocationFixer.Update(fix: LocationFix(latitude: 6.64, longitude: 3.37, accuracyM: m, attested: false, simulated: false),
+                                 state: .ready, approximate: approximate)
+        }
+        overlay.setAccuracy(LocationFixer.Update(fix: nil, state: .acquiring, approximate: false))
+        overlay.setAccuracy(ready(30))
+        overlay.setAccuracy(ready(22))
+        overlay.setAccuracy(ready(14))
+        XCTAssertEqual(overlay.accuracyText, "Location accurate to about 14 m", "the label still follows every change")
+        overlay.setAccuracy(LocationFixer.Update(fix: nil, state: .denied, approximate: false))
+        XCTAssertEqual(heard, ["Location accurate to about 30 m", "Location is off. The photo will be sent without it."])
+    }
+
     func test_noPhotoPossible_sendsCameraErrorWithEmptyPhotos() throws {
         for error in [DoorPhotoCapture.CameraError.denied, .unavailable] {
             let inputs = DoorPhotoCapture.buildInputs([], cameraError: error)
