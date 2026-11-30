@@ -14,19 +14,11 @@ Native iOS SDK for human presence verification. Verify real humans, detect deepf
 
 | Key | When it is needed |
 |---|---|
-| `NSCameraUsageDescription` | Always. Face and document capture. |
-| `NSLocationWhenInUseUsageDescription` | Only if your Flow contains an address step. |
+| `NSCameraUsageDescription` | Always. Face and document capture, and the optional photo of the building on a location step. |
+| `NSLocationWhenInUseUsageDescription` | To use location steps in a Flow. See below before you leave it out. |
 
-`NSLocationWhenInUseUsageDescription` is **not optional if you use address
-capture**: iOS terminates the app the moment location authorization is
-requested without it. Write it for the person reading it, naming address
-verification rather than the SDK, for example:
-
-> "Confirms the address you gave us, so we can verify your account."
-
-The SDK requests **when in use** only. It never asks for background or always
-authorization, and an address step that cannot get a position still completes
-using the address details the subject typed.
+See [Location steps](#location-steps) for what the location key does and what
+to write in it.
 
 ## Installation
 
@@ -327,6 +319,61 @@ The client result is for your UI only. Decide on your server, from the `flow_run
 | `.captureTimeout`, `.uploadTimeout`, `.runTimeout` | The capture, its upload, or the run did not finish in time; retry. |
 | `.unsupportedAction` | The Flow uses a step this SDK version cannot show; upgrade the SDK. |
 | `.cancelled`, `.invalidInput`, `.unknown` | `.invalidInput` is shown inline by the runner; treat the rest as a failed attempt. |
+
+### Location steps
+
+A Flow can ask where the person is right now (a location step). The SDK then
+shows a short form, takes one location burst while the person fills it in, and
+sends the best position it got with its real accuracy.
+
+**What your app must add.** One Info.plist key:
+
+```xml
+<key>NSLocationWhenInUseUsageDescription</key>
+<string>Confirms you are at the address you gave, so we can verify it.</string>
+```
+
+Write it for the person reading it, and name address verification. Nothing
+else is needed: no background mode, no `NSLocationAlwaysAndWhenInUseUsageDescription`,
+no `NSLocationTemporaryUsageDescriptionDictionary`, no extra dependency.
+
+- **The key switches the feature on.** The SDK tells the server it can take a
+  location (capability `location_v1`) only when the key is present. Without it
+  the server does not send a location step to this app, and the SDK never asks
+  iOS for location.
+- **App Store review.** From this version the SDK links CoreLocation. App Store
+  Connect can flag a build that references location APIs without the key
+  (ITMS-90683), whether or not your Flows use a location step. Adding the key
+  avoids that.
+- **When in use only.** The SDK calls `requestWhenInUseAuthorization` and
+  nothing else. It never asks for Always or background location, and it does
+  not ask for temporary full accuracy.
+- **The prompt appears on the location step**, the first time only. If you
+  want your own explanation screen first, request when-in-use permission
+  yourself before you start the Flow; the SDK does not prompt again.
+
+**A location step never fails the Flow.** Whatever happens, the form is
+submitted and the run moves on:
+
+| Situation | What the SDK does |
+|---|---|
+| Permission granted | Takes up to five readings within the time the server allows (20 seconds by default), stops early once the accuracy the step asked for is reached, and sends the most accurate one. |
+| Approximate location only | Sends the approximate position with its real (wide) accuracy. |
+| Denied, or restricted by parental controls or a device policy | Does not ask again. Sends the typed details only. |
+| Location Services off, no reading in time, or only unusable readings | Sends the typed details only. |
+| iOS reports a simulated location | Sends the position, marked as not attested. |
+
+Readings older than 60 seconds are ignored, so a stale cached position is not
+sent as "here now".
+
+**Privacy.** The SDK's `PrivacyInfo.xcprivacy` declares precise and coarse
+location, linked to the user, not used for tracking, for app functionality.
+If your Flows use a location step, add location to your app's App Store
+privacy answers.
+
+**Wording.** The location screen reads `FlowCopy.location` (`title`,
+`subtitle`, `frontageLabel`, `frontageHint`, `frontageDone`,
+`frontageFailed`), the same keys as the web SDK.
 
 ## White-labeling (Appearance & Copy)
 
@@ -680,10 +727,14 @@ UseSenseView(
 
 <key>NSMotionUsageDescription</key>
 <string>Sense uses motion data to improve verification accuracy.</string>
+
+<key>NSLocationWhenInUseUsageDescription</key>
+<string>Confirms you are at the address you gave, so we can verify it.</string>
 ```
 
 **Notes:**
 - `NSCameraUsageDescription` is always required.
+- `NSLocationWhenInUseUsageDescription` is needed for Flows with a location step. See [Location steps](#location-steps).
 - `NSMicrophoneUsageDescription` is only required if `audioEnabled` is set to `.always` or `.riskBased` (default). If you set `audioEnabled: .never`, you can omit it.
 - `NSMotionUsageDescription` is optional but recommended. Motion data improves DeepSense channel integrity scoring. The SDK functions without it.
 
