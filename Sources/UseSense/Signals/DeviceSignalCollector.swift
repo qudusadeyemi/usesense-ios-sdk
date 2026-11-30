@@ -184,8 +184,9 @@ final class DeviceSignalCollector: @unchecked Sendable {
         signals["camera_permission_granted"] = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
         signals["microphone_permission_granted"] = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
 
-        // Uptime
-        signals["uptime_ms"] = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        // No `uptime_ms`: the time since boot (or anything derived from it)
+        // may not leave the device under Apple's System Boot Time rules
+        // (35F9.1). The server treats it as optional.
 
         // Sensor data
         lock.lock()

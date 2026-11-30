@@ -230,7 +230,9 @@ final class EvidenceTests: XCTestCase {
             XCTAssertNil(f["blendshapes"])
             XCTAssertEqual(f["poseNormalizationMethod"] as? String, "mediapipe_zyx_v2")
         }
-        XCTAssertEqual(frames[0]["timestamp"] as? Int64, 98_765_000)
+        // The legacy package also sends the capture clock: the camera PTS
+        // (98_765_000 here) is seconds since boot and may not leave the device.
+        XCTAssertEqual(frames[0]["timestamp"] as? Int64, 1000)
         let fit = Self.fit(0)
         XCTAssertEqual(frames[0]["meshDigest"] as? String,
                        BindingProofGenerator.meshDigest(shapeParams: fit.shapeParams, pose: fit.pose,

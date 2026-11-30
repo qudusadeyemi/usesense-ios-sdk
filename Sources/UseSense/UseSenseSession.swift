@@ -982,7 +982,7 @@ public final class UseSenseSession: @unchecked Sendable {
     /// Host time (CACurrentMediaTime base) on the capture clock.
     func captureMs(host: CFTimeInterval) -> Int? {
         guard let origin = latestLock.withLock({ captureClockOrigin }) else { return nil }
-        return max(0, Int(((host - origin) * 1000).rounded()))
+        return CaptureClock.ms(host: host, origin: origin)
     }
 
     private func currentCaptureMs() -> Int? { captureMs(host: CACurrentMediaTime()) }
@@ -1679,7 +1679,7 @@ public final class UseSenseSession: @unchecked Sendable {
                 "frames": meshResults.map { result -> [String: Any] in
                     [
                         "frame_index": result.frameIndex,
-                        "timestamp_ms": result.timestampMs,
+                        "timestamp_ms": Int64(result.captureMs),
                         "headPose": ["yaw": result.headPose.yaw, "pitch": result.headPose.pitch, "roll": result.headPose.roll],
                         "leftEAR": result.leftEAR,
                         "rightEAR": result.rightEAR,
@@ -2357,14 +2357,19 @@ extension UseSenseSession: FrameCaptureDelegate {
         // input the verification package needs, but only for frames that
         // are ALSO being buffered to the JPEG upload buffer below. See
         // `FaceMeshManager.recordResult` for the full rationale.
-        let timestampMs = Int64(CMTimeGetSeconds(timestamp) * 1000)
         // EVIDENCE-v1 capture clock: ms since the camera's first frame, on the
         // host clock the colour sequence's display link also uses.
         let host = manager.hostSeconds(for: timestamp)
         latestLock.lock()
         if captureClockOrigin == nil { captureClockOrigin = host }
-        let captureMs = max(0, Int(((host - (captureClockOrigin ?? host)) * 1000).rounded()))
+        let captureMs = CaptureClock.ms(host: host, origin: captureClockOrigin ?? host)
         latestLock.unlock()
+        // Every frame time that leaves the device (face mesh `timestamp_ms`,
+        // verification package `timestamp`, challenge `frame_timestamps`,
+        // frames manifest `capture_timestamp_ms`) is on the capture clock.
+        // The raw presentation time is seconds since boot, which Apple's
+        // System Boot Time rules (35F9.1) forbid sending off the device.
+        let timestampMs = Int64(captureMs)
         let meshResult = faceMeshManager.processFrame(pixelBuffer, timestampMs: timestampMs, captureMs: captureMs)
         latestLock.lock()
         latestMesh = meshResult
@@ -2405,7 +2410,7 @@ extension UseSenseSession: FrameCaptureDelegate {
         }
         if frameBuffer.shouldCapture() && !frameBuffer.isFull {
             let frameIndex = frameBuffer.count
-            frameBuffer.addFrame(pixelBuffer, timestamp: CMTimeGetSeconds(timestamp))
+            frameBuffer.addFrame(pixelBuffer, timestamp: Double(captureMs) / 1000)
             // Record the mesh result in the SAME delegate callback that
             // buffers the JPEG, so array indices line up 1:1 downstream.
             faceMeshManager.recordResult(meshResult)
