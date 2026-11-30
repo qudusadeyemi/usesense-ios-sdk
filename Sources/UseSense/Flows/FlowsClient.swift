@@ -12,6 +12,10 @@ public final class FlowsClient: @unchecked Sendable {
     private let sdkToken: String
     private let baseURL: URL
     private let fetcher: Fetcher
+    /// What this client tells the server it can render, sent as `?caps=` on
+    /// load and as `client.capabilities` on every post. Read once from the
+    /// host app; a `var` so tests can pin it.
+    var capabilities: [String] = FlowRunnerCapability.current
 
     /// Default per-request idle timeout for the JSON runner calls.
     public static let requestTimeout: TimeInterval = 60
@@ -117,10 +121,12 @@ public final class FlowsClient: @unchecked Sendable {
 
     // MARK: - Public methods
 
-    /// Declares device_signals_v1 so a Device Trust step is served as a device
-    /// capture rather than settled from the network alone.
+    /// Declares the runner's capabilities (see `FlowRunnerCapability`), so a
+    /// Device Trust step is served as a device capture rather than settled
+    /// from the network alone, and a location capture is only sent to a
+    /// client that can take one.
     public func get() async throws -> FlowRunView {
-        let caps = DeviceSignalsCapability.all.joined(separator: ",")
+        let caps = capabilities.joined(separator: ",")
         let request = try makeRequest(method: "GET", suffix: "", query: [URLQueryItem(name: "caps", value: caps)])
         return try FlowRunView.decode(try await send(request))
     }
@@ -128,7 +134,7 @@ public final class FlowsClient: @unchecked Sendable {
     public func advance(inputs: [String: Any]) async throws -> FlowRunView {
         let body: [String: Any] = [
             "inputs": inputs,
-            "client": ["capabilities": DeviceSignalsCapability.all],
+            "client": ["capabilities": capabilities],
         ]
         let request = try makeRequest(method: "POST", suffix: "/advance", body: body)
         return try FlowRunView.decode(try await send(request))
@@ -140,7 +146,7 @@ public final class FlowsClient: @unchecked Sendable {
         let body: [String: Any] = [
             "nonce": nonce,
             "channel_integrity": channelIntegrity,
-            "client": ["capabilities": DeviceSignalsCapability.all],
+            "client": ["capabilities": capabilities],
         ]
         let request = try makeRequest(method: "POST", suffix: "/device-signals", body: body)
         return try FlowRunView.decode(try await send(request))
