@@ -182,8 +182,8 @@ public struct IdTypeSpec: Sendable, Equatable {
 /// alternative on a frozen contract is a crash mid-verification.
 public struct LocationCaptureSpec: Sendable, Equatable {
     public let toolId: String?
-    /// Which rung to attempt. We may achieve a lower one and report it; we
-    /// must never report a higher one than we performed.
+    /// Which rung the step asks for. A ceiling the server holds; the client
+    /// reports only what it performed and never echoes this.
     public let rung: CaptureRung?
     /// Advisory, never a gate. We take the best fix inside the wait budget and
     /// report the accuracy actually achieved. Treating it as a requirement
@@ -191,7 +191,11 @@ public struct LocationCaptureSpec: Sendable, Equatable {
     /// error from wireless and cell sources runs 20 to 50 m.
     public let accuracyTargetM: Double?
     public let maxWaitMs: Int
+    /// The step needs a photo of the building front. The surface asks for it
+    /// once and still lets the person continue without it.
     public let requireFrontagePhoto: Bool
+    /// Decoded and not acted on: this SDK does not attest a position yet, so
+    /// every fix goes up with `attested: false` whatever this says.
     public let requireAttestation: Bool
     /// Descriptors collected alongside the position. Same shape as a form
     /// capture's fields.

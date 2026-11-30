@@ -41,12 +41,15 @@ public struct LocationFix: Sendable, Equatable {
     public let longitude: Double
     /// Horizontal accuracy in metres, when the device reported a valid one.
     public let accuracyM: Double?
-    /// Whether the fix passed hardware attestation and mock-provider checks.
+    /// Whether the fix passed hardware attestation. Always false today: this
+    /// SDK does not attest a position yet, and `requireAttestation` on the
+    /// step is decoded and not acted on.
     public let attested: Bool
-    /// True when iOS marked any reading behind this fix as produced by
-    /// software (`CLLocationSourceInformation.isSimulatedBySoftware`). The
-    /// frozen wire shape has no field for it: a simulated fix is still
-    /// submitted, and always with `attested: false`.
+    /// True when iOS marked any reading in the burst as produced by software
+    /// (`CLLocationSourceInformation.isSimulatedBySoftware`). The frozen wire
+    /// shape has no field for it, so a simulated position could not be told
+    /// from a real one on the server. It is therefore never submitted: the
+    /// step goes up with the descriptors only (see `buildInputs`).
     public let simulated: Bool
 
     public init(
@@ -77,22 +80,34 @@ struct LocationReading: Equatable {
     let simulated: Bool
 }
 
-/// The here-now burst: up to five usable readings, reduced on the device to
-/// the single fix the frozen wire shape carries.
+/// The here-now burst: the best few readings taken inside the wait budget,
+/// reduced on the device to the single fix the frozen wire shape carries.
 ///
 /// The contract asks the client to keep sampling until it reaches the accuracy
 /// target or the wait budget runs out, then to send the best fix with the
-/// accuracy it really achieved. The fixer owns the clock; this type owns
-/// which readings count and which one wins.
+/// accuracy it really achieved. So only two things end a burst: the target
+/// (here) and the clock (the fixer). Holding five readings does not.
 struct LocationBurst {
-    /// A burst never holds more than this many readings.
+    /// The burst keeps its best readings, at most this many. A better reading
+    /// replaces the worst one held.
     static let maxReadings = 5
-    /// A reading older than this when it arrives is a cached position, not
-    /// where the person is now, and is dropped.
-    static let maxReadingAgeS: TimeInterval = 60
+    /// With precise location, a reading older than this when it arrives is a
+    /// cached position, not where the person is now. CoreLocation usually
+    /// delivers its last known position first, and that can be minutes old.
+    static let maxReadingAgeS: TimeInterval = 15
+    /// With approximate location iOS recomputes the position only a few times
+    /// an hour, so the one reading it delivers is often minutes old. Holding
+    /// it to 15 seconds would turn an approximate grant into "could not get
+    /// your location". Twenty minutes covers one recompute interval; the
+    /// reading is kilometres wide either way and goes up with that accuracy.
+    static let maxApproximateReadingAgeS: TimeInterval = 20 * 60
 
     let accuracyTargetM: Double?
     private(set) var readings: [LocationReading] = []
+    /// True once iOS has marked any reading offered to this burst as
+    /// simulated, kept or not. It never resets: a clean reading that arrives
+    /// later cannot launder the burst.
+    private(set) var sawSimulated = false
 
     init(accuracyTargetM: Double? = nil) {
         // A target that is not a positive number is no target.
@@ -103,13 +118,30 @@ struct LocationBurst {
         }
     }
 
-    /// Adds a reading if it is usable. Returns whether it was kept.
+    /// The staleness limit for a reading under this accuracy authorisation.
+    static func maxAge(approximate: Bool) -> TimeInterval {
+        approximate ? maxApproximateReadingAgeS : maxReadingAgeS
+    }
+
+    /// Offers a reading. Returns whether it is now held.
     @discardableResult
-    mutating func add(_ reading: LocationReading, now: Date = Date()) -> Bool {
-        guard readings.count < Self.maxReadings else { return false }
+    mutating func add(
+        _ reading: LocationReading,
+        now: Date = Date(),
+        maxAgeS: TimeInterval = LocationBurst.maxReadingAgeS
+    ) -> Bool {
+        if reading.simulated { sawSimulated = true }
         guard reading.accuracyM.isFinite, reading.accuracyM >= 0 else { return false }
         guard LocationCapture.isUsableFix(latitude: reading.latitude, longitude: reading.longitude) else { return false }
-        guard now.timeIntervalSince(reading.timestamp) <= Self.maxReadingAgeS else { return false }
+        guard now.timeIntervalSince(reading.timestamp) <= maxAgeS else { return false }
+        if readings.count < Self.maxReadings {
+            readings.append(reading)
+            return true
+        }
+        // Full: the new reading has to beat the worst one held.
+        guard let worst = readings.indices.max(by: { readings[$0].accuracyM < readings[$1].accuracyM }),
+              reading.accuracyM < readings[worst].accuracyM else { return false }
+        readings.remove(at: worst)
         readings.append(reading)
         return true
     }
@@ -122,18 +154,16 @@ struct LocationBurst {
         }
     }
 
-    /// True when sampling can stop early: the burst is full, or the best
-    /// reading has reached the accuracy target. The target only ever ends a
-    /// burst early. It never rejects a fix.
-    var isComplete: Bool {
-        if readings.count >= Self.maxReadings { return true }
-        if let target = accuracyTargetM, let best, best.accuracyM <= target { return true }
-        return false
+    /// True when the best reading has reached the accuracy target. With no
+    /// target the burst runs for the whole wait budget. The target only ever
+    /// ends a burst early; it never rejects a fix.
+    var hasReachedTarget: Bool {
+        guard let target = accuracyTargetM, let best else { return false }
+        return best.accuracyM <= target
     }
 
-    /// The burst as the one fix that goes on the wire: the best reading's
-    /// coordinates and accuracy. `simulated` is true if any reading in the
-    /// burst was, so one honest-looking reading cannot launder the rest.
+    /// The burst as one fix: the best reading's coordinates and accuracy.
+    /// `simulated` is true if any reading offered to the burst was.
     func reduced(attested: Bool = false) -> LocationFix? {
         guard let best else { return nil }
         return LocationFix(
@@ -141,7 +171,7 @@ struct LocationBurst {
             longitude: best.longitude,
             accuracyM: best.accuracyM,
             attested: attested,
-            simulated: readings.contains { $0.simulated }
+            simulated: sawSimulated
         )
     }
 }
@@ -159,13 +189,32 @@ enum LocationStartDecision: Equatable {
 /// What the surface knows about the position, for the status line.
 public enum LocationCaptureState: String, Sendable, Equatable {
     case idle
+    /// The system permission prompt is up and has not been answered.
+    case awaitingPermission
     case acquiring
     case ready
     case denied
     case unavailable
+    /// A position arrived but iOS marked it as simulated, so it is not sent.
+    case unconfirmed
 }
 
 public enum LocationCapture {
+
+    /// Keys a descriptor may never use, because the position fields own them
+    /// (and their common aliases). A descriptor field declared with one of
+    /// these names is dropped, so typed text can never pose as a position.
+    static let reservedInputKeys: Set<String> = [
+        "latitude", "longitude", "accuracy_m", "attested", "rung", "frontage_document_id",
+        "lat", "lng", "accuracyM",
+    ]
+
+    /// The server's wait budget, held to 1 to 60 seconds. Zero or a negative
+    /// value would end the burst before it began, and a huge one would keep
+    /// the GPS on long after the person has moved on.
+    static func clampedWaitMs(_ maxWaitMs: Int) -> Int {
+        min(max(maxWaitMs, 1_000), 60_000)
+    }
 
     /// A fix is usable only if both coordinates are in range and it is not
     /// null island.
@@ -184,23 +233,29 @@ public enum LocationCapture {
 
     /// Builds the exact `inputs` payload for an advance call.
     ///
-    /// Two rules from the contract are enforced here rather than trusted to
-    /// the caller. No fix means no coordinates at all and the rung drops to
-    /// `spoken_description`, because the descriptors are still worth having
-    /// and the rung says precisely what this evidence is. And we never report
-    /// a rung higher than we performed.
+    /// Rules enforced here rather than trusted to the caller:
+    /// - Descriptors never carry a reserved key (`reservedInputKeys`).
+    /// - No usable fix means no coordinates at all, at rung
+    ///   `spoken_description`: the descriptors are still worth having and the
+    ///   rung says what this evidence is.
+    /// - A simulated fix counts as no fix. Nothing on the frozen wire shape
+    ///   could tell the server it was simulated.
+    /// - With a fix the rung is `at_the_door`, the one thing this surface
+    ///   performs. The rung the step asked for is a ceiling the server already
+    ///   holds and is never echoed, so the client cannot claim more than it
+    ///   did.
+    /// - `attested` is always false: this SDK does not attest a position.
     public static func buildInputs(
         fix: LocationFix?,
         descriptors: [String: Any],
-        requestedRung: CaptureRung?,
         frontageDocumentId: String? = nil
     ) -> [String: Any] {
-        var out = descriptors
+        var out = descriptors.filter { !reservedInputKeys.contains($0.key) }
         if let id = frontageDocumentId, !id.isEmpty {
             out["frontage_document_id"] = id
         }
 
-        guard let fix, isUsableFix(latitude: fix.latitude, longitude: fix.longitude) else {
+        guard let fix, !fix.simulated, isUsableFix(latitude: fix.latitude, longitude: fix.longitude) else {
             out["rung"] = CaptureRung.spokenDescription.rawValue
             return out
         }
@@ -210,16 +265,25 @@ public enum LocationCapture {
         if let accuracy = fix.accuracyM, accuracy.isFinite, accuracy >= 0 {
             out["accuracy_m"] = Int(accuracy.rounded())
         }
-        // A fix iOS marked as simulated is never reported as attested. The
-        // contract asks for exactly this: submit it, do not block.
-        out["attested"] = fix.attested && !fix.simulated
-        out["rung"] = (requestedRung ?? .atTheDoor).rawValue
+        // Always false. Nothing in this SDK attests a position yet, so no
+        // caller can make the payload claim otherwise.
+        out["attested"] = false
+        out["rung"] = CaptureRung.atTheDoor.rawValue
         return out
+    }
+
+    /// Whether Continue should stop once to ask for the frontage photo.
+    ///
+    /// A step that sets `requireFrontagePhoto` needs the photo, so the first
+    /// Continue without one asks for it. It asks once only: the second
+    /// Continue goes through without it, because this step never traps anyone.
+    static func shouldAskForFrontage(required: Bool, hasPhoto: Bool, uploading: Bool, alreadyAsked: Bool) -> Bool {
+        required && !hasPhoto && !uploading && !alreadyAsked
     }
 
     /// Human status text for each state.
     ///
-    /// The denied and unavailable strings both say the subject can continue,
+    /// Every string that reports a problem also says the subject can continue,
     /// because they can. Telling them otherwise is how a recoverable moment
     /// becomes an abandoned onboarding.
     public static func statusText(
@@ -230,6 +294,8 @@ public enum LocationCapture {
         switch state {
         case .idle:
             return nil
+        case .awaitingPermission:
+            return "Waiting for you to allow location. You can still continue below."
         case .acquiring:
             return "Finding your location..."
         case .ready:
@@ -246,29 +312,12 @@ public enum LocationCapture {
             return "Location is off. You can still continue by describing where you live."
         case .unavailable:
             return "We could not get your location. You can still continue below."
+        case .unconfirmed:
+            return "We could not confirm your location. You can still continue below."
         }
     }
 
     #if canImport(CoreLocation)
-    /// Maps an authorization status to the state the surface should show.
-    ///
-    /// Note what is absent: `.authorizedAlways` is never requested. This
-    /// contract covers foreground capture only, and asking for background
-    /// location to satisfy it would be both a review risk and a promise we do
-    /// not need to make.
-    public static func state(for status: CLAuthorizationStatus) -> LocationCaptureState {
-        switch status {
-        case .authorizedWhenInUse, .authorizedAlways:
-            return .acquiring
-        case .denied, .restricted:
-            return .denied
-        case .notDetermined:
-            return .idle
-        @unknown default:
-            return .unavailable
-        }
-    }
-
     /// What to do when a location capture starts.
     ///
     /// - Location Services off for the whole device: nothing to ask for.
@@ -297,43 +346,18 @@ public enum LocationCapture {
     }
 
     /// A CoreLocation reading as a burst reading.
+    ///
+    /// Only `isSimulatedBySoftware` marks a reading as simulated.
+    /// `isProducedByAccessory` does not: an accessory is real hardware (CarPlay,
+    /// an external GNSS receiver), common on delivery and fleet phones, and
+    /// dropping those positions would fail honest people. Nothing is lost by
+    /// keeping them, because the fix goes up with `attested: false` anyway.
     static func reading(from location: CLLocation) -> LocationReading {
         LocationReading(
             latitude: location.coordinate.latitude,
             longitude: location.coordinate.longitude,
             accuracyM: location.horizontalAccuracy,
             timestamp: location.timestamp,
-            simulated: location.sourceInformation?.isSimulatedBySoftware ?? false
-        )
-    }
-
-    /// Whether a CoreLocation reading is trustworthy enough to submit as a fix.
-    ///
-    /// A negative `horizontalAccuracy` is CoreLocation's way of saying the
-    /// coordinate is invalid, and it is easy to miss because the struct still
-    /// carries plausible-looking numbers.
-    public static func isTrustworthy(_ location: CLLocation) -> Bool {
-        guard location.horizontalAccuracy >= 0 else { return false }
-        return isUsableFix(
-            latitude: location.coordinate.latitude,
-            longitude: location.coordinate.longitude
-        )
-    }
-
-    /// Turns a CoreLocation reading into a fix.
-    ///
-    /// `attested` is passed in rather than derived here: App Attest lives in
-    /// the device-trust layer and this module stays free of it, so the caller
-    /// supplies the verdict. A failed attestation is never a rejection; it
-    /// simply records a weaker evidence class, because rejecting it would push
-    /// honest subjects on unusual handsets off the ladder.
-    public static func fix(from location: CLLocation, attested: Bool) -> LocationFix? {
-        guard isTrustworthy(location) else { return nil }
-        return LocationFix(
-            latitude: location.coordinate.latitude,
-            longitude: location.coordinate.longitude,
-            accuracyM: location.horizontalAccuracy,
-            attested: attested,
             simulated: location.sourceInformation?.isSimulatedBySoftware ?? false
         )
     }

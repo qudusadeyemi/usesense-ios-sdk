@@ -576,7 +576,6 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         let inputs = LocationCapture.buildInputs(
             fix: locationFix,
             descriptors: descriptors,
-            requestedRung: spec.rung,
             frontageDocumentId: frontageDocumentId
         )
 
