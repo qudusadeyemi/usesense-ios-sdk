@@ -440,6 +440,13 @@ UseSenseAddress.clear()    // every token, the install's link binding, the SDK's
   token in a URL or a log.
 - When a check-in is open, the progress screen offers it: our explanation, a
   short location reading and a selfie, then the server's answer.
+- Every check-in, in a Flow or from the progress screen, carries an App Attest
+  assertion over that check-in's location reading and selfie, so Sense can
+  tell it came from your app on a real device. The SDK makes and registers
+  its own App Attest key once; nothing for you to call. Give your app the App
+  Attest capability (production environment for App Store and TestFlight
+  builds). Where App Attest is not available (the simulator, older devices)
+  the check-in is still sent, without it, and a person reviews it.
 - Reminders are asked for on the progress screen, after our own explanation.
   The SDK schedules at most two a day and nothing between 9 pm and 7 am, and
   only ever replaces or cancels its own pending notifications.

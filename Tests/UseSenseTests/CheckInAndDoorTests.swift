@@ -500,3 +500,157 @@ final class DoorPhotoCaptureTests: XCTestCase {
         XCTAssertFalse(model.offersContinueWithoutPhotos, "a photo was taken after all")
     }
 }
+
+/// D1: the App Attest assertion on a check-in, exactly as the contract's
+/// "Attestation" section defines it.
+final class CheckInAttestationTests: XCTestCase {
+    private let nonce = "an_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+    private let burstId = "0b6f7c1e-8d1a-4c3b-9f2e-1a2b3c4d5e6f"
+    private let sessionId = "sess_ABC"
+
+    private final class FakeService: CheckInAppAttestService {
+        var isSupported = true
+        var keys = 0
+        var attestHashes: [Data] = []
+        var assertionHashes: [Data] = []
+        var assertionError: Error?
+        func generateKey() async throws -> String { keys += 1; return keys == 1 ? "a2V5LWlkLTAwMDE=" : "a2V5LWlkLTAwMDI=" }
+        func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data { attestHashes.append(clientDataHash); return Data("attestation-object".utf8) }
+        func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
+            if let assertionError { throw assertionError }
+            assertionHashes.append(clientDataHash)
+            return Data("assertion-object".utf8)
+        }
+    }
+
+    private func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
+
+    func test_theAttestedDataAndItsHashAreTheContracts() {
+        XCTAssertEqual(CheckInAttestation.attestedData(nonce: nonce, burstId: burstId, sessionId: sessionId), "\(nonce)|\(burstId)|\(sessionId)")
+        XCTAssertEqual(hex(CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId)),
+                       "c6b5e21e1828ff7da10873258d9be6248fe00f8114796d7074fe438a020ce544", "SHA-256 of D, no case change")
+        XCTAssertEqual(hex(CheckInAttestation.registrationClientDataHash(keyId: "a2V5LWlkLTAwMDE=")),
+                       "4f46e6b078db7f8d9929fcf29fddf70ce5c25618eea31d7b11a3dacb22b062ca", "SHA-256(\"usesense-address-key|\" + key_id)")
+    }
+
+    func test_theNonceShape_andANonceTooCloseToItsExpiryIsNotUsed() {
+        XCTAssertTrue(CheckInAttestation.isNonce(nonce))
+        for bad in ["an_short", "xx_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG", "an_abcdefghijklmnopqrstuvwxyz0123456789ABCDE=G"] {
+            XCTAssertFalse(CheckInAttestation.isNonce(bad), bad)
+        }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(CheckInAttestation.usableNonce(nonce, expiresAt: now.addingTimeInterval(300), now: now), nonce)
+        XCTAssertNil(CheckInAttestation.usableNonce(nonce, expiresAt: now.addingTimeInterval(5), now: now))
+        XCTAssertNil(CheckInAttestation.usableNonce(nil, expiresAt: nil, now: now))
+    }
+
+    func test_inARun_anExpiredNonceIsReplacedByTheNewestFromRereadingTheRun() async {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var spec = CheckInCaptureSpec()
+        spec.attestationNonce = nonce
+        spec.attestationNonceExpiresAt = now.addingTimeInterval(-1)
+        var fresh = CheckInCaptureSpec()
+        fresh.attestationNonce = "an_ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxwvut"
+        fresh.attestationNonceExpiresAt = now.addingTimeInterval(600)
+        var rereads = 0
+        let used = await CheckInAttestation.runNonce(spec, now: now) { rereads += 1; return fresh }
+        XCTAssertEqual(used, fresh.attestationNonce)
+        XCTAssertEqual(rereads, 1)
+        spec.attestationNonceExpiresAt = now.addingTimeInterval(600)
+        let kept = await CheckInAttestation.runNonce(spec, now: now) { rereads += 1; return fresh }
+        XCTAssertEqual(kept, nonce, "a live nonce is used as it is")
+        XCTAssertEqual(rereads, 1)
+    }
+
+    func test_registersOncePerScope_thenAssertsOverH_andSendsTheContractsInput() async throws {
+        let service = FakeService()
+        let attestor = CheckInAttestor(service: service, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage())
+        let registrations = LockedBox<[String]>()
+        registrations.set([])
+        let register: CheckInAttestor.Register = { keyId, attestation in
+            registrations.set((registrations.value ?? []) + ["\(keyId) \(attestation)"])
+        }
+        let inputs = await attestor.attach(to: ["session_id": sessionId], nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "window:w1", register: register)
+        let attestation = try XCTUnwrap(inputs["attestation"] as? [String: Any])
+        XCTAssertEqual(Set(attestation.keys), ["kind", "nonce", "token", "key_id"])
+        XCTAssertEqual(attestation["kind"] as? String, "app_attest")
+        XCTAssertEqual(attestation["nonce"] as? String, nonce)
+        XCTAssertEqual(attestation["key_id"] as? String, "a2V5LWlkLTAwMDE=")
+        XCTAssertEqual(attestation["token"] as? String, Data("assertion-object".utf8).base64EncodedString())
+        XCTAssertEqual(service.assertionHashes, [CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId)])
+        XCTAssertEqual(service.attestHashes, [CheckInAttestation.registrationClientDataHash(keyId: "a2V5LWlkLTAwMDE=")])
+        XCTAssertEqual(registrations.value, ["a2V5LWlkLTAwMDE= \(Data("attestation-object".utf8).base64EncodedString())"])
+
+        _ = await attestor.attach(to: [:], nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "window:w1", register: register)
+        XCTAssertEqual(registrations.value?.count, 1, "registered once per scope")
+        _ = await attestor.attach(to: [:], nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "window:w2", register: register)
+        XCTAssertEqual(registrations.value?.count, 2, "another window may be another organisation")
+        XCTAssertEqual(service.attestHashes.count, 1, "Apple attests the key once; the attestation is reused")
+        XCTAssertEqual(service.keys, 1)
+    }
+
+    func test_neverBlocks_withoutSupportANonceOrAnAssertion() async {
+        let unsupported = FakeService()
+        unsupported.isSupported = false
+        let a = CheckInAttestor(service: unsupported, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage())
+        let base: [String: Any] = ["session_id": sessionId]
+        let r1 = await a.attach(to: base, nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in }
+        XCTAssertNil(r1["attestation"], "a simulator or an unsupported device sends the check-in without one")
+        XCTAssertEqual(unsupported.keys, 0)
+
+        let service = FakeService()
+        let b = CheckInAttestor(service: service, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage())
+        let r2 = await b.attach(to: base, nonce: nil, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in }
+        XCTAssertNil(r2["attestation"], "no nonce, no attestation")
+        service.assertionError = URLError(.timedOut)
+        let r3 = await b.attach(to: base, nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in throw URLError(.notConnectedToInternet) }
+        XCTAssertNil(r3["attestation"])
+        XCTAssertEqual(r3["session_id"] as? String, sessionId, "the check-in itself is unchanged")
+    }
+
+    func test_aKeyTheServerRefusesIsReplacedNextTime() async {
+        let service = FakeService()
+        let attestor = CheckInAttestor(service: service, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage())
+        let refused = await attestor.attestation(nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in
+            throw FlowError(code: .unknown, message: "bad", serverCode: "attestation_invalid")
+        }
+        XCTAssertNil(refused)
+        let next = await attestor.attestation(nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in }
+        XCTAssertEqual(next?["key_id"] as? String, "a2V5LWlkLTAwMDI=", "a new key, registered afresh")
+    }
+
+    func test_theRegistrationRoutesAndTheOutOfRunNonce() async throws {
+        let captured = LockedBox<URLRequest>()
+        let run = FlowsClient(flowRunId: "run_1", sdkToken: "sdk_tok", apiBaseURL: URL(string: "https://api.usesense.ai")!) { request in
+            captured.set(request)
+            return (Data("{\"registered\":true,\"environment\":\"production\"}".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        try await run.registerAppAttestKey(keyId: "a2V5LWlkLTAwMDE=", attestation: "YXR0")
+        var r = try XCTUnwrap(captured.value)
+        XCTAssertEqual(r.url?.path, "/v1/sdk/flow-runs/run_1/address/attestation/app-attest-key")
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: r.httpBody!) as? [String: String], ["key_id": "a2V5LWlkLTAwMDE=", "attestation": "YXR0"])
+
+        let token = AddressToken(token: "obs_1", tokenType: "observation", windowId: "win_1", claimId: nil, expiresAt: nil, firstSeenAt: Date(), apiBaseURL: "https://api.usesense.ai")
+        let window = AddressModuleClient(baseURL: URL(string: "https://api.usesense.ai")!) { request in
+            captured.set(request)
+            let body: [String: Any] = request.url!.path.hasSuffix("init-session")
+                ? ["session_id": "sess_1", "session_token": "t", "nonce": "n", "policy": ["requires_audio": false, "requires_stepup": false, "challenge_type": "none"] as [String: Any],
+                   "upload": ["max_frames": 30, "target_fps": 3, "capture_duration_ms": 8000] as [String: Any], "environment": "sandbox",
+                   "attestation_nonce": "an_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG", "attestation_nonce_expires_at": "2027-01-15T08:10:00Z"]
+                : ["registered": true, "environment": "development"]
+            return (try JSONSerialization.data(withJSONObject: body), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        try await window.registerAppAttestKey(token: token, keyId: "a2V5LWlkLTAwMDE=", attestation: "YXR0")
+        r = try XCTUnwrap(captured.value)
+        XCTAssertEqual(r.url?.path, "/v1/address/windows/win_1/attestation/app-attest-key")
+        XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer obs_1")
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: r.httpBody!) as? [String: String], ["key_id": "a2V5LWlkLTAwMDE=", "attestation": "YXR0"])
+        if let started = try? await window.checkInInitSession(token: token) {
+            XCTAssertEqual(started.attestationNonce, "an_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG")
+            XCTAssertEqual(started.attestationNonceExpiresAt, Date(timeIntervalSince1970: 1_800_000_600))
+            XCTAssertEqual(started.environment, "sandbox")
+        } else {
+            XCTFail("init-session did not decode")
+        }
+    }
+}

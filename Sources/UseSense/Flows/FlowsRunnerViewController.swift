@@ -836,7 +836,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 #endif
                 self.hideSpinner()
                 self.presentFaceCapture(toolId: spec.toolId, purpose: CheckInCapture.purpose) { [weak self] sessionId in
-                    self?.submitCheckIn(sessionId: sessionId, burstId: burstId, waitMs: spec.maxWaitMs)
+                    self?.submitCheckIn(sessionId: sessionId, burstId: burstId, spec: spec)
                 }
             }
         }
@@ -865,7 +865,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     }
     #endif
 
-    private func submitCheckIn(sessionId: String, burstId: String, waitMs: Int) {
+    private func submitCheckIn(sessionId: String, burstId: String, spec: CheckInCaptureSpec) {
+        let waitMs = spec.maxWaitMs
         showSpinner(message: "Sending your check-in")
         Task {
             var readings: [LocationReading] = []
@@ -885,8 +886,22 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             // The server decides the result (SDK-34) and answers with the run,
             // the result at the top level as `check_in`. Its words are shown
             // before the run moves on.
+            // D1: an App Attest assertion over this burst and this selfie,
+            // with the action's nonce, or the newest one if it expired while
+            // the person was busy. Without one the check-in still goes.
+            let client = self.client
+            let nonce = await CheckInAttestation.runNonce(spec, now: Date()) {
+                guard let view = try? await client.get(), case .captureCheckIn(let fresh)? = view.pendingAction else { return nil }
+                return fresh
+            }
+            let inputs = await CheckInAttestor.shared.attach(
+                to: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
+                nonce: nonce, burstId: burstId, sessionId: sessionId,
+                scope: "window:\(spec.windowId ?? "run")",
+                register: { keyId, attestation in try await client.registerAppAttestKey(keyId: keyId, attestation: attestation) }
+            )
             await advance(
-                inputs: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
+                inputs: inputs,
                 beforeRender: { [weak self] next, proceed in
                     guard let self, let result = next.checkIn else { return proceed() }
                     self.presentCheckInResult(result, then: proceed)

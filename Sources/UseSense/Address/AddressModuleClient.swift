@@ -386,7 +386,16 @@ final class AddressModuleClient: @unchecked Sendable {
     /// error, never a guess at production.
     static let missingEnvironmentCode = "environment_missing"
 
-    func checkInInitSession(token: AddressToken) async throws -> (session: CreateSessionResponse, environment: String) {
+    /// The check-in's face session, its environment, and (D1, a native
+    /// client) the attestation nonce bound to that session.
+    struct CheckInSessionStart {
+        let session: CreateSessionResponse
+        let environment: String
+        let attestationNonce: String?
+        let attestationNonceExpiresAt: Date?
+    }
+
+    func checkInInitSession(token: AddressToken) async throws -> CheckInSessionStart {
         guard let windowId = token.windowId else { throw FlowError(code: .unknown, message: "No window") }
         let r = try request("POST", Self.windowPath(windowId, "/check-ins/init-session"), token: token.token, body: ["purpose": CheckInCapture.purpose])
         let json = try await send(r)
@@ -394,7 +403,21 @@ final class AddressModuleClient: @unchecked Sendable {
               environment == "sandbox" || environment == "production" else {
             throw FlowError(code: .providerUnavailable, message: "The check-in session named no environment", serverCode: Self.missingEnvironmentCode)
         }
-        return (try FlowsClient.decodeInitSession(json), environment)
+        let body = json as? [String: Any]
+        return CheckInSessionStart(
+            session: try FlowsClient.decodeInitSession(json),
+            environment: environment,
+            attestationNonce: CheckInCapture.text(body?["attestation_nonce"]),
+            attestationNonceExpiresAt: CheckInCapture.date(body?["attestation_nonce_expires_at"])
+        )
+    }
+
+    /// D1: registers the check-in's App Attest key with the window's
+    /// organisation.
+    func registerAppAttestKey(token: AddressToken, keyId: String, attestation: String) async throws {
+        guard let windowId = token.windowId else { return }
+        _ = try await send(try request("POST", Self.windowPath(windowId, "/attestation/app-attest-key"), token: token.token,
+                                       body: CheckInAttestation.registrationBody(keyId: keyId, attestation: attestation)))
     }
 
     /// The check-in: exactly `{burst, session_id}`. The server answers

@@ -41,6 +41,13 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   The shared `usesense-address` scheme is gone. Fix: add
   `deepLinkScheme: "<your scheme>"` to the `configure` call and replace the
   `usesense-address` URL type with your own.
+- **Attested check-ins (D1).** Every check-in carries an App Attest
+  assertion over `"<nonce>|<burst_id>|<session_id>"` with the server's
+  single-use nonce (`checkInConfig.attestation_nonce` in a run, from the
+  check-in init-session out of one; an expired run nonce is replaced by
+  reading the run again). The SDK's own App Attest key is registered once
+  per organisation. When no assertion can be made the check-in is sent
+  without one; it never waits more than 10 seconds for it.
 - **`UseSenseAddress.clear(completion:)`**: forgets every token, the
   install's exchange binding and the module's reminders, for sign-out.
   Nothing is sent to the server.

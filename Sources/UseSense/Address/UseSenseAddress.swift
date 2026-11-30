@@ -147,6 +147,8 @@ final class AddressModule {
     #endif
     /// Whether this host can take a check-in (location and camera purpose
     /// strings, a front camera): the same test as `check_in_v1`.
+    /// D1: makes the check-in's App Attest assertion.
+    var attestor: CheckInAttestor = .shared
     var canCheckIn: () -> Bool = {
         FlowRunnerCapability.declared(host: FlowRunnerCapability.currentHost).contains(FlowRunnerCapability.checkInV1)
     }
@@ -379,7 +381,7 @@ final class AddressModule {
                 host.present(blocked, animated: true)
                 return
             }
-            let started: (session: CreateSessionResponse, environment: String)
+            let started: AddressModuleClient.CheckInSessionStart
             do {
                 started = try await client.checkInInitSession(token: token)
             } catch let e as FlowError where e.serverCode == AddressModuleClient.missingEnvironmentCode {
@@ -407,9 +409,20 @@ final class AddressModule {
                         collector.cancel()
                         self.checkInCollector = nil
                         // Aged against the burst's end, not this submit.
-                        let inputs = CheckInCapture.buildInputs(
+                        var inputs = CheckInCapture.buildInputs(
                             sessionId: decision.sessionId, burstId: burstId, readings: readings,
                             burstEndedAt: collector.endedAt ?? Date()
+                        )
+                        // D1: an App Attest assertion over this burst and this
+                        // selfie, with the nonce bound to this session. An
+                        // expired nonce cannot be replaced (a new one would be
+                        // bound to a new session): the check-in goes without.
+                        inputs = await self.attestor.attach(
+                            to: inputs,
+                            nonce: CheckInAttestation.usableNonce(started.attestationNonce, expiresAt: started.attestationNonceExpiresAt, now: Date()),
+                            burstId: burstId, sessionId: decision.sessionId,
+                            scope: "window:\(token.windowId ?? "")",
+                            register: { keyId, attestation in try await client.registerAppAttestKey(token: token, keyId: keyId, attestation: attestation) }
                         )
                         do {
                             let answer = try await client.submitCheckIn(token: token, inputs: inputs)
