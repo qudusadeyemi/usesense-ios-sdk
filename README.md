@@ -341,10 +341,10 @@ no `NSLocationTemporaryUsageDescriptionDictionary`, no extra dependency.
   location (capability `location_v1`) only when the key is present. Without it
   the server does not send a location step to this app, and the SDK never asks
   iOS for location.
-- **App Store review.** From this version the SDK links CoreLocation. App Store
-  Connect can flag a build that references location APIs without the key
-  (ITMS-90683), whether or not your Flows use a location step. Adding the key
-  avoids that.
+- **App Store review.** From this version the SDK links CoreLocation. A build
+  that references location APIs without the key may be flagged by App Store
+  Connect (ITMS-90683), whether or not your Flows use a location step. Adding
+  the key avoids that.
 - **When in use only.** The SDK calls `requestWhenInUseAuthorization` and
   nothing else. It never asks for Always or background location, and it does
   not ask for temporary full accuracy.
@@ -357,17 +357,27 @@ submitted and the run moves on:
 
 | Situation | What the SDK does |
 |---|---|
-| Permission granted | Takes up to five readings within the time the server allows (20 seconds by default), stops early once the accuracy the step asked for is reached, and sends the most accurate one. |
+| Permission granted | Samples for the time the server allows (20 seconds by default, held to 1 to 60), stops early once the accuracy the step asked for is reached, and sends the most accurate reading. |
+| The permission prompt is not answered | Says it is waiting. The form can still be submitted, without a position. |
 | Approximate location only | Sends the approximate position with its real (wide) accuracy. |
 | Denied, or restricted by parental controls or a device policy | Does not ask again. Sends the typed details only. |
 | Location Services off, no reading in time, or only unusable readings | Sends the typed details only. |
-| iOS reports a simulated location | Sends the position, marked as not attested. |
+| iOS reports a simulated location | Does not send the position. Sends the typed details only and tells the person the location could not be confirmed. |
 
-Readings older than 60 seconds are ignored, so a stale cached position is not
-sent as "here now".
+A position is always sent as not attested. Readings older than 15 seconds are
+ignored, so a stale cached position is not sent as "here now" (20 minutes
+under an approximate grant, where iOS refreshes the position only a few times
+an hour).
+
+**Photo of the building.** A step can ask for a photo of the building front.
+The form then shows a photo button, and the first Continue without a photo
+asks for it once. A second Continue goes on without it. The photo is taken
+with the rear camera (or picked from the library when there is no camera), so
+`NSCameraUsageDescription` applies.
 
 **Privacy.** The SDK's `PrivacyInfo.xcprivacy` declares precise and coarse
-location, linked to the user, not used for tracking, for app functionality.
+location and photos, linked to the user, not used for tracking, for app
+functionality.
 If your Flows use a location step, add location to your app's App Store
 privacy answers.
 

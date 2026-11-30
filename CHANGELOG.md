@@ -9,13 +9,19 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 - **Flows: location steps (the `location` capture kind).** When a Flow asks
   where the person is now, the runner shows the step's form and takes one
-  location burst alongside it: up to five readings within the server's wait
-  budget, reduced on the device to the most accurate one, sent with its real
-  accuracy. The wire shape is the frozen location capture contract, unchanged.
-  When in use only; no background location. The step never fails the Flow:
-  denied, restricted, Location Services off, approximate-only and no reading
-  in time all submit and move on. A position iOS marks as simulated is sent
-  as not attested.
+  location burst alongside it. It samples until the accuracy the step asked
+  for is reached or the server's wait budget (held to 1 to 60 seconds) runs
+  out, keeps its best readings, and sends the most accurate one with its real
+  accuracy. The wire shape is the frozen location capture contract,
+  unchanged. When in use only; no background location. The step never fails
+  the Flow: denied, restricted, Location Services off, an unanswered prompt,
+  approximate-only and no reading in time all submit and move on.
+- **A simulated position is never sent.** If iOS marks any reading as
+  simulated, the step goes up with the typed details only. A position is
+  always sent as not attested, and typed details can never carry a position
+  key.
+- **Photo of the building** on a location step that asks for one
+  (`requireFrontagePhoto`): asked for once on Continue, never a trap.
 - **Capability `location_v1`**, sent in `?caps=` and `client.capabilities`
   beside `device_signals_v1`, only when the host app has
   `NSLocationWhenInUseUsageDescription`.
@@ -25,22 +31,27 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 - New public types for the step: `LocationCaptureSpec`, `LocationFix`,
   `LocationCapture`, `LocationCaptureState`, `CaptureRung`, and
   `PendingAction.captureLocation`. `FormModel` gains `title`, `subtitle`,
-  `statusLine`, `statusIsGood` and `secondaryAction`.
+  `statusLine`, `statusIsGood`, `secondaryAction` and `secondaryStatus`.
 
 ### Changed
+- **Source-breaking for exhaustive switches: `PendingAction.captureLocation`.**
+  `PendingAction` is a public enum with a new case. Code that switches over it
+  without a `default` stops compiling. Fix: add `case .captureLocation:` (or a
+  `default:`) to the switch. Apps that only call `UseSenseFlows.run` are not
+  affected.
 - **Host apps: add `NSLocationWhenInUseUsageDescription`** to use location
-  steps. The SDK now links CoreLocation, and App Store Connect can flag a
-  build that references location APIs without that key. See "Location steps"
-  in the README.
+  steps. The SDK now links CoreLocation, and a build that references location
+  APIs without that key may be flagged by App Store Connect. See "Location
+  steps" in the README.
 - **Privacy manifest**: `PrivacyInfo.xcprivacy` now declares precise and
-  coarse location (linked, not tracking, app functionality).
-- `PendingAction` has a new case. A host app that switches over it
-  exhaustively needs to handle `.captureLocation`.
+  coarse location and photos (linked, not tracking, app functionality).
 
 ### Fixed
-- The optional photo of the building on a location step opened nothing: the
-  picker was presented from a controller that was already presenting the
-  form. Backing out of that picker no longer restarts a document step.
+- **Flows: a form followed by another form, or by any other screen, could
+  leave a blank runner.** The runner kept the first form up, treated it as the
+  next step's, and then dismissed it. The second form's fields never appeared.
+  A form or location screen is now taken down before the next step is shown,
+  and kept only when the same step is shown again after a rejected input.
 
 ## [4.14.1] - 2026-11-21
 
