@@ -46,6 +46,20 @@ final class LocationPrivacyManifestTests: XCTestCase {
         )
     }
 
+    func test_declaresPhysicalAddress_forTheAddressCapture() throws {
+        // The `address` kind collects the address the person types (7.1).
+        let entry = try XCTUnwrap(
+            try collectedTypes().first { $0["NSPrivacyCollectedDataType"] as? String == "NSPrivacyCollectedDataTypePhysicalAddress" },
+            "NSPrivacyCollectedDataTypePhysicalAddress is not declared"
+        )
+        XCTAssertEqual(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool, true)
+        XCTAssertEqual(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool, false)
+        XCTAssertEqual(
+            entry["NSPrivacyCollectedDataTypePurposes"] as? [String],
+            ["NSPrivacyCollectedDataTypePurposeAppFunctionality"]
+        )
+    }
+
     /// Apple's 35 values for NSPrivacyCollectedDataType. A string outside this
     /// list is not recognised, so the data it was meant to declare goes
     /// undeclared in the host app's privacy report.
