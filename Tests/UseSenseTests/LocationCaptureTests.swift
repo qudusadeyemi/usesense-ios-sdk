@@ -171,4 +171,15 @@ final class LocationCaptureTests: XCTestCase {
         // it does not know.
         XCTAssertThrowsError(try decode(["kind": "capture", "capture": "retina_scan"]))
     }
+
+    func testARunViewDecodesALocationCaptureInsteadOfUnsupported() {
+        // Main decodes run views leniently: an unknown capture becomes
+        // `.unsupported` and the runner shows a retry screen. A location
+        // capture must reach the runner as itself.
+        let action = PendingAction.decodeLenient(["kind": "capture", "capture": "location", "locationMaxWaitMs": 15000])
+        guard case .captureLocation(let spec) = action else {
+            return XCTFail("expected a location capture, got \(action)")
+        }
+        XCTAssertEqual(spec.maxWaitMs, 15000)
+    }
 }

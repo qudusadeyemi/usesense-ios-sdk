@@ -12,7 +12,7 @@
 //
 //  The governing rule of this whole surface: it never terminates the step in
 //  failure. A denied permission, a device that cannot get a fix, Location
-//  Services switched off entirely — every one of those still submits the
+//  Services switched off entirely: every one of those still submits the
 //  descriptors and advances, at a lower rung. Blocking would abandon exactly
 //  the subjects the capture ladder exists to include, and a low-confidence
 //  record that can be upgraded is worth more than a failed onboarding.
@@ -121,7 +121,7 @@ public enum LocationCapture {
         case .idle:
             return nil
         case .acquiring:
-            return "Finding your location…"
+            return "Finding your location..."
         case .ready:
             if let accuracy = accuracyM, accuracy.isFinite {
                 return "Location found, accurate to about \(Int(accuracy.rounded())) m"

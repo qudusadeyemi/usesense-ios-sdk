@@ -175,11 +175,6 @@ public struct IdTypeSpec: Sendable, Equatable {
     }
 }
 
-/// The action the server parked at. The runner reads it and renders the
-/// matching native surface. A kind this SDK version does not know decodes as
-/// `.unsupported` (the rest of the view still decodes) and the runner shows a
-/// retry screen, reporting FlowError.unsupportedAction.
-/// See guides/flows/action-contract.mdx.
 /// Everything a location capture step asks for.
 ///
 /// Every field is optional and decoding never throws: a client that meets an
@@ -238,13 +233,18 @@ public struct LocationCaptureSpec: Sendable, Equatable {
     }
 }
 
+/// The action the server parked at. The runner reads it and renders the
+/// matching native surface. A kind this SDK version does not know decodes as
+/// `.unsupported` (the rest of the view still decodes) and the runner shows a
+/// retry screen, reporting FlowError.unsupportedAction.
+/// See guides/flows/action-contract.mdx.
 public enum PendingAction: Sendable, Equatable {
     case captureFace(toolId: String?)
     case captureDocument(category: String, documentTypes: [String], issuingCountries: [String], camera: String?, captureMethods: [String])
     case captureForm(fields: [FormField])
-    /// Address capture. Only ever received by a build the server has recorded
-    /// as location-capable; every other build is served an ordinary `form`
-    /// capture instead, which is why the `default:` below can stay a throw.
+    /// Location capture (frozen contract: location-capture-contract.md in
+    /// usesense-watchtower). The server sends it only to a client that
+    /// declared `location_v1`.
     case captureLocation(spec: LocationCaptureSpec)
     case captureIdNumber(idTypes: [IdTypeSpec])
     /// Device Trust with no camera: post the device's signals with `nonce`.
