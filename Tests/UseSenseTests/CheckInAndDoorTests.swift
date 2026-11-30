@@ -30,6 +30,34 @@ final class CheckInCaptureTests: XCTestCase {
         XCTAssertEqual(CheckInCaptureSpec.decode([:]), CheckInCaptureSpec())
     }
 
+    /// The contract's in-run action now carries whose address this is and
+    /// the D1 nonce; every field is pinned, and each may be absent or null.
+    func test_decodesWhoseAddressAndTheAttestationNonce() throws {
+        let action = try PendingAction.decode([
+            "kind": "capture", "capture": "check_in", "toolId": "residency_digital", "window_id": "win_1",
+            "checkInConfig": ["attestation_nonce": "an_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+                              "attestation_nonce_expires_at": "2027-01-15T08:10:00Z"],
+            "subject_address": ["area": "Ikeja", "region": "Lagos"],
+            "operator_name": "Acme Bank",
+        ])
+        guard case .captureCheckIn(let spec) = action else { return XCTFail("\(action)") }
+        XCTAssertEqual(spec.subjectArea, "Ikeja")
+        XCTAssertEqual(spec.subjectRegion, "Lagos")
+        XCTAssertEqual(spec.operatorName, "Acme Bank")
+        XCTAssertEqual(spec.attestationNonce, "an_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG")
+        XCTAssertEqual(spec.attestationNonceExpiresAt, Date(timeIntervalSince1970: 1_800_000_600))
+        XCTAssertEqual(CheckInCapture.explanationBullets(area: spec.subjectArea, region: spec.subjectRegion, operatorName: spec.operatorName).first,
+                       "Checking in for your address in Ikeja, Lagos, for Acme Bank.")
+
+        let bare = CheckInCaptureSpec.decode(["subject_address": NSNull(), "operator_name": NSNull()])
+        XCTAssertNil(bare.subjectRegion)
+        XCTAssertNil(bare.operatorName)
+        XCTAssertNil(bare.attestationNonce)
+        XCTAssertEqual(CheckInCapture.explanationBullets(area: nil, region: nil, operatorName: nil).count, 3, "nothing said when nothing sent")
+        XCTAssertEqual(AddressProgressCopy.checkingInFor(area: nil, region: "Lagos", operatorName: nil), "Checking in for your address in Lagos.")
+        XCTAssertEqual(AddressProgressCopy.checkingInFor(area: nil, region: nil, operatorName: "Acme Bank"), "Checking in for your address, for Acme Bank.")
+    }
+
     func test_advanceInputsAreExactlyBurstAndSessionId() throws {
         let inputs = CheckInCapture.buildInputs(
             sessionId: "sess_1", burstId: "b1",

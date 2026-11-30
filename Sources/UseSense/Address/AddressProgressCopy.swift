@@ -36,6 +36,20 @@ enum AddressProgressCopy {
         whose(area: p.subjectArea, region: p.subjectRegion, operatorName: p.operatorName)
     }
 
+    /// The check-in explanation's line (contract "Progress"): "Checking in
+    /// for your address in Ikeja, Lagos, for Acme Bank." Either part left
+    /// out when the server sent none; nil when it sent neither.
+    static func checkingInFor(area: String?, region: String?, operatorName: String?) -> String? {
+        let where_ = place(area: area, region: region)
+        let who = operatorName.flatMap { $0.isEmpty ? nil : $0 }
+        switch (where_, who) {
+        case let (p?, o?): return "Checking in for your address in \(p), for \(o)."
+        case let (p?, nil): return "Checking in for your address in \(p)."
+        case let (nil, o?): return "Checking in for your address, for \(o)."
+        default: return nil
+        }
+    }
+
     /// How a held check is named when the person is asked to switch.
     static func label(_ t: AddressToken) -> String {
         let place = place(area: t.subjectArea, region: t.subjectRegion)

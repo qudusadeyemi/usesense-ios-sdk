@@ -33,6 +33,16 @@ public struct CheckInCaptureSpec: Sendable, Equatable {
     public let expiresAt: Date?
     /// The burst's wait budget: 20 seconds (8.4: a burst is at most 20 seconds).
     public let maxWaitMs: Int
+    /// Whose address this is (contract: `subject_address`, `operator_name`
+    /// on the action), for the explanation before the selfie. Short form
+    /// only; nil when the server sent none.
+    var subjectArea: String? = nil
+    var subjectRegion: String? = nil
+    var operatorName: String? = nil
+    /// D1: the single-use nonce the check-in's App Attest assertion is made
+    /// over (`checkInConfig.attestation_nonce`), and when it expires.
+    var attestationNonce: String? = nil
+    var attestationNonceExpiresAt: Date? = nil
 
     public init(
         toolId: String? = nil,
@@ -55,7 +65,8 @@ public struct CheckInCaptureSpec: Sendable, Equatable {
     static func decode(_ raw: [String: Any]) -> CheckInCaptureSpec {
         let cfg = raw["checkInConfig"] as? [String: Any] ?? [:]
         let slot = cfg["slot"] as? [String: Any] ?? [:]
-        return CheckInCaptureSpec(
+        let subject = raw["subject_address"] as? [String: Any] ?? [:]
+        var spec = CheckInCaptureSpec(
             toolId: raw["toolId"] as? String,
             windowId: raw["window_id"] as? String,
             slotOpensAt: CheckInCapture.date(slot["opens_at"]),
@@ -63,6 +74,12 @@ public struct CheckInCaptureSpec: Sendable, Equatable {
             unannounced: (cfg["unannounced"] as? Bool) ?? false,
             expiresAt: CheckInCapture.date(cfg["expires_at"])
         )
+        spec.subjectArea = CheckInCapture.text(subject["area"])
+        spec.subjectRegion = CheckInCapture.text(subject["region"])
+        spec.operatorName = CheckInCapture.text(raw["operator_name"])
+        spec.attestationNonce = CheckInCapture.text(cfg["attestation_nonce"])
+        spec.attestationNonceExpiresAt = CheckInCapture.date(cfg["attestation_nonce_expires_at"])
+        return spec
     }
 }
 
@@ -113,6 +130,23 @@ public enum CheckInCapture {
     static let nullIslandTolerance = 0.0001
     /// The face init-session purpose for a check-in.
     static let purpose = "check_in"
+
+    /// A non-empty string, trimmed; nil for null, absent or blank.
+    static func text(_ v: Any?) -> String? {
+        guard let s = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return s
+    }
+
+    /// The check-in explanation's points, led by whose address this is
+    /// when the server said (contract: "Checking in for your address in
+    /// <area>, <region>, for <operator>").
+    static func explanationBullets(area: String?, region: String?, operatorName: String?) -> [String] {
+        (AddressProgressCopy.checkingInFor(area: area, region: region, operatorName: operatorName).map { [$0] } ?? []) + [
+            "We take a short location reading while you are at the address.",
+            "Then a selfie, to confirm it is you.",
+            "We tell you the result straight away.",
+        ]
+    }
 
     static func date(_ v: Any?) -> Date? {
         guard let s = v as? String else { return nil }

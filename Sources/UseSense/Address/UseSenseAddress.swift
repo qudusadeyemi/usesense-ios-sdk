@@ -302,11 +302,7 @@ final class AddressModule {
     /// The check-in explanation's points, led by whose address this is
     /// (R12) when the progress has said.
     static func checkInBullets(_ progress: AddressProgress?) -> [String] {
-        (progress.map(AddressProgressCopy.whose) ?? []) + [
-            "We take a short location reading while you are at the address.",
-            "Then a selfie, to confirm it is you.",
-            "We tell you the result straight away.",
-        ]
+        CheckInCapture.explanationBullets(area: progress?.subjectArea, region: progress?.subjectRegion, operatorName: progress?.operatorName)
     }
 
     func presentCheckIn(over host: UIViewController, model: AddressProgressModel) {

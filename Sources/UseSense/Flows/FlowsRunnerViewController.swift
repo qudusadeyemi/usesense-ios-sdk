@@ -794,11 +794,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         let host = UIHostingController(rootView: CaptureExplanationView(
             title: "Check in at your address",
             message: "This takes about 10 seconds: a quick location reading, then a selfie.",
-            bullets: [
-                "We take a short location reading while you are at the address.",
-                "Then a selfie, to confirm it is you.",
-                "We tell you the result straight away.",
-            ],
+            // Whose address this is, from the action, before the selfie.
+            bullets: CheckInCapture.explanationBullets(area: spec.subjectArea, region: spec.subjectRegion, operatorName: spec.operatorName),
             primaryTitle: "Start check-in",
             secondaryTitle: "Cancel",
             brandColor: USColors.primary,

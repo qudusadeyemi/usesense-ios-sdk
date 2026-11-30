@@ -617,7 +617,7 @@ final class AddressWindowsTests: XCTestCase {
         XCTAssertEqual(p.subjectRegion, "Lagos")
         XCTAssertEqual(p.operatorName, "Acme Bank")
         XCTAssertEqual(AddressProgressCopy.whose(p), ["Address: Ikeja, Lagos", "Requested by Acme Bank"])
-        XCTAssertEqual(AddressModule.checkInBullets(p).prefix(2), ["Address: Ikeja, Lagos", "Requested by Acme Bank"],
+        XCTAssertEqual(AddressModule.checkInBullets(p).first, "Checking in for your address in Ikeja, Lagos, for Acme Bank.",
                        "the check-in explanation leads with whose address it is")
         let regionOnly = try XCTUnwrap(AddressProgress.decode(progressBody("win_1", area: nil, region: "Lagos", operatorName: nil)))
         XCTAssertEqual(AddressProgressCopy.whose(regionOnly), ["Address: Lagos"])
