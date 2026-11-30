@@ -130,11 +130,7 @@ struct DoorPhotoScreen: View {
             CaptureExplanationView(
                 title: "Show us your front door",
                 message: "Take 1 to 3 photos of the front of the building, from outside. They help confirm the place.",
-                bullets: [
-                    "Photos are taken with the camera here. You cannot pick one from your gallery.",
-                    "We note your location when each photo is taken.",
-                    "Faces and number plates are blurred before anything is stored.",
-                ],
+                bullets: DoorPhotoCapture.explanationBullets,
                 primaryTitle: model.offersContinueWithoutPhotos ? "Continue without photos" : "Open the camera",
                 secondaryTitle: model.offersContinueWithoutPhotos ? (model.cameraError == .denied ? "Open Settings" : nil) : "Cancel",
                 brandColor: brandColor,

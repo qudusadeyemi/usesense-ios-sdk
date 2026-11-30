@@ -66,6 +66,15 @@ enum DoorPhotoCapture {
         case denied, unavailable
     }
 
+    /// What our screen says before the camera (PR-3), recorded as
+    /// `address.door_capture` at `AddressConsent.doorCapture.textVersion`.
+    /// No client may say the photos are blurred until a blur service exists
+    /// (contract, R13), so nothing here does.
+    static let explanationBullets = [
+        "Photos are taken with the camera here. You cannot pick one from your gallery.",
+        "We note your location when each photo is taken.",
+    ]
+
     /// DR-16: the in-camera framing guidance.
     static let guidance = "Step back so the door and any signboard fit in the picture."
 

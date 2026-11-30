@@ -331,6 +331,15 @@ final class DoorPhotoCaptureTests: XCTestCase {
         XCTAssertEqual(((photos[0]["burst"] as? [String: Any])?["readings"] as? [Any])?.count, 1)
     }
 
+    /// I2 (R13): nothing on the door screen says the photos are blurred,
+    /// and the text version moved on with the words.
+    func test_theDoorScreenMakesNoBlurClaim_andItsTextVersionMovedOn() {
+        for bullet in DoorPhotoCapture.explanationBullets {
+            XCTAssertFalse(bullet.lowercased().contains("blur"), bullet)
+        }
+        XCTAssertEqual(AddressConsent.doorCapture.textVersion, "ios-door-capture-2")
+    }
+
     func test_noPhotoPossible_sendsCameraErrorWithEmptyPhotos() throws {
         for error in [DoorPhotoCapture.CameraError.denied, .unavailable] {
             let inputs = DoorPhotoCapture.buildInputs([], cameraError: error)

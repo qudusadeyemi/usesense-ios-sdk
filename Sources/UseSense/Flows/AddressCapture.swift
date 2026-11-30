@@ -561,7 +561,7 @@ enum AddressConsent {
 
     static let claim = Purpose(key: "address.claim", textVersion: "ios-address-claim-1", screenId: "ios/address/claim-intro")
     static let checkIn = Purpose(key: "address.check_in", textVersion: "ios-check-in-1", screenId: "ios/address/check-in-intro")
-    static let doorCapture = Purpose(key: "address.door_capture", textVersion: "ios-door-capture-1", screenId: "ios/address/door-intro")
+    static let doorCapture = Purpose(key: "address.door_capture", textVersion: "ios-door-capture-2", screenId: "ios/address/door-intro")
 
     /// The copy ships in English only (NT-7), so the locale is the language
     /// the text was shown in.
