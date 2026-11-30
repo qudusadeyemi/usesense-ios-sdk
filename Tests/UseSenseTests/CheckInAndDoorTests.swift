@@ -34,7 +34,7 @@ final class CheckInCaptureTests: XCTestCase {
         let inputs = CheckInCapture.buildInputs(
             sessionId: "sess_1", burstId: "b1",
             readings: [reading(6.6401, 3.3712, ago: 3), reading(6.6402, 3.3713, acc: 8, ago: 1)],
-            now: now
+            burstEndedAt: now
         )
         XCTAssertEqual(Set(inputs.keys), ["session_id", "burst"], "the client never sends a result (SDK-34)")
         XCTAssertEqual(inputs["session_id"] as? String, "sess_1")
@@ -53,7 +53,7 @@ final class CheckInCaptureTests: XCTestCase {
 
     func test_aSimulatedReadingIsSentAsMockTrue_notDropped() throws {
         // SDK-34: the server decides what a mocked reading means.
-        let burst = CheckInCapture.burst(id: "b", readings: [reading(6.64, 3.37, simulated: true)], now: now)
+        let burst = CheckInCapture.burst(id: "b", readings: [reading(6.64, 3.37, simulated: true)], endedAt: now)
         let readings = try XCTUnwrap(burst["readings"] as? [[String: Any]])
         XCTAssertEqual(readings.first?["mock"] as? Bool, true)
     }
@@ -82,7 +82,7 @@ final class CheckInCaptureTests: XCTestCase {
     }
 
     func test_unknownAccuracyIsNull_andDoesNotDropTheReading() throws {
-        let burst = CheckInCapture.burst(id: "b", readings: [reading(6.64, 3.37, acc: -1), reading(6.64, 3.37, acc: .nan)], now: now)
+        let burst = CheckInCapture.burst(id: "b", readings: [reading(6.64, 3.37, acc: -1), reading(6.64, 3.37, acc: .nan)], endedAt: now)
         let readings = try XCTUnwrap(burst["readings"] as? [[String: Any]])
         XCTAssertEqual(readings.count, 2)
         XCTAssertTrue(readings.allSatisfy { $0["accuracy_m"] is NSNull })
@@ -98,12 +98,12 @@ final class CheckInCaptureTests: XCTestCase {
             reading(6.64, 181),                     // out of range
             reading(0.0002, 0),                     // near the equator, not null island: kept
             reading(6.64, 3.37, ago: 60),           // exactly 60 s: kept
-        ], now: now)
+        ], endedAt: now)
         XCTAssertEqual((burst["readings"] as? [[String: Any]])?.count, 2)
     }
 
     func test_aBurstWithNoUsableReadingIsSentEmpty_neverOmitted() throws {
-        let inputs = CheckInCapture.buildInputs(sessionId: "s", burstId: "b", readings: [reading(0, 0)], now: now)
+        let inputs = CheckInCapture.buildInputs(sessionId: "s", burstId: "b", readings: [reading(0, 0)], burstEndedAt: now)
         let burst = try XCTUnwrap(inputs["burst"] as? [String: Any])
         XCTAssertEqual(burst["burst_id"] as? String, "b")
         XCTAssertEqual((burst["readings"] as? [Any])?.count, 0)
@@ -205,6 +205,29 @@ final class LocationBurstCollectorTests: XCTestCase {
         XCTAssertEqual(readings, [])
     }
 
+    /// I1: a burst is aged against its own end, not the submit. A selfie
+    /// that takes two minutes must not drop the burst's readings.
+    func test_aBurstIsAgedAgainstItsOwnEnd_notTheSubmit() throws {
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let fixer = makeFixer(FakeManager())
+        let collector = LocationBurstCollector(fixer: fixer, now: { clock })
+        collector.start(timeoutMs: 20_000, accuracyTargetM: nil)
+        fixer.handleLocations([CLLocation(coordinate: .init(latitude: 6.64, longitude: 3.37), altitude: 0, horizontalAccuracy: 12, verticalAccuracy: 0, timestamp: Date())])
+        let readingAt = try XCTUnwrap(collector.readings.first?.timestamp)
+        clock = readingAt.addingTimeInterval(15)
+        scheduled.forEach { $0.perform() } // the burst's budget runs out
+        XCTAssertEqual(collector.endedAt, clock, "the end is stamped when the burst ends")
+        clock = clock.addingTimeInterval(120) // the selfie takes two minutes
+        collector.cancel()
+        XCTAssertEqual(collector.endedAt, readingAt.addingTimeInterval(15), "a later cancel does not move the end")
+        let inputs = CheckInCapture.buildInputs(
+            sessionId: "s", burstId: "b", readings: collector.readings, burstEndedAt: try XCTUnwrap(collector.endedAt)
+        )
+        XCTAssertEqual(((inputs["burst"] as? [String: Any])?["readings"] as? [Any])?.count, 1)
+        // Aged against the submit instead, the reading would have been dropped.
+        XCTAssertEqual((CheckInCapture.burst(id: "b", readings: collector.readings, endedAt: clock)["readings"] as? [Any])?.count, 0)
+    }
+
     func test_cancelKeepsWhatWasHeld() {
         let fixer = makeFixer(FakeManager())
         let collector = LocationBurstCollector(fixer: fixer)
@@ -280,9 +303,10 @@ final class DoorPhotoCaptureTests: XCTestCase {
         let t = Date(timeIntervalSince1970: 1_800_000_000)
         let inputs = DoorPhotoCapture.buildInputs([
             DoorPhotoCapture.Photo(documentId: "doc_1", capturedAt: t, burstId: "b1",
-                                   readings: [LocationReading(latitude: 6.64, longitude: 3.37, accuracyM: 9, timestamp: t, simulated: false)]),
-            DoorPhotoCapture.Photo(documentId: "doc_2", capturedAt: t, burstId: "b2", readings: []),
-        ], cameraError: .denied, now: t)
+                                   readings: [LocationReading(latitude: 6.64, longitude: 3.37, accuracyM: 9, timestamp: t, simulated: false)],
+                                   burstEndedAt: t),
+            DoorPhotoCapture.Photo(documentId: "doc_2", capturedAt: t, burstId: "b2", readings: [], burstEndedAt: t),
+        ], cameraError: .denied)
         XCTAssertEqual(Set(inputs.keys), ["capability", "photos"], "camera_error only when there are no photos")
         XCTAssertEqual(inputs["capability"] as? String, "photo")
         let photos = try XCTUnwrap(inputs["photos"] as? [[String: Any]])
@@ -292,6 +316,19 @@ final class DoorPhotoCaptureTests: XCTestCase {
         XCTAssertEqual(((photos[0]["burst"] as? [String: Any])?["readings"] as? [Any])?.count, 1)
         XCTAssertEqual((photos[1]["burst"] as? [String: Any])?["burst_id"] as? String, "b2", "an empty burst is still sent")
         XCTAssertEqual(((photos[1]["burst"] as? [String: Any])?["readings"] as? [Any])?.count, 0)
+    }
+
+    /// I1: each photo's burst is aged against that burst's end, so a photo
+    /// taken minutes before Continue keeps its readings.
+    func test_aPhotosBurstIsAgedAgainstItsOwnEnd() throws {
+        let t = Date().addingTimeInterval(-600)
+        let inputs = DoorPhotoCapture.buildInputs([
+            DoorPhotoCapture.Photo(documentId: "doc_1", capturedAt: t, burstId: "b1",
+                                   readings: [LocationReading(latitude: 6.64, longitude: 3.37, accuracyM: 9, timestamp: t.addingTimeInterval(2), simulated: false)],
+                                   burstEndedAt: t.addingTimeInterval(10)),
+        ])
+        let photos = try XCTUnwrap(inputs["photos"] as? [[String: Any]])
+        XCTAssertEqual(((photos[0]["burst"] as? [String: Any])?["readings"] as? [Any])?.count, 1)
     }
 
     func test_noPhotoPossible_sendsCameraErrorWithEmptyPhotos() throws {
@@ -329,7 +366,7 @@ final class DoorPhotoCaptureTests: XCTestCase {
         let model = DoorPhotoModel(spec: DoorPhotoCaptureSpec())
         model.announce = { _ in }
         XCTAssertFalse(model.canContinue)
-        let p = DoorPhotoCapture.Photo(documentId: "d", capturedAt: Date(), burstId: "b", readings: [])
+        let p = DoorPhotoCapture.Photo(documentId: "d", capturedAt: Date(), burstId: "b", readings: [], burstEndedAt: Date())
         for _ in 0..<3 { model.add(.init(thumbnail: UIImage(), photo: p)) }
         XCTAssertTrue(model.canContinue)
         XCTAssertFalse(model.canTakeMore)
@@ -345,7 +382,7 @@ final class DoorPhotoCaptureTests: XCTestCase {
         model.cameraError = .denied
         XCTAssertTrue(model.offersContinueWithoutPhotos)
         XCTAssertTrue(model.canContinue)
-        model.add(.init(thumbnail: UIImage(), photo: DoorPhotoCapture.Photo(documentId: "d", capturedAt: Date(), burstId: "b", readings: [])))
+        model.add(.init(thumbnail: UIImage(), photo: DoorPhotoCapture.Photo(documentId: "d", capturedAt: Date(), burstId: "b", readings: [], burstEndedAt: Date())))
         XCTAssertFalse(model.offersContinueWithoutPhotos, "a photo was taken after all")
     }
 }

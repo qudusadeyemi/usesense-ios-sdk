@@ -134,20 +134,23 @@ enum DoorPhotoCapture {
         let capturedAt: Date
         let burstId: String
         let readings: [LocationReading]
+        /// When this photo's burst ended. Its readings are aged against this,
+        /// never against the moment the step is sent.
+        let burstEndedAt: Date
     }
 
     /// The `inputs` of the door advance, exactly the contract's:
     /// `{capability: "photo", photos: [{document_id, captured_at, burst}],
     /// camera_error?}`. `camera_error` only when no photo could be taken, and
     /// then `photos` is `[]`.
-    static func buildInputs(_ photos: [Photo], cameraError: CameraError? = nil, now: Date = Date()) -> [String: Any] {
+    static func buildInputs(_ photos: [Photo], cameraError: CameraError? = nil) -> [String: Any] {
         var out: [String: Any] = [
             "capability": "photo",
             "photos": photos.map { p -> [String: Any] in
                 [
                     "document_id": p.documentId,
                     "captured_at": CheckInCapture.isoString(p.capturedAt),
-                    "burst": CheckInCapture.burst(id: p.burstId, readings: p.readings, now: now),
+                    "burst": CheckInCapture.burst(id: p.burstId, readings: p.readings, endedAt: p.burstEndedAt),
                 ]
             },
         ]

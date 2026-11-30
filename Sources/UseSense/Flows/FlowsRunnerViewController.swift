@@ -854,12 +854,16 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         showSpinner(message: "Sending your check-in")
         Task {
             var readings: [LocationReading] = []
+            var burstEndedAt = Date()
             #if canImport(CoreLocation)
             if let collector = checkInCollector {
                 // The burst has been running through the selfie, so this is
                 // usually immediate; it never waits past the burst's budget.
                 readings = await collector.settle(timeoutNs: UInt64(waitMs) * 1_000_000)
                 collector.cancel()
+                // Aged against the burst's own end, not this submit: a
+                // selfie can take longer than the contract's 60 seconds.
+                burstEndedAt = collector.endedAt ?? burstEndedAt
             }
             checkInCollector = nil
             #endif
@@ -867,7 +871,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             // the result at the top level as `check_in`. Its words are shown
             // before the run moves on.
             await advance(
-                inputs: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings),
+                inputs: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
                 beforeRender: { [weak self] next, proceed in
                     guard let self, let result = next.checkIn else { return proceed() }
                     self.presentCheckInResult(result, then: proceed)
@@ -1037,9 +1041,11 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 result = nil
             }
             var readings: [LocationReading] = []
+            var burstEndedAt = Date()
             #if canImport(CoreLocation)
             readings = await burst.settle(timeoutNs: UInt64(DoorPhotoCapture.photoBurstMs) * 1_000_000)
             burst.cancel()
+            burstEndedAt = burst.endedAt ?? burstEndedAt
             #endif
             guard let self, let model, self.doorModel === model else { return }
             model.uploading = false
@@ -1049,7 +1055,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             }
             model.add(DoorPhotoModel.Taken(
                 thumbnail: thumbnail,
-                photo: DoorPhotoCapture.Photo(documentId: result.documentId, capturedAt: shutterAt, burstId: burstId, readings: readings)
+                photo: DoorPhotoCapture.Photo(documentId: result.documentId, capturedAt: shutterAt, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt)
             ))
         }
     }

@@ -246,7 +246,11 @@ final class AddressModule {
                         let readings = await collector.settle(timeoutNs: UInt64(CheckInCapture.maxBurstMs) * 1_000_000)
                         collector.cancel()
                         self.checkInCollector = nil
-                        let inputs = CheckInCapture.buildInputs(sessionId: decision.sessionId, burstId: burstId, readings: readings)
+                        // Aged against the burst's end, not this submit.
+                        let inputs = CheckInCapture.buildInputs(
+                            sessionId: decision.sessionId, burstId: burstId, readings: readings,
+                            burstEndedAt: collector.endedAt ?? Date()
+                        )
                         do {
                             let answer = try await client.submitCheckIn(token: token, inputs: inputs)
                             model.checkInFinished(message: answer.message)

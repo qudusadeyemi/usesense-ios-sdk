@@ -199,7 +199,7 @@ final class AddressModuleClientTests: XCTestCase {
         XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer obs_secret")
         XCTAssertEqual(try JSONSerialization.jsonObject(with: r.httpBody!) as? [String: String], ["purpose": "check_in"])
 
-        let inputs = CheckInCapture.buildInputs(sessionId: "sess_1", burstId: "b1", readings: [])
+        let inputs = CheckInCapture.buildInputs(sessionId: "sess_1", burstId: "b1", readings: [], burstEndedAt: Date())
         let result = try await c.submitCheckIn(token: token, inputs: inputs)
         XCTAssertEqual(result, CheckInResult(result: "counted", unitDate: "2027-01-15", messageKey: "check_in.counted"))
         r = try XCTUnwrap(captured.value)

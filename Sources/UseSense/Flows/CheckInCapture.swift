@@ -162,8 +162,12 @@ public enum CheckInCapture {
     /// The contract's burst: `{burst_id, readings}`. With no usable reading
     /// it is `{burst_id, readings: []}`, never omitted. Simulated readings
     /// are kept and marked: the server decides what they mean (SDK-34).
-    static func burst(id: String, readings: [LocationReading], now: Date = Date()) -> [String: Any] {
-        let kept = readings.filter { isSendable($0, burstEndedAt: now) }
+    ///
+    /// `endedAt` is when the burst itself ended (the collector's `endedAt`),
+    /// never the time of the submit: a selfie or an upload can take longer
+    /// than a minute, and the 60-second rule is about the burst.
+    static func burst(id: String, readings: [LocationReading], endedAt: Date) -> [String: Any] {
+        let kept = readings.filter { isSendable($0, burstEndedAt: endedAt) }
         return [
             "burst_id": id,
             "readings": kept.sorted { $0.timestamp < $1.timestamp }.map(reading),
@@ -172,10 +176,10 @@ public enum CheckInCapture {
 
     /// The `inputs` of the check-in advance, exactly `{burst, session_id}`.
     /// Nothing about the result: the server decides it.
-    static func buildInputs(sessionId: String, burstId: String, readings: [LocationReading], now: Date = Date()) -> [String: Any] {
+    static func buildInputs(sessionId: String, burstId: String, readings: [LocationReading], burstEndedAt: Date) -> [String: Any] {
         [
             "session_id": sessionId,
-            "burst": burst(id: burstId, readings: readings, now: now),
+            "burst": burst(id: burstId, readings: readings, endedAt: burstEndedAt),
         ]
     }
 
@@ -194,12 +198,18 @@ final class LocationBurstCollector {
     private var keptReadings: [LocationReading] = []
     private(set) var lastUpdate: LocationFixer.Update?
     private(set) var finished = false
+    /// When the burst ended, whatever ended it (the budget, the target, a
+    /// denial, `settle`'s bound or `cancel`). The contract's 60-second rule
+    /// is measured from here, not from the submit.
+    private(set) var endedAt: Date?
     private var fixer: LocationFixer?
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private let now: () -> Date
     var onUpdate: ((LocationFixer.Update) -> Void)?
 
-    init(fixer: LocationFixer = LocationFixer()) {
+    init(fixer: LocationFixer = LocationFixer(), now: @escaping () -> Date = Date.init) {
         self.fixer = fixer
+        self.now = now
     }
 
     func start(timeoutMs: Int, accuracyTargetM: Double?) {
@@ -235,6 +245,7 @@ final class LocationBurstCollector {
     }
 
     private func markFinished() {
+        if endedAt == nil { endedAt = now() }
         finished = true
         let pending = waiters
         waiters = []
