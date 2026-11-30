@@ -225,8 +225,6 @@ protocol ObservationDevice: AnyObject {
     func notifications() async -> PermissionState
     func requestNotifications() async
     var isActive: Bool { get }
-    /// Seconds since the phone started (for `boot_at`).
-    var uptime: TimeInterval { get }
     func beginBackgroundWork() -> UIBackgroundTaskIdentifier
     func endBackgroundWork(_ id: UIBackgroundTaskIdentifier)
 }
@@ -269,7 +267,6 @@ final class SystemObservationDevice: ObservationDevice {
     }
 
     var isActive: Bool { UIApplication.shared.applicationState == .active }
-    var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     /// The system's background time for one wake. Ended when the work is
     /// done, or by the system's expiry (an unended task gets the app killed).

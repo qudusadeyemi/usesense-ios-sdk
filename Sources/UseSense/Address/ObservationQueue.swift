@@ -66,8 +66,8 @@ final class ObservationSealer {
     }
 }
 
-/// One frozen batch, as the uploader sends it.
-struct QueuedBatch: Equatable {
+/// One frozen batch, as the uploader sends it. A class for size (SDK-1).
+final class QueuedBatch: Equatable {
     let batchId: String
     let windowId: String
     let seq: Int
@@ -78,6 +78,17 @@ struct QueuedBatch: Equatable {
     let droppedSince: Date?
     /// The bursts it carries, so a 413 can give them back.
     let bursts: [[String: Any]]
+
+    init(batchId: String, windowId: String, seq: Int, body: Data, readings: Int, dropped: Int, droppedSince: Date?, bursts: [[String: Any]]) {
+        self.batchId = batchId
+        self.windowId = windowId
+        self.seq = seq
+        self.body = body
+        self.readings = readings
+        self.dropped = dropped
+        self.droppedSince = droppedSince
+        self.bursts = bursts
+    }
 
     static func == (a: QueuedBatch, b: QueuedBatch) -> Bool {
         a.batchId == b.batchId && a.windowId == b.windowId && a.seq == b.seq && a.body == b.body

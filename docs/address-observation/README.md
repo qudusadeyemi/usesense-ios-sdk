@@ -82,8 +82,8 @@ The SDK's `PrivacyInfo.xcprivacy` declares what it collects; your app's privacy 
 | Physical Address | Yes | Yes | No | App Functionality |
 | Photos or Videos (selfie, door photos) | Yes | Yes | No | App Functionality |
 
-The manifest also declares the system boot time API (`NSPrivacyAccessedAPICategorySystemBootTime`), read for the
-heartbeat.
+The address module reads no boot time. The manifest's system boot time entry
+(`NSPrivacyAccessedAPICategorySystemBootTime`) is there for the SDK's device signals.
 
 ## 5. Review notes (template)
 

@@ -282,11 +282,19 @@ struct ObservationGeofence: Equatable {
 
 /// Everything the module keeps about one window it observes. The token
 /// itself stays in the Phase 1 token store; this holds no secret.
-struct ObservationWindow {
+/// A class, not a struct: about 30 fields, and a reference keeps the value
+/// witness code for copying them out of the binary (SDK-1).
+final class ObservationWindow {
     var windowId: String
-    var profile: String = "home"
+    var profile: String
     /// `passive` or `check_in` (the server's word).
     var route: String
+
+    init(windowId: String, profile: String = "home", route: String) {
+        self.windowId = windowId
+        self.profile = profile
+        self.route = route
+    }
     var collectFrom: Date?
     var collectUntil: Date?
     var endsAt: Date?
@@ -346,13 +354,21 @@ struct ObservationWindow {
     var wantsWifi: Bool { radioWifi && pepper != nil }
 }
 
-/// The setup answer (contract section 3, 200).
-struct ObservationSetupAnswer {
+/// The setup answer (contract section 3, 200). A class for size (SDK-1).
+final class ObservationSetupAnswer {
     let token: String
     let tokenExpiresAt: Date?
     let window: ObservationWindow
     let state: String?
     let prompts: [AddressLocalPrompt]
+
+    init(token: String, tokenExpiresAt: Date?, window: ObservationWindow, state: String?, prompts: [AddressLocalPrompt]) {
+        self.token = token
+        self.tokenExpiresAt = tokenExpiresAt
+        self.window = window
+        self.state = state
+        self.prompts = prompts
+    }
 
     static func decode(_ json: Any?, fallbackWindowId: String?, profile: String) -> ObservationSetupAnswer? {
         guard let r = json as? [String: Any], let token = CheckInCapture.text(r["observation_token"]),
@@ -364,7 +380,7 @@ struct ObservationSetupAnswer {
             guard let v = (d[k] as? NSNumber)?.intValue, v > 0 else { return fallback }
             return v
         }
-        var w = ObservationWindow(windowId: windowId, profile: profile, route: (r["route"] as? String) == "passive" ? "passive" : "check_in")
+        let w = ObservationWindow(windowId: windowId, profile: profile, route: (r["route"] as? String) == "passive" ? "passive" : "check_in")
         w.collectFrom = CheckInCapture.date(r["collect_from"])
         w.collectUntil = CheckInCapture.date(r["collect_until"])
         w.endsAt = CheckInCapture.date(r["ends_at"])
@@ -388,8 +404,8 @@ struct ObservationSetupAnswer {
     }
 }
 
-/// The command envelope (contract section 7).
-struct ObservationEnvelope {
+/// The command envelope (contract section 7). A class for size (SDK-1).
+final class ObservationEnvelope {
     struct Retune {
         var stillSeconds: Int?
         var periodMarginMinutes: Int?
@@ -405,6 +421,16 @@ struct ObservationEnvelope {
     let prompts: [AddressLocalPrompt]
     let health: String?
     let route: String?
+
+    init(ack: String?, command: String, stopReason: String?, retune: Retune?, prompts: [AddressLocalPrompt], health: String?, route: String?) {
+        self.ack = ack
+        self.command = command
+        self.stopReason = stopReason
+        self.retune = retune
+        self.prompts = prompts
+        self.health = health
+        self.route = route
+    }
 
     static func decode(_ json: Any?) -> ObservationEnvelope? {
         guard let r = json as? [String: Any] else { return nil }
@@ -718,7 +744,7 @@ extension ObservationWindow {
         return d
     }
 
-    init?(stored d: [String: Any]) {
+    convenience init?(stored d: [String: Any]) {
         guard let id = d["w"] as? String, let route = d["r"] as? String else { return nil }
         self.init(windowId: id, profile: (d["p"] as? String) ?? "home", route: route)
         func date(_ k: String) -> Date? { (d[k] as? Double).map(Date.init(timeIntervalSince1970:)) }

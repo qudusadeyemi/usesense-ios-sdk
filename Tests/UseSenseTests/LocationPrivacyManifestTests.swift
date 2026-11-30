@@ -33,8 +33,10 @@ final class LocationPrivacyManifestTests: XCTestCase {
         }
     }
 
-    /// Phase 2: motion activity (fitness) during background observation,
-    /// and the system boot time read for the heartbeat's boot_at.
+    /// Phase 2: motion activity (fitness) during background observation.
+    /// The system boot time API stays declared because the device signals
+    /// (DeviceSignalCollector uptime_ms) read systemUptime; the address
+    /// module does not.
     func test_declaresFitness_andSystemBootTime_forObservation() throws {
         let entry = try XCTUnwrap(
             try collectedTypes().first { $0["NSPrivacyCollectedDataType"] as? String == "NSPrivacyCollectedDataTypeFitness" },

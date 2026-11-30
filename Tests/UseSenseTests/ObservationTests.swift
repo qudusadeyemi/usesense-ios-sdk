@@ -71,7 +71,6 @@ final class FakeObsDevice: ObservationDevice {
     var powerValue = ObservationPower(batteryPct: 80, charging: false, lowPowerMode: false, backgroundRefresh: "available")
     var notificationState: PermissionState = .granted
     var isActive = false
-    var uptime: TimeInterval = 3600
     var begun = 0
     var ended = 0
     func power() -> ObservationPower { powerValue }
@@ -244,11 +243,15 @@ final class ObservationWireTests: XCTestCase {
     /// period; significant changes and periodic wakes only in the daily
     /// period plus the margin.
     func test_collectionGating() {
-        var w = ObservationWindow(windowId: "w1", route: "passive")
-        w.collectFrom = at("2026-12-01T12:00:00Z")
-        w.collectUntil = at("2026-12-05T12:00:00Z")
-        w.dailyPeriod = DailyPeriod(start: "21:00", end: "06:00")
-        w.periodMarginMinutes = 60
+        func window() -> ObservationWindow {
+            let w = ObservationWindow(windowId: "w1", route: "passive")
+            w.collectFrom = at("2026-12-01T12:00:00Z")
+            w.collectUntil = at("2026-12-05T12:00:00Z")
+            w.dailyPeriod = DailyPeriod(start: "21:00", end: "06:00")
+            w.periodMarginMinutes = 60
+            return w
+        }
+        let w = window()
         XCTAssertFalse(w.allows(trigger: "significant_change", at: at("2026-12-02T14:00:00Z"), calendar: utc))
         XCTAssertTrue(w.allows(trigger: "significant_change", at: at("2026-12-02T20:15:00Z"), calendar: utc), "an hour before")
         XCTAssertTrue(w.allows(trigger: "periodic", at: at("2026-12-03T03:00:00Z"), calendar: utc))
@@ -258,18 +261,22 @@ final class ObservationWireTests: XCTestCase {
         XCTAssertTrue(w.allows(trigger: "visit", at: at("2026-12-02T14:00:00Z"), calendar: utc))
         XCTAssertFalse(w.allows(trigger: "geofence_enter", at: at("2026-12-01T11:00:00Z"), calendar: utc), "before collect_from")
         XCTAssertFalse(w.allows(trigger: "geofence_enter", at: at("2026-12-05T12:00:00Z"), calendar: utc), "from collect_until")
-        var stopped = w
+        let stopped = window()
         stopped.stopped = true
         XCTAssertFalse(stopped.allows(trigger: "geofence_enter", at: at("2026-12-02T22:00:00Z"), calendar: utc))
-        var checkIn = w
+        let checkIn = window()
         checkIn.route = "check_in"
         XCTAssertFalse(checkIn.allows(trigger: "geofence_enter", at: at("2026-12-02T22:00:00Z"), calendar: utc))
     }
 
     /// Section 7: every field present is applied; stop, then route.
     func test_envelope_everyCommand() throws {
-        var w = ObservationWindow(windowId: "w1", route: "passive")
-        w.geofence = ObservationGeofence(lat: 6.6, lng: 3.35, radiusM: 150, outerRadiusM: 500)
+        func window() -> ObservationWindow {
+            let w = ObservationWindow(windowId: "w1", route: "passive")
+            w.geofence = ObservationGeofence(lat: 6.6, lng: 3.35, radiusM: 150, outerRadiusM: 500)
+            return w
+        }
+        var w = window()
         let retune = try XCTUnwrap(ObservationEnvelope.decode([
             "ack": "b1", "command": "continue", "health": "degraded", "route": "passive",
             "retune": ["cadence": ["still_seconds": 1200], "geofence": ["centre": ["lat": 6.61, "lng": 3.36], "radius_m": 150],
@@ -288,18 +295,18 @@ final class ObservationWireTests: XCTestCase {
         XCTAssertEqual(retune.prompts.map(\.notificationId), ["n1"])
 
         let stop = try XCTUnwrap(ObservationEnvelope.decode(["ack": NSNull(), "command": "stop", "stop_reason": "customer", "health": "working", "route": "passive"]))
-        var s = w
+        var s = window()
         XCTAssertTrue(stop.apply(to: &s).stop)
         XCTAssertEqual(s.stopReason, "customer")
 
         let route = try XCTUnwrap(ObservationEnvelope.decode(["ack": "b2", "command": "continue", "health": "working", "route": "check_in"]))
-        var c = w
+        var c = window()
         XCTAssertTrue(route.apply(to: &c).stop, "route check_in stops background collection")
         XCTAssertEqual(c.route, "check_in")
         XCTAssertFalse(c.isCollecting)
 
         let prompt = try XCTUnwrap(ObservationEnvelope.decode(["command": "prompt", "prompts": [["notification_id": "n2", "title": "t", "body": "b"]], "route": "passive"]))
-        var p = w
+        var p = window()
         XCTAssertFalse(prompt.apply(to: &p).stop)
         XCTAssertEqual(prompt.prompts.count, 1)
     }
@@ -332,7 +339,7 @@ final class ObservationWireTests: XCTestCase {
 
     /// The window survives a relaunch exactly (stored as a plain JSON object).
     func test_windowStorage_roundTrips() {
-        var w = ObservationWindow(windowId: "w1", profile: "shop", route: "passive")
+        let w = ObservationWindow(windowId: "w1", profile: "shop", route: "passive")
         w.collectFrom = at("2026-12-01T00:00:00Z"); w.collectUntil = at("2026-12-08T00:00:00Z"); w.lastUploadAt = at("2026-12-02T00:00:00Z")
         w.dailyPeriod = DailyPeriod(start: "21:00", end: "06:00"); w.geofence = ObservationGeofence(lat: 6.6, lng: 3.35, radiusM: 150, outerRadiusM: nil)
         w.pepper = "p"; w.radioWifi = true; w.activityConsented = true; w.haltedToken = "obs_x"; w.batchReadingLimit = 7; w.failures = 2
@@ -352,16 +359,18 @@ final class ObservationWireTests: XCTestCase {
         XCTAssertEqual(ObservationBackoff.delay(failures: 40), 3600)
     }
 
-    /// Contract section 1, both shapes the server may send.
+    /// Contract section 1: the canonical shape `{kind: "capture", capture:
+    /// "observation", fallback}`; the older `{kind: "observation"}` still decodes.
     func test_observationAction_decodes() throws {
+        let config: [String: Any] = [
+            "profile": "home", "routes": ["passive", "check_in"], "background_ready": true,
+            "consent_texts": ["background_location": ["text_version": "address.background_location.v1", "screen_id": "address.setup.background_location"]],
+            "unannounced_check_in": ["slot_hours": 3],
+        ]
         let raw: [String: Any] = [
-            "kind": "observation", "step_id": "s1", "window_id": "w1",
-            "observationConfig": [
-                "profile": "home", "routes": ["passive", "check_in"], "background_ready": true,
-                "consent_texts": ["background_location": ["text_version": "address.background_location.v1", "screen_id": "address.setup.background_location"]],
-                "unannounced_check_in": ["slot_hours": 3],
-                "check_in": ["attestation_nonce": "an_x"],
-            ],
+            "kind": "capture", "capture": "observation", "toolId": "residency_digital", "step_id": "s1", "window_id": "w1",
+            "observationConfig": config,
+            "fallback": ["kind": "capture", "capture": "check_in", "toolId": "residency_digital", "window_id": "w1"],
         ]
         guard case .captureObservation(let spec) = try PendingAction.decode(raw) else { return XCTFail("not observation") }
         XCTAssertEqual(spec.windowId, "w1")
@@ -370,13 +379,15 @@ final class ObservationWireTests: XCTestCase {
         XCTAssertEqual(spec.backgroundConsent.screenId, "address.setup.background_location")
         XCTAssertEqual(spec.activityConsent, ObservationActionSpec.defaultActivityConsent)
         XCTAssertEqual(spec.unannouncedSlotHours, 3)
-        XCTAssertNotNil(spec.checkIn)
-        guard case .captureObservation(let capture) = try PendingAction.decode(["kind": "capture", "capture": "observation", "toolId": "residency_digital",
-                                                                                "fallback": ["kind": "capture", "capture": "check_in", "toolId": "residency_digital", "window_id": "w9"]]) else {
-            return XCTFail("capture shape")
+        XCTAssertEqual(spec.checkIn?.windowId, "w1", "the nested Phase 1 check_in fallback")
+        guard case .captureObservation(let bare) = try PendingAction.decode(["kind": "capture", "capture": "observation", "toolId": "residency_digital"]) else {
+            return XCTFail("capture shape without config")
         }
-        XCTAssertFalse(capture.allowsPassive, "background_ready absent: check-ins only")
-        XCTAssertEqual(capture.checkIn?.windowId, "w9", "the nested Phase 1 check_in fallback")
+        XCTAssertFalse(bare.allowsPassive, "background_ready absent: check-ins only")
+        guard case .captureObservation(let older) = try PendingAction.decode(["kind": "observation", "window_id": "w2", "observationConfig": config]) else {
+            return XCTFail("the older kind still decodes")
+        }
+        XCTAssertEqual(older.windowId, "w2")
     }
 
     /// SDK-5: observation is announced only when it can work here.
@@ -778,6 +789,21 @@ final class ObservationRuntimeTests: XCTestCase {
         XCTAssertNotNil(center.requests[ObservationRuntime.promptIdentifier(windowId: "w1", notificationId: "n1")], "setup's local prompts scheduled")
     }
 
+    /// Contract section 3: region is "available" at setup and registered on
+    /// the answer's geofence; the first heartbeat after reports it registered.
+    func test_firstHeartbeatAfterSetup_reportsRegionRegistered() async throws {
+        let r = runtime()
+        XCTAssertEqual(r.startForSetup().region, true, "available at setup")
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        let w = try XCTUnwrap(r.window("w1"))
+        let monitoring = try XCTUnwrap(r.heartbeat(for: w)["monitoring"] as? [String: Any])
+        XCTAssertEqual(monitoring["region"] as? Bool, true)
+        XCTAssertEqual(monitoring["visit"] as? Bool, true)
+        XCTAssertEqual(monitoring["significant_change"] as? Bool, true)
+        manager.regions = [:]
+        XCTAssertEqual((r.heartbeat(for: w)["monitoring"] as? [String: Any])?["region"] as? Bool, false, "what is actually registered")
+    }
+
     /// SDK-30 and section 9: no registration survives a stop.
     func test_stop_noRegistrationSurvives() async {
         let r = runtime()
@@ -834,7 +860,7 @@ final class ObservationRuntimeTests: XCTestCase {
         XCTAssertEqual(body["window_id"] as? String, "w1")
         let heartbeat = try XCTUnwrap(body["heartbeat"] as? [String: Any])
         XCTAssertEqual((heartbeat["fix"] as? [String: Any])?["lat"] as? Double, 6.601234, "the launch heartbeat carries one fix")
-        XCTAssertEqual(heartbeat["boot_at"] as? String, CheckInCapture.isoString(now.addingTimeInterval(-3600)), "boot_at from systemUptime")
+        XCTAssertNil(heartbeat["boot_at"], "iOS sends no boot time, nor anything derived from it")
         XCTAssertEqual((heartbeat["monitoring"] as? [String: Any])?["region"] as? Bool, true)
         XCTAssertNotNil(heartbeat["power"] as? [String: Any])
         XCTAssertEqual(hb.value(forHTTPHeaderField: "Authorization"), "Bearer obs_abc")

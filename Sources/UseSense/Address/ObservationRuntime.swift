@@ -275,7 +275,7 @@ final class ObservationRuntime: NSObject {
     /// here; starts collection when the route is passive, else stops what
     /// setup started.
     func adopt(_ answer: ObservationSetupAnswer, apiBaseURL: URL) {
-        var w = answer.window
+        let w = answer.window
         if let old = window(w.windowId) {
             w.lastFixAt = old.lastFixAt
             w.lastBackgroundWakeAt = old.lastBackgroundWakeAt
@@ -481,7 +481,6 @@ final class ObservationRuntime: NSObject {
         func iso(_ d: Date?) -> Any { d.map { CheckInCapture.isoString($0) as Any } ?? NSNull() }
         var h: [String: Any] = [
             "at": CheckInCapture.isoString(t),
-            "boot_at": CheckInCapture.isoString(t.addingTimeInterval(-device.uptime)),
             "permissions": permissions().json,
             "power": device.power().json,
             "location_services_on": manager.servicesEnabled,
