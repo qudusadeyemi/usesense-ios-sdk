@@ -1,0 +1,910 @@
+#if canImport(UIKit) && canImport(SwiftUI) && canImport(UserNotifications)
+import SwiftUI
+import UIKit
+import UserNotifications
+
+/// The address module, first cut (HaA spec 8.3, 8.10, 8.11): the observation
+/// token in the Keychain, the progress screen, local reminders for the window,
+/// and the `<your scheme>://prompt` deep link. No background location in
+/// this release.
+///
+/// ```swift
+/// // application(_:didFinishLaunchingWithOptions:)
+/// UseSenseAddress.configure(deepLinkScheme: "acmebank")
+/// // scene(_:openURLContexts:) or application(_:open:options:)
+/// if UseSenseAddress.handle(url: url) { UseSenseAddress.open(from: root) }
+/// // userNotificationCenter(_:didReceive:withCompletionHandler:)
+/// if UseSenseAddress.handle(notificationResponse: response) { UseSenseAddress.open(from: root) }
+/// ```
+public enum UseSenseAddress {
+    /// Sets your app's deep-link scheme and the API the module talks to.
+    /// Call once at launch, before returning from
+    /// `application(_:didFinishLaunchingWithOptions:)`.
+    ///
+    /// `deepLinkScheme` is your app's own URL scheme for address prompts,
+    /// the same value your organisation set as its deep link scheme in
+    /// Sense, registered as a URL type in your Info.plist. There is no
+    /// shared scheme: `handle(url:)` accepts only links on this one. A
+    /// scheme the contract does not allow (for example `http`, `tel` or
+    /// anything starting `usesense`) is refused, and then no link is
+    /// accepted.
+    public static func configure(deepLinkScheme: String, apiBaseURL: URL = URL(string: "https://api.usesense.ai")!) {
+        let scheme = AddressDeepLinkScheme.normalised(deepLinkScheme)
+        if scheme == nil {
+            USTrace.log("address: deep link scheme \"\(deepLinkScheme)\" is not allowed; no prompt link will be accepted")
+        }
+        AddressDeepLinkScheme.configured = scheme
+        onMain { AddressModule.shared.apiBaseURL = apiBaseURL }
+    }
+
+    /// The address check this device holds, read from the Keychain with no
+    /// network call. Nil when there is none, or its token has expired.
+    public static func status() -> ObservationStatus? {
+        AddressModule.defaultStore.load().map {
+            ObservationStatus(windowId: $0.windowId, claimId: $0.claimId, expiresAt: $0.expiresAt)
+        }
+    }
+
+    /// Handles a `<your scheme>://prompt` link, the scheme being the one
+    /// given to `configure`. Returns false for any other URL. A link with an
+    /// exchange code is swapped for a token in the background; call
+    /// `open(from:)` to show the progress screen.
+    @discardableResult
+    public static func handle(url: URL) -> Bool {
+        guard let prompt = AddressPrompt.parse(url, scheme: AddressDeepLinkScheme.configured) else { return false }
+        onMain { AddressModule.shared.accept(prompt) }
+        return true
+    }
+
+    /// Handles a tap on one of the module's local notifications. Returns
+    /// false for anyone else's.
+    @discardableResult
+    public static func handle(notificationResponse: UNNotificationResponse) -> Bool {
+        guard let url = AddressReminderPlanner.link(fromUserInfo: notificationResponse.notification.request.content.userInfo),
+              let prompt = AddressPrompt.parseLocal(url) else { return false }
+        onMain { AddressModule.shared.accept(prompt) }
+        return true
+    }
+
+    /// Presents the progress screen: the units, health, the next action,
+    /// reminders, and "What's collected and how to stop". `completion` runs
+    /// when the screen is closed.
+    public static func open(from presenter: UIViewController, completion: (() -> Void)? = nil) {
+        onMain { AddressModule.shared.open(from: presenter, completion: completion) }
+    }
+
+    /// The customer or the host stops the check: the server is told, and
+    /// the module's reminders are cancelled. The token is kept until the
+    /// server revokes it (SDK-30).
+    public static func stop(completion: ((Result<Void, FlowError>) -> Void)? = nil) {
+        onMain {
+            Task { @MainActor in
+                let result = await AddressModule.shared.stop()
+                completion?(result)
+            }
+        }
+    }
+
+    /// Forgets everything the module holds on this device: every window's
+    /// token, this install's exchange binding, and the module's reminders.
+    /// Call it when the person signs out of the host app. Nothing is sent to
+    /// the server: a check still running there carries on until it ends
+    /// (to stop it, call `stop` first). `completion` runs on the main
+    /// thread once everything is gone.
+    public static func clear(completion: (() -> Void)? = nil) {
+        onMain {
+            Task { @MainActor in
+                await AddressModule.shared.clear()
+                completion?()
+            }
+        }
+    }
+
+    /// Every entry point may be called from any thread (a wrapper's bridge
+    /// often is not on the main one). The work runs on the main actor, in
+    /// the order the calls were made.
+    private static func onMain(_ work: @escaping @MainActor () -> Void) {
+        Task { @MainActor in work() }
+    }
+}
+
+/// What `UseSenseAddress.status()` reports.
+public struct ObservationStatus: Sendable, Equatable {
+    public let windowId: String?
+    public let claimId: String?
+    public let expiresAt: Date?
+}
+
+// MARK: - The module
+
+@MainActor
+final class AddressModule {
+    static let shared = AddressModule()
+
+    /// The Keychain-backed store, readable from any thread.
+    #if canImport(Security)
+    nonisolated static let defaultStore = AddressTokenStore(storage: KeychainAddressSecretStorage())
+    #else
+    nonisolated static let defaultStore = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+    #endif
+
+    var apiBaseURL = URL(string: "https://api.usesense.ai")!
+    var store = AddressModule.defaultStore
+    var center: AddressNotificationCenter = SystemAddressNotificationCenter()
+    var makeClient: (URL) -> AddressModuleClient = { AddressModuleClient(baseURL: $0) }
+    var now: () -> Date = Date.init
+    /// The exchange's `binding` (contract): this install's id.
+    #if canImport(Security)
+    var bindingId: () -> String = { AddressBinding.id() }
+    #else
+    var bindingId: () -> String = { UUID().uuidString.lowercased() }
+    #endif
+    /// Forgets this install's exchange binding (`clear()`).
+    #if canImport(Security)
+    var resetBinding: () -> Void = { AddressBinding.reset() }
+    #else
+    var resetBinding: () -> Void = {}
+    #endif
+    /// Whether this host can take a check-in (location and camera purpose
+    /// strings, a front camera): the same test as `check_in_v1`.
+    /// D1: makes the check-in's App Attest assertion.
+    var attestor: CheckInAttestor = .shared
+    var canCheckIn: () -> Bool = {
+        FlowRunnerCapability.declared(host: FlowRunnerCapability.currentHost).contains(FlowRunnerCapability.checkInV1)
+    }
+
+    /// The last prompt handled, and its exchange while it runs.
+    private(set) var pendingPrompt: AddressPrompt?
+    private(set) var exchange: Task<Result<AddressToken, FlowError>, Never>?
+
+    func client(for token: AddressToken?) -> AddressModuleClient {
+        makeClient(token.flatMap { URL(string: $0.apiBaseURL) } ?? apiBaseURL)
+    }
+
+    /// Takes a prompt. A code is exchanged once, at once, and the token
+    /// stored; repeating the exchange is safe (API-20).
+    func accept(_ prompt: AddressPrompt) {
+        pendingPrompt = prompt
+        guard let code = prompt.exchangeCode else { return }
+        // The contract: a native SDK that already holds the window's
+        // observation token ignores the code, whichever window is shown.
+        if let windowId = prompt.windowId, let held = store.load(windowId: windowId), held.isObservation { return }
+        let client = makeClient(apiBaseURL)
+        let store = self.store
+        let now = self.now()
+        let binding = bindingId()
+        exchange = Task { @MainActor in
+            do {
+                let token = try await client.exchange(code: code, binding: binding, prompt: prompt, now: now)
+                return .success(store.save(token))
+            } catch let e as FlowError {
+                return .failure(e)
+            } catch {
+                return .failure(FlowError(code: .unknown, message: error.localizedDescription))
+            }
+        }
+    }
+
+    /// The token shown now (the active one), once any exchange in flight
+    /// has finished. A link for another window never changes it here: that
+    /// takes the person's yes (`resolve`, `switchTo`).
+    func currentToken() async -> Result<AddressToken, FlowError> {
+        var failure: FlowError?
+        if let exchange {
+            if case .failure(let e) = await exchange.value { failure = e }
+            self.exchange = nil
+        }
+        await pruneExpired()
+        if let held = store.load() { return .success(held) }
+        return .failure(failure ?? FlowError(code: .tokenInvalid, message: "No address check on this device"))
+    }
+
+    /// What the progress screen should show for `prompt`.
+    enum TokenResolution {
+        case ready(AddressToken)
+        /// The link is for another window than the one shown: the person
+        /// chooses. Nothing is replaced until then.
+        case needsSwitch(current: AddressToken, incoming: AddressToken)
+        case failure(FlowError)
+    }
+
+    func resolve(prompt: AddressPrompt?) async -> TokenResolution {
+        var incoming: AddressToken?
+        var failure: FlowError?
+        if let exchange {
+            switch await exchange.value {
+            case .success(let token): incoming = token
+            case .failure(let e): failure = e
+            }
+            self.exchange = nil
+        }
+        await pruneExpired()
+        if let windowId = incoming?.windowId ?? prompt?.windowId { incoming = store.load(windowId: windowId) ?? incoming }
+        let active = store.load()
+        guard let incoming else {
+            if let active { return .ready(active) }
+            return .failure(failure ?? FlowError(code: .tokenInvalid, message: "No address check on this device"))
+        }
+        guard let active, active.key != incoming.key else {
+            if let windowId = incoming.windowId { store.activate(windowId: windowId) }
+            return .ready(incoming)
+        }
+        // A claim's address token never takes over from a window's token.
+        if active.isObservation && !incoming.isObservation { return .ready(active) }
+        return .needsSwitch(current: active, incoming: incoming)
+    }
+
+    /// Reads the window's prompts: the Place's time zone is kept with the
+    /// token, and the prompts come back to be shown on the screen at once
+    /// (taking them marks them delivered on the server). Quiet on failure.
+    func takePrompts(for token: AddressToken) async -> (prompts: [AddressLocalPrompt], token: AddressToken) {
+        guard let windowId = token.windowId, let prompts = try? await client(for: token).prompts(token: token) else { return ([], token) }
+        let now = self.now()
+        let live = prompts.filter { $0.expiresAt.map { $0 > now } ?? true }
+        if let zone = prompts.first(where: { $0.zone != nil })?.timeZone {
+            store.annotate(windowId: windowId, placeTimeZone: zone)
+        }
+        return (live, store.load(windowId: windowId) ?? token)
+    }
+
+    /// NT-2: the person opened a relay prompt (not one of our own local
+    /// reminders, whose ids start `local-`).
+    func markOpened(_ prompt: AddressPrompt?, token: AddressToken) async {
+        guard let id = prompt?.notificationId, !id.hasPrefix("local-"), prompt?.windowId == nil || prompt?.windowId == token.windowId else { return }
+        try? await client(for: token).promptHandled(token: token, notificationId: id)
+    }
+
+    /// The person chose the link's window: it becomes the one shown.
+    func switchTo(_ token: AddressToken) {
+        guard let windowId = token.windowId else { return }
+        store.activate(windowId: windowId)
+    }
+
+    /// Reads whose address a window is (R12) for a token not yet shown, so
+    /// the person can tell the two checks apart. Quiet on any failure.
+    func named(_ token: AddressToken) async -> AddressToken {
+        guard let windowId = token.windowId, let p = try? await client(for: token).progress(token: token) else { return token }
+        store.annotate(windowId: windowId, area: p.subjectArea, region: p.subjectRegion, operatorName: p.operatorName)
+        return store.load(windowId: windowId) ?? token
+    }
+
+    /// The server refused `token` (or its window ended): it is removed, and
+    /// its reminders with it, so none fires for a check this phone can no
+    /// longer open.
+    func forget(_ token: AddressToken) async {
+        store.remove(token)
+        if let windowId = token.windowId { await AddressReminderScheduler(center: center).cancel(windowId: windowId) }
+    }
+
+    /// Whether an error means the token itself is done: a 401, a token_*
+    /// code, or the window has ended. A refusal of one try (403
+    /// consent_required, session_invalid, session_used, rate_limited) or a
+    /// bare 403 keeps the token. Server codes are matched first.
+    nonisolated static func endsToken(_ e: FlowError) -> Bool {
+        if let code = e.serverCode {
+            if code.hasPrefix("token_") || code == "invalid_token" || code == CheckInRefusal.windowEnded { return true }
+            if CheckInRefusal.outOfRunMessage(for: e) != nil { return false }
+        }
+        return e.code == .tokenExpired
+    }
+
+    /// Expired tokens go, and their reminders with them.
+    func pruneExpired() async {
+        let scheduler = AddressReminderScheduler(center: center)
+        for token in store.removeExpired() {
+            if let windowId = token.windowId { await scheduler.cancel(windowId: windowId) }
+        }
+    }
+
+    /// `UseSenseAddress.clear()`: every token, the exchange binding and the
+    /// module's reminders. Nothing is sent to the server.
+    func clear() async {
+        exchange?.cancel()
+        exchange = nil
+        pendingPrompt = nil
+        checkInCollector?.cancel()
+        checkInCollector = nil
+        store.clear()
+        resetBinding()
+        await AddressReminderScheduler(center: center).cancelAll()
+    }
+
+    func open(from presenter: UIViewController, completion: (() -> Void)?) {
+        let model = AddressProgressModel(module: self)
+        model.prompt = pendingPrompt
+        let host = UIHostingController(rootView: AddressProgressScreen(model: model))
+        host.modalPresentationStyle = .fullScreen
+        model.close = { [weak host] in
+            host?.dismiss(animated: true) { completion?() }
+        }
+        model.startCheckIn = { [weak self, weak host, weak model] in
+            guard let self, let host, let model else { return }
+            self.presentCheckIn(over: host, model: model)
+        }
+        FlowsRunnerViewController.topPresenter(from: presenter).present(host, animated: true)
+        pendingPrompt = nil
+        Task { await model.load() }
+    }
+
+    // MARK: Check-in out of a run (contract)
+
+    private var checkInCollector: LocationBurstCollector?
+
+    /// Our explanation (PR-3), the consent, the burst, the face session from
+    /// the window's init-session route, the face capture, then the check-in.
+    /// The result is the server's words (SDK-34).
+    /// The check-in explanation's points, led by whose address this is
+    /// (R12) when the progress has said.
+    static func checkInBullets(_ progress: AddressProgress?) -> [String] {
+        CheckInCapture.explanationBullets(area: progress?.subjectArea, region: progress?.subjectRegion, operatorName: progress?.operatorName)
+    }
+
+    func presentCheckIn(over host: UIViewController, model: AddressProgressModel) {
+        let explanation = UIHostingController(rootView: CaptureExplanationView(
+            title: "Check in at your address",
+            message: "This takes about 10 seconds: a quick location reading, then a selfie.",
+            bullets: Self.checkInBullets(model.progress),
+            primaryTitle: "Start check-in",
+            secondaryTitle: "Not now",
+            brandColor: USColors.primary,
+            branding: nil,
+            onPrimary: { [weak self, weak host, weak model] in
+                guard let self, let host, let model else { return }
+                host.dismiss(animated: false) { self.runCheckIn(over: host, model: model) }
+            },
+            onSecondary: { [weak host] in host?.dismiss(animated: true) }
+        ))
+        explanation.modalPresentationStyle = .fullScreen
+        host.present(explanation, animated: true)
+    }
+
+    private func runCheckIn(over host: UIViewController, model: AddressProgressModel) {
+        Task { @MainActor in
+            // The check shown on the screen, never another window's.
+            guard let token = model.shownToken else {
+                model.checkInFinished(message: "We couldn't start the check-in. Open the latest message about your address check.")
+                return
+            }
+            let client = self.client(for: token)
+            // The grant is awaited (retried once) before the check-in is sent.
+            let consent = ConsentGate { purpose in try await client.grant(token: token, purpose: purpose) }
+            consent.start(AddressConsent.checkIn)
+            let burstId = CheckInCapture.newBurstId()
+            checkInCollector?.cancel()
+            let collector = LocationBurstCollector()
+            checkInCollector = collector
+            collector.start(timeoutMs: CheckInCapture.maxBurstMs, accuracyTargetM: nil)
+            model.setCheckInBusy(true)
+            // The location prompt, if any, is answered before the camera opens.
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline, !collector.finished,
+                  collector.lastUpdate == nil || collector.lastUpdate?.state == .awaitingPermission {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            // Location refused or off: no selfie for a check-in that cannot
+            // count. Settings first; Back returns to the progress screen.
+            if let block = CheckInCapture.locationBlock(state: collector.lastUpdate?.state, sampled: collector.sampled) {
+                collector.cancel()
+                if self.checkInCollector === collector { self.checkInCollector = nil }
+                model.setCheckInBusy(false)
+                AccessibilityAnnouncer.announce(block.message)
+                let blocked = UIHostingController(rootView: CaptureExplanationView.checkInLocationBlocked(block, branding: nil) { [weak host] in
+                    host?.dismiss(animated: true)
+                })
+                blocked.modalPresentationStyle = .fullScreen
+                host.present(blocked, animated: true)
+                return
+            }
+            let started: AddressModuleClient.CheckInSessionStart
+            do {
+                started = try await client.checkInInitSession(token: token)
+            } catch let e as FlowError where e.serverCode == AddressModuleClient.missingEnvironmentCode {
+                collector.cancel()
+                model.checkInFinished(message: "Please try again later.")
+                return
+            } catch let e as FlowError where Self.endsToken(e) {
+                collector.cancel()
+                await self.forget(token)
+                model.checkInFinished(message: AddressProgressModel.endedMessage)
+                return
+            } catch let e as FlowError where CheckInRefusal.outOfRunMessage(for: e) != nil {
+                collector.cancel()
+                model.checkInFinished(message: CheckInRefusal.outOfRunMessage(for: e) ?? "")
+                return
+            } catch {
+                collector.cancel()
+                model.checkInFinished(message: "We couldn't start the check-in. Check your connection and try again.")
+                return
+            }
+            let capture = Self.captureViewController(
+                session: started.session, apiBaseURL: client.baseURL, environment: started.environment
+            ) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let decision):
+                    Task { @MainActor in
+                        let readings = await collector.settle(timeoutNs: UInt64(CheckInCapture.maxBurstMs) * 1_000_000)
+                        collector.cancel()
+                        self.checkInCollector = nil
+                        // Aged against the burst's end, not this submit.
+                        var inputs = CheckInCapture.buildInputs(
+                            sessionId: decision.sessionId, burstId: burstId, readings: readings,
+                            burstEndedAt: collector.endedAt ?? Date()
+                        )
+                        // D1: an App Attest assertion over this burst and this
+                        // selfie, with the nonce bound to this session. An
+                        // expired nonce cannot be replaced (a new one would be
+                        // bound to a new session): the check-in goes without.
+                        let nonce = CheckInAttestation.usableNonce(started.attestationNonce, expiresAt: started.attestationNonceExpiresAt, now: Date())
+                        inputs = await self.attestor.attach(
+                            to: inputs,
+                            nonce: { nonce },
+                            scope: "window:\(token.windowId ?? "")",
+                            register: { keyId, attestation in try await client.registerAppAttestKey(token: token, keyId: keyId, attestation: attestation) }
+                        )
+                        guard await consent.ensure(AddressConsent.checkIn) else {
+                            model.checkInFinished(message: "We couldn't save your consent. Check your connection and try again.")
+                            return
+                        }
+                        do {
+                            let answer = try await client.submitCheckIn(token: token, inputs: inputs)
+                            model.checkInFinished(message: answer.message)
+                            await model.load()
+                        } catch let e as FlowError where Self.endsToken(e) {
+                            await self.forget(token)
+                            model.checkInFinished(message: AddressProgressModel.endedMessage)
+                        } catch let e as FlowError where CheckInRefusal.outOfRunMessage(for: e) != nil {
+                            // Refused for this try only (consent, the face
+                            // session): the token stays, the person tries again.
+                            model.checkInFinished(message: CheckInRefusal.outOfRunMessage(for: e) ?? "")
+                        } catch {
+                            model.checkInFinished(message: "Your check-in did not go through. Check your connection and try again.")
+                        }
+                    }
+                case .failure:
+                    collector.cancel()
+                    self.checkInCollector = nil
+                    model.checkInFinished(message: "The check-in was not finished. You can try again.")
+                }
+            }
+            host.present(capture, animated: true)
+        }
+    }
+
+    /// The existing face capture against a session the caller minted, as
+    /// the Flows runner builds it (no result screen of its own).
+    static func captureViewController(
+        session response: CreateSessionResponse,
+        apiBaseURL: URL,
+        environment: String,
+        completion: @escaping (Result<RedactedDecisionObject, UseSenseError>) -> Void
+    ) -> UIViewController {
+        let config = UseSenseConfig(
+            apiEndpoint: apiBaseURL.appendingPathComponent("v1").absoluteString,
+            apiKey: "flow_runner",
+            environment: environment == "sandbox" ? .sandbox : .production,
+            options: SDKOptions(showsResultScreen: false)
+        )
+        let session = UseSenseSession(config: config, sessionType: .enrollment)
+        session.injectHostedSessionData(response)
+        let vc = UseSenseViewController(session: session, onComplete: completion)
+        vc.dismissesBeforeCallback = true
+        vc.modalPresentationStyle = .fullScreen
+        return vc
+    }
+
+    func stop() async -> Result<Void, FlowError> {
+        let scheduler = AddressReminderScheduler(center: center)
+        await scheduler.cancelAll()
+        guard case .success(let token) = await currentToken() else { return .success(()) }
+        do {
+            try await client(for: token).stop(token: token)
+            return .success(())
+        } catch let e as FlowError {
+            return .failure(e)
+        } catch {
+            return .failure(FlowError(code: .unknown, message: error.localizedDescription))
+        }
+    }
+
+    /// Plans and schedules the window's reminders, if permission is there.
+    func reschedule(for progress: AddressProgress, token: AddressToken) async {
+        // Quiet hours and the first evening are the Place's (its prompts'
+        // time_zone), not the phone's.
+        let calendar = AddressReminderPlanner.calendar(placeTimeZone: token.placeTimeZone)
+        let plan = AddressReminderPlanner.plan(progress: progress, firstSeenAt: token.firstSeenAt, now: now(), tokenExpiresAt: token.expiresAt, calendar: calendar)
+        let scheduler = AddressReminderScheduler(center: center, calendar: calendar)
+        if progress.isEnded {
+            await scheduler.cancel(windowId: progress.windowId)
+        } else {
+            await scheduler.apply(plan, windowId: progress.windowId)
+        }
+    }
+}
+
+// MARK: - Progress screen (SDK-36)
+
+@MainActor
+final class AddressProgressModel: ObservableObject {
+    enum Reminders: Equatable { case unknown, notAsked, explaining, on, off }
+
+    @Published private(set) var progress: AddressProgress?
+    @Published private(set) var loading = false
+    @Published private(set) var message: String?
+    @Published private(set) var reminders: Reminders = .unknown
+    @Published var showsCollected = false
+    @Published private(set) var stopped = false
+    /// Prompts the server held for this phone, shown here as they arrive.
+    @Published private(set) var prompts: [AddressLocalPrompt] = []
+    /// The server's words for the last check-in from this screen.
+    @Published private(set) var checkInMessage: String?
+    @Published private(set) var checkInBusy = false
+    /// A link for another window than the one shown: the person chooses.
+    @Published private(set) var switchRequest: SwitchRequest?
+    var close: () -> Void = {}
+    var startCheckIn: () -> Void = {}
+    /// The link or reminder that opened the screen, read once.
+    var prompt: AddressPrompt?
+
+    struct SwitchRequest: Equatable {
+        let current: AddressToken
+        let incoming: AddressToken
+    }
+
+    static let endedMessage = "This address check has ended on this phone."
+
+    /// The words for a link or token that could not be used.
+    static func failureMessage(_ e: FlowError) -> String {
+        if e.serverCode == "scheme_mismatch" {
+            // D2: the code was issued for another app's scheme.
+            return "This link is for a different app. Open it from the message on the phone where you started your address check."
+        }
+        if e.serverCode == "code_invalid" || e.code == .tokenInvalid || e.code == .tokenExpired {
+            return "This link has expired or was already used. Open the latest message about your address check."
+        }
+        return "We couldn't load your address check. Check your connection and try again."
+    }
+
+    /// The check the screen shows.
+    var shownToken: AddressToken? { token }
+
+    /// A check-in is offered when the server says one is open now and this
+    /// host can take one.
+    var offersCheckIn: Bool {
+        // A claim prompt (address token) never opens a check-in.
+        guard token?.isObservation == true else { return false }
+        guard let p = progress, !p.isEnded, p.nextAction.kind == "check_in", p.nextAction.availableNow else { return false }
+        return module.canCheckIn()
+    }
+
+    func setCheckInBusy(_ busy: Bool) { checkInBusy = busy }
+
+    func checkInFinished(message: String) {
+        checkInBusy = false
+        checkInMessage = message
+        announce(message)
+    }
+
+    private let module: AddressModule
+    private var token: AddressToken?
+
+    init(module: AddressModule) {
+        self.module = module
+    }
+
+    private func announce(_ text: String) {
+        AccessibilityAnnouncer.announce(text)
+    }
+
+    func load() async {
+        loading = true
+        message = nil
+        defer { loading = false }
+        let prompt = self.prompt
+        self.prompt = nil
+        switch await module.resolve(prompt: prompt) {
+        case .failure(let e):
+            message = Self.failureMessage(e)
+            announce(message!)
+            return
+        case .needsSwitch(let current, let incoming):
+            // Nothing replaced: the screen asks, naming both checks.
+            let named = await module.named(incoming)
+            switchRequest = SwitchRequest(current: current, incoming: named)
+            announce("This link is for a different address check. Choose which one to show.")
+            return
+        case .ready(let token):
+            if token.key != self.token?.key { resetForAnotherCheck() }
+            self.token = token
+            await module.markOpened(prompt, token: token)
+        }
+        guard let token, token.windowId != nil else {
+            message = "There is nothing to show here yet."
+            return
+        }
+        do {
+            let p = try await module.client(for: token).progress(token: token)
+            progress = p
+            if let windowId = token.windowId {
+                module.store.annotate(windowId: windowId, area: p.subjectArea, region: p.subjectRegion, operatorName: p.operatorName)
+            }
+            announce(([AddressProgressCopy.headline(p)] + AddressProgressCopy.whose(p)).joined(separator: ". "))
+            let taken = await module.takePrompts(for: token)
+            self.token = taken.token
+            prompts = taken.prompts
+            for prompt in taken.prompts { await module.markOpened(AddressPrompt(notificationId: prompt.notificationId, action: nil, windowId: token.windowId, claimId: nil, exchangeCode: nil), token: token) }
+            await refreshReminders()
+            await module.reschedule(for: p, token: taken.token)
+        } catch let e as FlowError where AddressModule.endsToken(e) {
+            // Refused: this token goes, and its reminders with it (I5).
+            await module.forget(token)
+            self.token = nil
+            progress = nil
+            message = Self.endedMessage
+            announce(message!)
+        } catch {
+            message = "We couldn't load your progress. Check your connection and try again."
+            announce(message!)
+        }
+    }
+
+    // MARK: Another window's link (one token per window)
+
+    /// Show the link's check instead. The other stays held.
+    func confirmSwitch() async {
+        guard let request = switchRequest else { return }
+        module.switchTo(request.incoming)
+        switchRequest = nil
+        await load()
+    }
+
+    /// Keep showing the current check. The link's token stays held too.
+    func keepCurrent() async {
+        switchRequest = nil
+        await load()
+    }
+
+    private func resetForAnotherCheck() {
+        progress = nil
+        prompts = []
+        checkInMessage = nil
+        withdrawn = []
+        stopped = false
+    }
+
+    // MARK: Reminders (PR-3: our screen first)
+
+    func refreshReminders() async {
+        let status = await module.center.authorization()
+        if status == .notDetermined {
+            reminders = .notAsked
+        } else {
+            reminders = AddressReminderScheduler.canDeliver(status) ? .on : .off
+        }
+    }
+
+    func explainReminders() { reminders = .explaining }
+
+    /// The system prompt, only after the customer tapped Allow on ours.
+    func allowReminders() async {
+        let granted = await module.center.requestAuthorization()
+        reminders = granted ? .on : .off
+        announce(granted ? "Reminders are on." : "Reminders are off.")
+        if granted, let progress, let token { await module.reschedule(for: progress, token: token) }
+    }
+
+    func notNow() { reminders = .notAsked }
+
+    func openSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+    }
+
+    // MARK: What's collected (PR-4)
+
+    /// The contract has no "what's collected" read for a window yet, so this
+    /// is the fixed list of what this SDK can collect for a window. Each
+    /// purpose can be stopped on its own (PR-2) through the window's
+    /// consents route.
+    static let collectedPurposes: [AddressConsent.Purpose] = [AddressConsent.claim, AddressConsent.checkIn, AddressConsent.doorCapture]
+    @Published private(set) var withdrawn: Set<String> = []
+
+    func showCollected() { showsCollected = true }
+
+    func withdraw(_ purpose: AddressConsent.Purpose) async {
+        guard let token, token.windowId != nil else { return }
+        do {
+            try await module.client(for: token).withdraw(token: token, purpose: purpose.key, textVersion: purpose.textVersion)
+            withdrawn.insert(purpose.key)
+            announce("\(AddressProgressCopy.purposeTitle(purpose.key)) stopped.")
+        } catch {
+            announce("That did not go through. Try again.")
+        }
+    }
+
+    func stopReminders() async {
+        await AddressReminderScheduler(center: module.center).cancelAll()
+        reminders = .off
+        announce("Reminders stopped.")
+    }
+
+    func stopCheck() async {
+        switch await module.stop() {
+        case .success:
+            stopped = true
+            announce("We've stopped your address check.")
+        case .failure:
+            announce("That did not go through. Try again.")
+        }
+    }
+}
+
+struct AddressProgressScreen: View {
+    @ObservedObject var model: AddressProgressModel
+    @State private var confirmStop = false
+
+    var body: some View {
+        USScreenScaffold {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Your address check")
+                        .font(.usDisplay(24, .bold))
+                        .foregroundColor(USColors.foreground)
+                        .accessibilityAddTraits(.isHeader)
+                    if model.loading {
+                        HStack(spacing: 8) { ProgressView(); Text("Loading...").font(.usBody(14)) }
+                            .accessibilityElement(children: .combine)
+                    }
+                    if let request = model.switchRequest { switchCard(request) }
+                    if let message = model.message {
+                        Text(message).font(.usBody(15)).foregroundColor(USColors.foreground)
+                        USButton("Try again", variant: .secondary, size: .small, fullWidth: false) { Task { await model.load() } }
+                    }
+                    if let p = model.progress, model.switchRequest == nil { progress(p) }
+                    if model.progress != nil { reminders }
+                    if model.showsCollected { collected }
+                    else if model.progress != nil {
+                        USButton("What's collected and how to stop", variant: .ghost, size: .default) { model.showCollected() }
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } footer: {
+            USButton("Close", variant: .primary, size: .large) { model.close() }
+        }
+        .alert("Stop your address check?", isPresented: $confirmStop) {
+            Button("Stop", role: .destructive) { Task { await model.stopCheck() } }
+            Button("Keep going", role: .cancel) {}
+        } message: {
+            Text("We'll stop the check. Anything already confirmed stays.")
+        }
+    }
+
+    private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8, content: content)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(USColors.card)
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(USColors.border, lineWidth: 1))
+            .cornerRadius(12)
+    }
+
+    @ViewBuilder private func switchCard(_ request: AddressProgressModel.SwitchRequest) -> some View {
+        card {
+            Text("Switch to another address check?").font(.usBody(17, .semibold)).foregroundColor(USColors.foreground)
+                .accessibilityAddTraits(.isHeader)
+            Text("This link is for a different address check from the one on this phone. Both are kept; choose which one to show.")
+                .font(.usBody(14)).foregroundColor(USColors.mutedForeground).fixedSize(horizontal: false, vertical: true)
+            Text("Shown now: \(AddressProgressCopy.label(request.current))").font(.usBody(14)).foregroundColor(USColors.foreground)
+            Text("This link: \(AddressProgressCopy.label(request.incoming))").font(.usBody(14)).foregroundColor(USColors.foreground)
+            USButton("Switch to this link's check", variant: .primary, size: .small, fullWidth: false) { Task { await model.confirmSwitch() } }
+            USButton("Keep the one shown now", variant: .ghost, size: .small, fullWidth: false) { Task { await model.keepCurrent() } }
+        }
+    }
+
+    @ViewBuilder private func progress(_ p: AddressProgress) -> some View {
+        card {
+            ForEach(AddressProgressCopy.whose(p), id: \.self) { line in
+                Text(line).font(.usBody(14)).foregroundColor(USColors.mutedForeground)
+            }
+            Text(AddressProgressCopy.headline(p)).font(.usBody(17, .semibold)).foregroundColor(USColors.foreground)
+            ForEach(Array(p.days.enumerated()), id: \.offset) { _, day in
+                Text(AddressProgressCopy.dayLine(day)).font(.usBody(14)).foregroundColor(USColors.mutedForeground)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        if !p.isEnded {
+            let health = AddressProgressCopy.health(p.healthState)
+            card {
+                Text(health.text).font(.usBody(15)).foregroundColor(USColors.foreground)
+                if health.needsFix {
+                    USButton("Fix settings", variant: .secondary, size: .small, fullWidth: false) { model.openSettings() }
+                }
+            }
+            if let next = AddressProgressCopy.nextAction(p.nextAction, profile: p.profile) {
+                card {
+                    Text(next).font(.usBody(15)).foregroundColor(USColors.foreground)
+                    if model.offersCheckIn {
+                        USButton("Check in now", variant: .primary, size: .small, fullWidth: false, isLoading: model.checkInBusy) { model.startCheckIn() }
+                    }
+                }
+            }
+            if let message = model.checkInMessage {
+                card { Text(message).font(.usBody(15)).foregroundColor(USColors.foreground) }
+            }
+            ForEach(model.prompts, id: \.notificationId) { prompt in
+                card {
+                    Text(prompt.title).font(.usBody(15, .semibold)).foregroundColor(USColors.foreground)
+                    Text(prompt.body).font(.usBody(14)).foregroundColor(USColors.mutedForeground).fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    @ViewBuilder private var reminders: some View {
+        switch model.reminders {
+        case .unknown:
+            EmptyView()
+        case .notAsked:
+            card {
+                Text("Get reminders").font(.usBody(15, .semibold)).foregroundColor(USColors.foreground)
+                Text("We can remind you on this phone when something needs doing.").font(.usBody(14)).foregroundColor(USColors.mutedForeground)
+                USButton("Set up reminders", variant: .secondary, size: .small, fullWidth: false) { model.explainReminders() }
+            }
+        case .explaining:
+            // PR-3: our explanation, then the system prompt.
+            card {
+                Text("Reminders on this phone").font(.usBody(15, .semibold)).foregroundColor(USColors.foreground)
+                Text("We'll send at most two a day, never between 9 pm and 7 am: on your first evening, and when you can check in. Next, your phone will ask you to allow notifications.")
+                    .font(.usBody(14)).foregroundColor(USColors.mutedForeground).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    USButton("Allow reminders", variant: .primary, size: .small, fullWidth: false) { Task { await model.allowReminders() } }
+                    USButton("Not now", variant: .ghost, size: .small, fullWidth: false) { model.notNow() }
+                }
+            }
+        case .on:
+            card { Text("Reminders are on.").font(.usBody(14)).foregroundColor(USColors.mutedForeground) }
+        case .off:
+            card {
+                Text("Reminders are off.").font(.usBody(14)).foregroundColor(USColors.mutedForeground)
+                USButton("Turn on in Settings", variant: .ghost, size: .small, fullWidth: false) { model.openSettings() }
+            }
+        }
+    }
+
+    @ViewBuilder private var collected: some View {
+        card {
+            Text("What's collected and how to stop").font(.usBody(15, .semibold)).foregroundColor(USColors.foreground)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(AddressProgressModel.collectedPurposes, id: \.key) { purpose in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(AddressProgressCopy.purposeTitle(purpose.key)).font(.usBody(14)).foregroundColor(USColors.foreground)
+                        if model.withdrawn.contains(purpose.key) {
+                            Text("Stopped").font(.usBody(12)).foregroundColor(USColors.mutedForeground)
+                        }
+                    }
+                    Spacer()
+                    if !model.withdrawn.contains(purpose.key) {
+                        Button("Stop") { Task { await model.withdraw(purpose) } }
+                            .accessibilityLabel("Stop \(AddressProgressCopy.purposeTitle(purpose.key))")
+                    }
+                }
+                .accessibilityElement(children: .contain)
+            }
+                Text("On this phone: reminders only. Nothing is collected in the background.")
+                    .font(.usBody(13)).foregroundColor(USColors.mutedForeground)
+                if model.reminders == .on {
+                    USButton("Stop reminders", variant: .ghost, size: .small, fullWidth: false) { Task { await model.stopReminders() } }
+                }
+                if model.stopped {
+                    Text("Your address check is stopped.").font(.usBody(14)).foregroundColor(USColors.foreground)
+                } else {
+                    USButton("Stop my address check", variant: .ghost, size: .small, fullWidth: false) { confirmStop = true }
+                }
+        }
+    }
+}
+#endif

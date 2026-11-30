@@ -78,6 +78,9 @@ struct LocationReading: Equatable {
     /// When the device took the reading (not when it was delivered).
     let timestamp: Date
     let simulated: Bool
+    /// True when iOS gave source information for the reading, so `simulated`
+    /// is a real answer rather than "not known".
+    var simulationKnown: Bool = false
 }
 
 /// The here-now burst: the best few readings taken inside the wait budget,
@@ -358,7 +361,8 @@ public enum LocationCapture {
             longitude: location.coordinate.longitude,
             accuracyM: location.horizontalAccuracy,
             timestamp: location.timestamp,
-            simulated: location.sourceInformation?.isSimulatedBySoftware ?? false
+            simulated: location.sourceInformation?.isSimulatedBySoftware ?? false,
+            simulationKnown: location.sourceInformation != nil
         )
     }
     #endif

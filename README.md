@@ -14,8 +14,9 @@ Native iOS SDK for human presence verification. Verify real humans, detect deepf
 
 | Key | When it is needed |
 |---|---|
-| `NSCameraUsageDescription` | Always. Face and document capture, and the optional photo of the building on a location step. |
-| `NSLocationWhenInUseUsageDescription` | To use location steps in a Flow. See below before you leave it out. |
+| `NSCameraUsageDescription` | Always. Face and document capture, the optional photo of the building on a location step, check-ins and door photos. |
+| `NSLocationWhenInUseUsageDescription` | To use location steps and check-ins in a Flow. See below before you leave it out. |
+| A URL type with your app's own scheme (for example `acmebank`) | To open address check prompts from a message (the address module). The same scheme you pass to `UseSenseAddress.configure(deepLinkScheme:)`. |
 
 See [Location steps](#location-steps) for what the location key does and what
 to write in it.
@@ -378,6 +379,83 @@ with the rear camera (or picked from the library when there is no camera), so
 **Privacy.** The SDK's `PrivacyInfo.xcprivacy` declares precise and coarse
 location and photos, linked to the user, not used for tracking, for app
 functionality.
+
+### Address, check-in and door photo steps
+
+Three more Flow steps for confirming an address. Each is announced to the
+server only when it can work in your app, so a Flow never sends this app a
+step it cannot show; the server sends its fallback instead.
+
+| Step | Capability | Announced when | What the person does |
+|---|---|---|---|
+| Address | `address_capture_v1` | Always | Picks the country, the kind of place, then each region from a list (for Nigeria, State then LGA), and types the address. Gentle hints under a field point out text that looks wrong; they never block. A shop adds its opening hours. "Are you at this address now?" (default no) hands over to a location step when the answer is yes. Map search is not available yet. |
+| Check-in | `check_in_v1` | `NSLocationWhenInUseUsageDescription`, `NSCameraUsageDescription` and a front camera | Our explanation, a short location reading, then the usual selfie. The server decides the result. |
+| Door photo | `door_photo_v1` | `NSCameraUsageDescription` and a rear camera | One to three photos of the building front, taken with the in-app camera (no gallery), with framing guidance and the location accuracy on screen. Photos are sent at 960 px with no EXIF; nothing is written to disk. |
+
+Before any system prompt these steps can raise, the SDK shows its own
+explanation screen and records the person's consent for that purpose.
+
+### Address module (first cut)
+
+`UseSenseAddress` keeps the address check's token in the Keychain, shows the
+progress screen, schedules reminders on the device, and opens prompts. It does
+not collect location in the background in this release.
+
+```swift
+// application(_:didFinishLaunchingWithOptions:)
+UseSenseAddress.configure(deepLinkScheme: "acmebank")   // your app's own scheme
+
+// When a URL opens your app:
+if UseSenseAddress.handle(url: url) { UseSenseAddress.open(from: rootViewController) }
+
+// UNUserNotificationCenterDelegate, userNotificationCenter(_:didReceive:withCompletionHandler:):
+if UseSenseAddress.handle(notificationResponse: response) { UseSenseAddress.open(from: rootViewController) }
+
+UseSenseAddress.status()   // window id, claim id and expiry, from the Keychain
+UseSenseAddress.stop()     // the person stops the check; reminders are cancelled
+
+// When the person signs out of your app:
+UseSenseAddress.clear()    // every token, the install's link binding, the SDK's reminders
+```
+
+- Call `clear()` on sign-out, so the next person on this phone cannot open
+  the last one's address check. It only forgets what this device holds; call
+  `stop()` first if the check itself should end.
+- Each address check (window) keeps its own token. A link for a different
+  check than the one on screen is kept beside it, and the progress screen
+  asks before switching, naming both checks by area, region and the
+  business that asked when the server says them.
+
+- Your app's own scheme, not a shared one. Choose a scheme for your app (3 to
+  64 characters, lowercase, starting with a letter; not `http`, `https`, a
+  scheme the platforms reserve, or anything starting `usesense`). Set it as
+  your organisation's deep link scheme in the Sense dashboard, register it
+  in your Info.plist under `CFBundleURLTypes` > `CFBundleURLSchemes`, and
+  pass the same value to `configure(deepLinkScheme:)`. Prompt links then
+  arrive as `acmebank://prompt?...`, and `handle(url:)` accepts only those.
+  There is no `usesense-address` scheme any more: a scheme every app shared
+  let another app on the phone take your users' links.
+- A link may carry a one-time code; the SDK swaps it for a token (sending the
+  scheme the link came on, which the code is bound to) and never puts the
+  token in a URL or a log.
+- When a check-in is open, the progress screen offers it: our explanation, a
+  short location reading and a selfie, then the server's answer.
+- Every check-in, in a Flow or from the progress screen, carries an App Attest
+  assertion over that check-in's location reading and selfie, so Sense can
+  tell it came from your app on a real device. The SDK makes and registers
+  its own App Attest key once; nothing for you to call. Give your app the App
+  Attest capability (production environment for App Store and TestFlight
+  builds). Where App Attest is not available (the simulator, older devices)
+  the check-in is still sent, without it, and a person reviews it.
+- Reminders are asked for on the progress screen, after our own explanation.
+  The SDK schedules at most two a day and nothing between 9 pm and 7 am, and
+  only ever replaces or cancels its own pending notifications.
+- Set your app's `UNUserNotificationCenter` delegate as usual and pass the
+  response to `handle(notificationResponse:)`; it returns false for anything
+  that is not the SDK's.
+
+**Privacy.** The manifest also declares the physical address the address step
+collects (linked, not tracking, app functionality).
 If your Flows use a location step, add location to your app's App Store
 privacy answers.
 

@@ -102,12 +102,39 @@ public final class FlowsClient: @unchecked Sendable {
         throw FlowsClient.translate(status: http.statusCode, code: code, message: message, details: details)
     }
 
+    /// As `send`, for a route that may answer 2xx with no body (204).
+    private func sendAllowingEmpty(_ request: URLRequest) async throws -> Any? {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await fetcher(request)
+        } catch {
+            throw FlowError(code: .networkUnavailable, message: error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw FlowError(code: .unknown, message: "Non-HTTP response")
+        }
+        if (200..<300).contains(http.statusCode) {
+            return data.isEmpty ? nil : try? JSONSerialization.jsonObject(with: data)
+        }
+        let envelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        throw FlowsClient.translate(
+            status: http.statusCode,
+            code: envelope?["code"] as? String,
+            message: (envelope?["error"] as? String) ?? "Request failed with status \(http.statusCode)"
+        )
+    }
+
     /// Map server HTTP/JSON error to the SDK's FlowError taxonomy. Kept as a
     /// static so tests can verify the translation independently of any I/O.
     static func translate(status: Int, code: String?, message: String, details: [String: String] = [:]) -> FlowError {
         switch (status, code) {
         case (401, _), (_, "token_expired"):
             return FlowError(code: .tokenExpired, message: message, serverCode: code)
+        case (403, "consent_required"):
+            // A missing consent grant, not a bad token: the step may be tried
+            // again once the grant is recorded.
+            return FlowError(code: .unknown, message: message, serverCode: code)
         case (403, _), (_, "forbidden"):
             return FlowError(code: .tokenInvalid, message: message, serverCode: code)
         case (_, "invalid_input"):
@@ -170,13 +197,23 @@ public final class FlowsClient: @unchecked Sendable {
     /// Start a face capture. `deviceBinding` (see `DeviceBinding`) lets the
     /// server reuse a Device Trust check from earlier in the run only when it
     /// came from this device.
-    func initSession(toolId: String?, deviceBinding: [String: Any]?) async throws -> CreateSessionResponse {
+    func initSession(toolId: String?, deviceBinding: [String: Any]?, purpose: String? = nil) async throws -> CreateSessionResponse {
         var body: [String: Any] = toolId.map { ["toolId": $0] } ?? [:]
         // What this SDK can do, e.g. run a server step-up round.
         body["capabilities"] = StepUpCapability.all
         if let deviceBinding { body["device_binding"] = deviceBinding }
+        // The check-in's face session says what it is for (contract: purpose
+        // "check_in"). The face step sends none, as before.
+        if let purpose { body["purpose"] = purpose }
         let request = try makeRequest(method: "POST", suffix: "/init-session", body: body)
-        guard var json = try await send(request) as? [String: Any] else {
+        return try Self.decodeInitSession(try await send(request))
+    }
+
+    /// An init-session response as a `CreateSessionResponse`, with a
+    /// synthetic 15-minute expiry when the server sends none. Shared with the
+    /// out-of-run check-in, whose init-session has the same shape.
+    static func decodeInitSession(_ any: Any?) throws -> CreateSessionResponse {
+        guard var json = any as? [String: Any] else {
             throw FlowError(code: .unknown, message: "Malformed init-session response")
         }
         if json["expires_at"] == nil {
@@ -189,6 +226,51 @@ public final class FlowsClient: @unchecked Sendable {
         } catch {
             throw FlowError(code: .unknown, message: "Failed to decode init-session response: \(error.localizedDescription)")
         }
+    }
+
+    // MARK: - Address reference data and consent (HaA spec 16.2, 20.1)
+
+    /// The country profile, read under the run (AC-6). Cacheable for 24 hours
+    /// by the server's Cache-Control, which URLSession honours.
+    func addressProfile(country: String) async throws -> AddressProfile {
+        let code = country.uppercased().filter { $0.isLetter }
+        let request = try makeRequest(method: "GET", suffix: "/address/profiles/\(code)")
+        guard let profile = AddressProfile.decode(try await send(request)) else {
+            throw FlowError(code: .unknown, message: "Malformed address profile")
+        }
+        return profile
+    }
+
+    /// Regions under `parent` (nil: level 1), or a name and alias search with
+    /// `query`.
+    func addressRegions(country: String, parent: String?, query: String? = nil, limit: Int? = nil) async throws -> AddressRegionListing {
+        var items = [URLQueryItem(name: "country", value: country.uppercased())]
+        if let parent, !parent.isEmpty { items.append(URLQueryItem(name: "parent", value: parent)) }
+        if let query, !query.trimmingCharacters(in: .whitespaces).isEmpty {
+            items.append(URLQueryItem(name: "q", value: String(query.prefix(100))))
+        }
+        if let limit { items.append(URLQueryItem(name: "limit", value: String(limit))) }
+        let request = try makeRequest(method: "GET", suffix: "/address/regions", query: items)
+        guard let listing = AddressRegionListing.decode(try await send(request)) else {
+            throw FlowError(code: .unknown, message: "Malformed region list")
+        }
+        return listing
+    }
+
+    /// D1: registers the check-in's App Attest key with the run's
+    /// organisation (`{key_id, attestation}`; 200, or 422
+    /// attestation_invalid).
+    func registerAppAttestKey(keyId: String, attestation: String) async throws {
+        let request = try makeRequest(method: "POST", suffix: "/address/attestation/app-attest-key",
+                                      body: CheckInAttestation.registrationBody(keyId: keyId, attestation: attestation))
+        _ = try await sendAllowingEmpty(request)
+    }
+
+    /// Records a consent grant made on our own explanation screen (PR-1,
+    /// PR-3). The route answers 204.
+    func recordAddressConsent(_ purpose: AddressConsent.Purpose) async throws {
+        let request = try makeRequest(method: "POST", suffix: "/address/consents", body: AddressConsent.body(purpose))
+        _ = try await sendAllowingEmpty(request)
     }
 
     public struct UploadDocumentResponse {

@@ -7,6 +7,58 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Flows: address steps (`address_capture_v1`).** Country, kind of place, a
+  region picker per level of the country profile (read under the run), typed
+  fields with live hints from the profile's sanity rules (never a block), shop
+  opening hours, and "Are you at this address now?" (default no), whose yes is
+  answered by the existing location step. Typed entry only: map search is not
+  built yet. Always announced.
+- **Flows: check-ins (`check_in_v1`).** Our explanation, a location burst, then
+  the existing selfie; the server decides the result. Announced only with the
+  location and camera purpose strings and a front camera.
+- **Flows: door photos (`door_photo_v1`).** One to three photos from the
+  in-app camera only, with framing guidance and the location accuracy, each
+  tied to readings within 10 seconds of the shutter; 960 px, quality 80, no
+  EXIF, nothing written to disk. Announced only with the camera purpose string
+  and a rear camera. Each photo has its own burst from the shutter (up to 10
+  s). When the camera is refused or unavailable, the step offers to continue
+  without photos and sends `camera_error`.
+- **Consent screens** before any system prompt on these steps, recording
+  `address.claim`, `address.check_in` and `address.door_capture`.
+- **`UseSenseAddress`, first cut**: `configure`, `status`, `handle(url:)`,
+  `handle(notificationResponse:)`, `open(from:)`, `stop`, and
+  `ObservationStatus`. The token is kept in the Keychain only; the progress
+  screen, "What's collected and how to stop", device-scheduled reminders
+  (first evening, check-in slot; never 21:00 to 07:00) and the
+  `<your scheme>://prompt` link with its one-time code (ignored when the
+  window's token is already held). A check-in can be taken from the progress
+  screen when one is open. No background location.
+- **Your app's own deep-link scheme (source-breaking within this release's
+  address module).** `UseSenseAddress.configure(apiBaseURL:)` is now
+  `configure(deepLinkScheme:apiBaseURL:)`: pass the scheme your organisation
+  set in Sense and your app registers in its Info.plist. `handle(url:)`
+  accepts only links on that scheme, and the token exchange sends it.
+  The shared `usesense-address` scheme is gone. Fix: add
+  `deepLinkScheme: "<your scheme>"` to the `configure` call and replace the
+  `usesense-address` URL type with your own.
+- **Attested check-ins (D1).** Every check-in carries an App Attest
+  assertion over `"<nonce>|<burst_id>|<session_id>"` with the server's
+  single-use nonce (`checkInConfig.attestation_nonce` in a run, from the
+  check-in init-session out of one; an expired run nonce is replaced by
+  reading the run again). The SDK's own App Attest key is registered once
+  per organisation. When no assertion can be made the check-in is sent
+  without one; it never waits more than 10 seconds for it.
+- **`UseSenseAddress.clear(completion:)`**: forgets every token, the
+  install's exchange binding and the module's reminders, for sign-out.
+  Nothing is sent to the server.
+- **One token per address check.** A link for another window is kept beside
+  the one shown and the progress screen asks before switching, naming both
+  by area, region and operator (`subject_address`, `operator_name` on the
+  progress response, shown when present). Reminders are cancelled with their
+  token when it is refused, expires or is cleared, and none is planned for
+  after the token expires.
+- New public types: `AddressCaptureSpec`, `CheckInCaptureSpec`,
+  `CheckInCapture` (its `maxBurstMs`), `DoorPhotoCaptureSpec`.
 - **Flows: location steps (the `location` capture kind).** When a Flow asks
   where the person is now, the runner shows the step's form and takes one
   location burst alongside it. It samples until the accuracy the step asked
@@ -34,6 +86,11 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   `statusLine`, `statusIsGood`, `secondaryAction` and `secondaryStatus`.
 
 ### Changed
+- **Source-breaking for exhaustive switches: `PendingAction.captureAddress`,
+  `.captureCheckIn` and `.captureDoorPhoto`.** Fix: add the three cases (or a
+  `default:`) to any switch over `PendingAction`.
+- **Privacy manifest** also declares `NSPrivacyCollectedDataTypePhysicalAddress`
+  (linked, not tracking, app functionality) for the address step.
 - **Source-breaking for exhaustive switches: `PendingAction.captureLocation`.**
   `PendingAction` is a public enum with a new case. Code that switches over it
   without a `default` stops compiling. Fix: add `case .captureLocation:` (or a
