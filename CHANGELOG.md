@@ -4,6 +4,24 @@ All notable changes to the UseSense iOS SDK will be documented in this file.
 
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **No time since boot leaves the device.** Apple's required-reason rules for
+  the System Boot Time API (35F9.1) allow it only for measuring time between
+  events on the device; neither the value nor anything derived from it may be
+  sent off the device. The SDK no longer sends `uptime_ms`, and every frame
+  time it uploads (challenge `frame_timestamps`, face mesh `timestamp_ms`,
+  verification package `timestamp`, frames manifest `capture_timestamp_ms`)
+  is now milliseconds since the camera's first frame instead of the camera's
+  boot-relative presentation time. The LiveSense V4 video is written on a
+  timeline that starts at 0. The server already treats these as durations
+  and treats a missing uptime as optional.
+- **Privacy manifest declares the System Boot Time API**
+  (`NSPrivacyAccessedAPICategorySystemBootTime`, reason 35F9.1). The SDK
+  reads the boot clock on device to time capture events and did not declare
+  it.
+
 ## [4.14.1] - 2026-11-21
 
 ### Fixed
