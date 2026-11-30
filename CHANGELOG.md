@@ -47,6 +47,13 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   coarse location and photos (linked, not tracking, app functionality).
 
 ### Fixed
+- **Privacy manifest: face data is declared under a value Apple recognises.**
+  It was declared as `NSPrivacyCollectedDataTypeFaceOrLikenessData`, which is
+  not one of Apple's data types, so a host app's privacy report left the face
+  capture undeclared. It is now `NSPrivacyCollectedDataTypeSensitiveInfo`,
+  Apple's type for biometric data, linked to the user, not used for tracking,
+  for app functionality. Apps that copy the SDK's entries into their App
+  Store privacy answers should list Sensitive Info.
 - **Flows: a form followed by another form, or by any other screen, could
   leave a blank runner.** The runner kept the first form up, treated it as the
   next step's, and then dismissed it. The second form's fields never appeared.
