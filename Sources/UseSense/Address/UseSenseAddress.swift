@@ -232,6 +232,26 @@ final class AddressModule {
         return .needsSwitch(current: active, incoming: incoming)
     }
 
+    /// Reads the window's prompts: the Place's time zone is kept with the
+    /// token, and the prompts come back to be shown on the screen at once
+    /// (taking them marks them delivered on the server). Quiet on failure.
+    func takePrompts(for token: AddressToken) async -> (prompts: [AddressLocalPrompt], token: AddressToken) {
+        guard let windowId = token.windowId, let prompts = try? await client(for: token).prompts(token: token) else { return ([], token) }
+        let now = self.now()
+        let live = prompts.filter { $0.expiresAt.map { $0 > now } ?? true }
+        if let zone = prompts.first(where: { $0.zone != nil })?.timeZone {
+            store.annotate(windowId: windowId, placeTimeZone: zone)
+        }
+        return (live, store.load(windowId: windowId) ?? token)
+    }
+
+    /// NT-2: the person opened a relay prompt (not one of our own local
+    /// reminders, whose ids start `local-`).
+    func markOpened(_ prompt: AddressPrompt?, token: AddressToken) async {
+        guard let id = prompt?.notificationId, !id.hasPrefix("local-"), prompt?.windowId == nil || prompt?.windowId == token.windowId else { return }
+        try? await client(for: token).promptHandled(token: token, notificationId: id)
+    }
+
     /// The person chose the link's window: it becomes the one shown.
     func switchTo(_ token: AddressToken) {
         guard let windowId = token.windowId else { return }
@@ -450,8 +470,11 @@ final class AddressModule {
 
     /// Plans and schedules the window's reminders, if permission is there.
     func reschedule(for progress: AddressProgress, token: AddressToken) async {
-        let plan = AddressReminderPlanner.plan(progress: progress, firstSeenAt: token.firstSeenAt, now: now(), tokenExpiresAt: token.expiresAt)
-        let scheduler = AddressReminderScheduler(center: center)
+        // Quiet hours and the first evening are the Place's (its prompts'
+        // time_zone), not the phone's.
+        let calendar = AddressReminderPlanner.calendar(placeTimeZone: token.placeTimeZone)
+        let plan = AddressReminderPlanner.plan(progress: progress, firstSeenAt: token.firstSeenAt, now: now(), tokenExpiresAt: token.expiresAt, calendar: calendar)
+        let scheduler = AddressReminderScheduler(center: center, calendar: calendar)
         if progress.isEnded {
             await scheduler.cancel(windowId: progress.windowId)
         } else {
@@ -472,6 +495,8 @@ final class AddressProgressModel: ObservableObject {
     @Published private(set) var reminders: Reminders = .unknown
     @Published var showsCollected = false
     @Published private(set) var stopped = false
+    /// Prompts the server held for this phone, shown here as they arrive.
+    @Published private(set) var prompts: [AddressLocalPrompt] = []
     /// The server's words for the last check-in from this screen.
     @Published private(set) var checkInMessage: String?
     @Published private(set) var checkInBusy = false
@@ -552,6 +577,7 @@ final class AddressProgressModel: ObservableObject {
         case .ready(let token):
             if token.key != self.token?.key { resetForAnotherCheck() }
             self.token = token
+            await module.markOpened(prompt, token: token)
         }
         guard let token, token.windowId != nil else {
             message = "There is nothing to show here yet."
@@ -564,8 +590,12 @@ final class AddressProgressModel: ObservableObject {
                 module.store.annotate(windowId: windowId, area: p.subjectArea, region: p.subjectRegion, operatorName: p.operatorName)
             }
             announce(([AddressProgressCopy.headline(p)] + AddressProgressCopy.whose(p)).joined(separator: ". "))
+            let taken = await module.takePrompts(for: token)
+            self.token = taken.token
+            prompts = taken.prompts
+            for prompt in taken.prompts { await module.markOpened(AddressPrompt(notificationId: prompt.notificationId, action: nil, windowId: token.windowId, claimId: nil, exchangeCode: nil), token: token) }
             await refreshReminders()
-            await module.reschedule(for: p, token: token)
+            await module.reschedule(for: p, token: taken.token)
         } catch let e as FlowError where e.code == .tokenExpired || e.code == .tokenInvalid {
             // Refused: this token goes, and its reminders with it (I5).
             await module.forget(token)
@@ -597,6 +627,7 @@ final class AddressProgressModel: ObservableObject {
 
     private func resetForAnotherCheck() {
         progress = nil
+        prompts = []
         checkInMessage = nil
         withdrawn = []
         stopped = false
@@ -762,6 +793,13 @@ struct AddressProgressScreen: View {
             }
             if let message = model.checkInMessage {
                 card { Text(message).font(.usBody(15)).foregroundColor(USColors.foreground) }
+            }
+            ForEach(model.prompts, id: \.notificationId) { prompt in
+                card {
+                    Text(prompt.title).font(.usBody(15, .semibold)).foregroundColor(USColors.foreground)
+                    Text(prompt.body).font(.usBody(14)).foregroundColor(USColors.mutedForeground).fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
             }
         }
     }

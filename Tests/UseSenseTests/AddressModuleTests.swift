@@ -563,10 +563,86 @@ private final class RecordingCenter: AddressNotificationCenter {
     func removePending(_ identifiers: [String]) { pending.removeAll { identifiers.contains($0) } }
 }
 
+/// A center that reports what is added.
+private final class AddingCenter: AddressNotificationCenter {
+    let onAdd: (UNNotificationRequest) -> Void
+    init(onAdd: @escaping (UNNotificationRequest) -> Void) { self.onAdd = onAdd }
+    func authorization() async -> UNAuthorizationStatus { .authorized }
+    func requestAuthorization() async -> Bool { true }
+    func pendingIdentifiers() async -> [String] { [] }
+    func add(_ request: UNNotificationRequest) async throws { onAdd(request) }
+    func removePending(_ identifiers: [String]) {}
+}
+
 /// Whose address a check is (R12), one token per window (I3), reminders
 /// that go with their token (I5) and `clear()` (I7).
 @MainActor
 final class AddressWindowsTests: XCTestCase {
+    nonisolated let handled = LockedBox<String>()
+
+    // MARK: Local prompts: the Place's time zone
+
+    func test_promptsAreDecodedWithThePlacesTimeZone() {
+        let prompts = AddressLocalPrompt.decode(["prompts": [[
+            "notification_id": "ntf_1", "template": "NT-NIGHT-MISSED", "title": "T", "body": "B",
+            "actions": [["id": "open_progress", "label": "Open"]], "expires_at": "2027-01-15T08:00:00Z", "time_zone": "America/Santiago",
+        ]]])
+        XCTAssertEqual(prompts, [AddressLocalPrompt(
+            notificationId: "ntf_1", template: "NT-NIGHT-MISSED", title: "T", body: "B",
+            actions: [.init(id: "open_progress", label: "Open")], expiresAt: Date(timeIntervalSince1970: 1_800_000_000), timeZone: "America/Santiago"
+        )])
+        XCTAssertEqual(prompts.first?.zone?.identifier, "America/Santiago")
+        XCTAssertEqual(AddressLocalPrompt.decode(["prompts": [["template": "x"]]]), [], "no id, no prompt")
+    }
+
+    /// Quiet hours are the Place's: 21:30 in Lagos is quiet even when the
+    /// phone's zone says 20:30.
+    func test_remindersUseThePlacesTimeZoneForQuietHours() throws {
+        var j = AddressProgressTests.sample
+        j["units"] = ["confirmed": 0, "needed": 3]
+        j["next_action"] = ["kind": "check_in", "opens_at": "2026-12-01T20:30:00Z", "closes_at": "2026-12-02T09:00:00Z"]
+        let p = try XCTUnwrap(AddressProgress.decode(j))
+        let f = ISO8601DateFormatter()
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let lagos = AddressReminderPlanner.calendar(placeTimeZone: "Africa/Lagos", base: utc)
+        XCTAssertEqual(lagos.timeZone.identifier, "Africa/Lagos")
+        XCTAssertEqual(AddressReminderPlanner.calendar(placeTimeZone: "Not/AZone", base: utc).timeZone, utc.timeZone)
+        let firstSeen = f.date(from: "2026-12-01T10:00:00Z")!
+        let now = f.date(from: "2026-12-01T12:00:00Z")!
+        let phone = AddressReminderPlanner.plan(progress: p, firstSeenAt: firstSeen, now: now, calendar: utc)
+        XCTAssertEqual(phone.first { $0.template == "NT-CHECKIN-SLOT" }?.fireAt, f.date(from: "2026-12-01T20:30:00Z"))
+        let place = AddressReminderPlanner.plan(progress: p, firstSeenAt: firstSeen, now: now, calendar: lagos)
+        XCTAssertEqual(place.first { $0.template == "NT-CHECKIN-SLOT" }?.fireAt, f.date(from: "2026-12-02T06:00:00Z"), "07:00 in Lagos")
+        XCTAssertEqual(place.first { $0.template == "NT-FIRST-EVENING" }?.fireAt, f.date(from: "2026-12-01T17:30:00Z"), "18:30 in Lagos")
+    }
+
+    func test_aScheduledReminderFiresInThePlacesZone() async throws {
+        var added: [UNNotificationRequest] = []
+        let recording = AddingCenter { added.append($0) }
+        var j = AddressProgressTests.sample
+        j["units"] = ["confirmed": 0, "needed": 3]
+        let p = try XCTUnwrap(AddressProgress.decode(j))
+        let lagos = AddressReminderPlanner.calendar(placeTimeZone: "Africa/Lagos")
+        let now = Date()
+        let plan = [PlannedReminder(template: "NT-FIRST-EVENING", fireAt: now.addingTimeInterval(3600), title: "t", body: "b",
+                                    link: AddressPrompt.link(notificationId: "local-first-evening", action: "open_progress", windowId: p.windowId))]
+        _ = await AddressReminderScheduler(center: recording, calendar: lagos).apply(plan, windowId: p.windowId)
+        let trigger = try XCTUnwrap(added.first?.trigger as? UNCalendarNotificationTrigger)
+        XCTAssertEqual(trigger.dateComponents.timeZone?.identifier, "Africa/Lagos")
+        XCTAssertEqual(trigger.nextTriggerDate().map { abs($0.timeIntervalSince(now.addingTimeInterval(3600))) < 61 }, true)
+    }
+
+    func test_theProgressScreenTakesThePromptsAndKeepsThePlacesZone() async {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(obs("win_1"))
+        let model = AddressProgressModel(module: module(store: store, center: RecordingCenter(pending: [])))
+        await model.load()
+        XCTAssertEqual(model.prompts.map(\.notificationId), ["ntf_7"], "shown at once on the screen")
+        XCTAssertEqual(store.load(windowId: "win_1")?.placeTimeZone, "Africa/Lagos")
+        XCTAssertEqual(handled.value, "/v1/address/windows/win_1/prompts/ntf_7/handled", "NT-2: opened")
+    }
+
     private func obs(_ window: String, expires: Date? = nil) -> AddressToken {
         AddressToken(token: "obs_\(window)", tokenType: "observation", windowId: window, claimId: nil, expiresAt: expires, firstSeenAt: Date(), apiBaseURL: "https://api.usesense.ai")
     }
@@ -601,6 +677,16 @@ final class AddressWindowsTests: XCTestCase {
                     return try reply(200, ["token": "obs_win_2", "token_type": "observation", "window_id": "win_2"])
                 }
                 if refused.contains(where: { auth.hasSuffix($0) }) { return try reply(401, ["error": "expired", "code": "token_expired"]) }
+                if path.hasSuffix("/win_1/prompts") {
+                    return try reply(200, ["prompts": [[
+                        "notification_id": "ntf_7", "template": "NT-CHECKIN-SLOT", "title": "Address check", "body": "You can check in now.",
+                        "actions": [["id": "check_in", "label": "Check in"]], "expires_at": "2099-01-01T00:00:00Z", "time_zone": "Africa/Lagos",
+                    ]]])
+                }
+                if path.contains("/prompts/") && path.hasSuffix("/handled") {
+                    self.handled.set(path)
+                    return (Data(), HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!)
+                }
                 if path.hasSuffix("/win_1/progress") { return try reply(200, self.progressBody("win_1", area: "Ikeja", region: "Lagos", operatorName: "Acme Bank")) }
                 if path.hasSuffix("/win_2/progress") { return try reply(200, self.progressBody("win_2", area: nil, region: "Abuja", operatorName: "Kudi Loans")) }
                 return try reply(404, ["error": "not found"])

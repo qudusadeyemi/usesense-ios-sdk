@@ -50,6 +50,15 @@ enum AddressReminderPlanner {
         return url
     }
 
+    /// The calendar quiet hours and reminder times are read in: the Place's
+    /// zone when a prompt has said it (contract "Local prompts"), else the
+    /// phone's.
+    static func calendar(placeTimeZone: String?, base: Calendar = .current) -> Calendar {
+        var c = base
+        if let id = placeTimeZone, let zone = TimeZone(identifier: id) { c.timeZone = zone }
+        return c
+    }
+
     static func isQuiet(_ date: Date, calendar: Calendar) -> Bool {
         let hour = calendar.component(.hour, from: date)
         return hour >= quietStartHour || hour < quietEndHour
@@ -189,7 +198,9 @@ final class AddressReminderScheduler {
             content.body = reminder.body
             content.sound = .default
             content.userInfo = [AddressReminderPlanner.userInfoLinkKey: reminder.link.absoluteString]
-            let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: reminder.fireAt)
+            // In the calendar's zone (the Place's), not the phone's.
+            var parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: reminder.fireAt)
+            parts.timeZone = calendar.timeZone
             let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
             let request = UNNotificationRequest(identifier: reminder.identifier(windowId: windowId), content: content, trigger: trigger)
             if (try? await center.add(request)) != nil { added += 1 }

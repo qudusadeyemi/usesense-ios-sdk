@@ -213,6 +213,46 @@ struct AddressProgress: Equatable {
     }
 }
 
+/// A prompt the server holds for this phone to show
+/// (`GET /v1/address/windows/:id/prompts`): `{notification_id, template,
+/// title, body, actions: [{id, label}], expires_at, time_zone}`.
+struct AddressLocalPrompt: Equatable {
+    struct Action: Equatable {
+        let id: String
+        let label: String
+    }
+    let notificationId: String
+    let template: String
+    let title: String
+    let body: String
+    let actions: [Action]
+    let expiresAt: Date?
+    /// The Place's IANA zone. Quiet hours (NT-4) are the Place's, not the
+    /// phone's.
+    let timeZone: String?
+
+    var zone: TimeZone? { timeZone.flatMap(TimeZone.init(identifier:)) }
+
+    static func decode(_ raw: Any?) -> [AddressLocalPrompt] {
+        guard let r = raw as? [String: Any], let list = r["prompts"] as? [[String: Any]] else { return [] }
+        return list.compactMap { p in
+            guard let id = p["notification_id"] as? String, !id.isEmpty else { return nil }
+            return AddressLocalPrompt(
+                notificationId: id,
+                template: (p["template"] as? String) ?? "",
+                title: (p["title"] as? String) ?? "",
+                body: (p["body"] as? String) ?? "",
+                actions: (p["actions"] as? [[String: Any]] ?? []).compactMap { a in
+                    guard let id = a["id"] as? String else { return nil }
+                    return Action(id: id, label: (a["label"] as? String) ?? id)
+                },
+                expiresAt: AddressProgress.date(p["expires_at"]),
+                timeZone: CheckInCapture.text(p["time_zone"])
+            )
+        }
+    }
+}
+
 final class AddressModuleClient: @unchecked Sendable {
     typealias Fetcher = FlowsClient.Fetcher
 
@@ -309,6 +349,21 @@ final class AddressModuleClient: @unchecked Sendable {
             throw FlowError(code: .unknown, message: "Malformed progress")
         }
         return progress
+    }
+
+    /// The prompts the server holds for this window. Taking them marks them
+    /// delivered on the server, so they are shown at once.
+    func prompts(token: AddressToken) async throws -> [AddressLocalPrompt] {
+        guard let windowId = token.windowId else { return [] }
+        return AddressLocalPrompt.decode(try await send(try request("GET", Self.windowPath(windowId, "/prompts"), token: token.token)))
+    }
+
+    /// NT-2: a prompt was opened (`how: "opened"`), so the server stops its
+    /// other channels.
+    func promptHandled(token: AddressToken, notificationId: String, how: String = "opened") async throws {
+        guard let windowId = token.windowId else { return }
+        let id = notificationId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? notificationId
+        _ = try await send(try request("POST", Self.windowPath(windowId, "/prompts/\(id)/handled"), token: token.token, body: ["how": how]))
     }
 
     /// Withdraws one purpose (PR-2: the others are untouched).

@@ -41,6 +41,10 @@ struct AddressToken: Codable, Equatable {
     var subjectArea: String? = nil
     var subjectRegion: String? = nil
     var operatorName: String? = nil
+    /// The Place's IANA time zone (the window's), from its prompts. Quiet
+    /// hours and the reminders scheduled on this phone use it. Nil until a
+    /// prompt has said; then the phone's own zone is used.
+    var placeTimeZone: String? = nil
 
     /// One entry per window; a claim's token, which has no window, by claim.
     var key: String { windowId.map { "window:\($0)" } ?? "claim:\(claimId ?? token)" }
@@ -244,6 +248,7 @@ final class AddressTokenStore {
                 next.subjectArea = token.subjectArea ?? held.subjectArea
                 next.subjectRegion = token.subjectRegion ?? held.subjectRegion
                 next.operatorName = token.operatorName ?? held.operatorName
+                next.placeTimeZone = token.placeTimeZone ?? held.placeTimeZone
                 wallet.tokens[i] = next
             } else {
                 wallet.tokens.append(next)
@@ -268,13 +273,14 @@ final class AddressTokenStore {
     }
 
     /// Records whose address a window is (R12), from its progress.
-    func annotate(windowId: String, area: String?, region: String?, operatorName: String?) {
+    func annotate(windowId: String, area: String? = nil, region: String? = nil, operatorName: String? = nil, placeTimeZone: String? = nil) {
         locked {
             var wallet = readWallet()
             guard let i = wallet.tokens.firstIndex(where: { $0.windowId == windowId }) else { return }
             if let area { wallet.tokens[i].subjectArea = area }
             if let region { wallet.tokens[i].subjectRegion = region }
             if let operatorName { wallet.tokens[i].operatorName = operatorName }
+            if let placeTimeZone { wallet.tokens[i].placeTimeZone = placeTimeZone }
             writeWallet(wallet)
         }
     }
