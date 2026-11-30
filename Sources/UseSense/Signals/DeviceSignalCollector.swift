@@ -216,10 +216,9 @@ final class DeviceSignalCollector: @unchecked Sendable {
         let totalRAM = ProcessInfo.processInfo.physicalMemory
         telemetry["total_ram_mb"] = Int(totalRAM / (1024 * 1024))
 
-        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory()),
-           let freeSize = attrs[.systemFreeSize] as? Int64 {
-            telemetry["storage_available_mb"] = Int(freeSize / (1024 * 1024))
-        }
+        // No `storage_available_mb`: free disk space comes from a Disk Space
+        // required-reason API, and none of its allowed reasons permit sending
+        // the value off the device. The server treats it as optional.
 
         telemetry["os_build"] = ProcessInfo.processInfo.operatingSystemVersionString
 
