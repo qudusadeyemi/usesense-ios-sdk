@@ -246,6 +246,32 @@ final class LocationBurstCollectorTests: XCTestCase {
         XCTAssertEqual(collector.log.count, 6, "kept after cancel")
     }
 
+    /// I8: location refused, or off on the phone, stops the check-in before
+    /// the selfie; a burst that sampled and found nothing yet goes on.
+    func test_aCheckInWithLocationRefusedOrOffStopsBeforeTheSelfie() {
+        let denied = FakeManager()
+        denied.authorizationStatus = .denied
+        let refused = LocationBurstCollector(fixer: makeFixer(denied))
+        refused.start(timeoutMs: 20_000, accuracyTargetM: nil)
+        XCTAssertEqual(CheckInCapture.locationBlock(state: refused.lastUpdate?.state, sampled: refused.sampled), .denied)
+
+        var env = LocationFixer.Environment()
+        env.servicesEnabled = { done in done(false) }
+        let off = LocationBurstCollector(fixer: LocationFixer(manager: FakeManager(), environment: env))
+        off.start(timeoutMs: 20_000, accuracyTargetM: nil)
+        XCTAssertEqual(CheckInCapture.locationBlock(state: off.lastUpdate?.state, sampled: off.sampled), .off)
+
+        let allowed = LocationBurstCollector(fixer: makeFixer(FakeManager()))
+        allowed.start(timeoutMs: 20_000, accuracyTargetM: nil)
+        XCTAssertTrue(allowed.sampled)
+        scheduled.forEach { $0.perform() } // sampled, found nothing, out of time
+        XCTAssertEqual(allowed.lastUpdate?.state, .unavailable)
+        XCTAssertNil(CheckInCapture.locationBlock(state: allowed.lastUpdate?.state, sampled: allowed.sampled),
+                     "the server decides what an empty burst means")
+        XCTAssertNil(CheckInCapture.locationBlock(state: .unconfirmed, sampled: true), "a simulated burst is the server's to judge")
+        XCTAssertTrue(CheckInCapture.LocationBlock.denied.message.contains("Settings"))
+    }
+
     func test_cancelKeepsWhatWasHeld() {
         let fixer = makeFixer(FakeManager())
         let collector = LocationBurstCollector(fixer: fixer)

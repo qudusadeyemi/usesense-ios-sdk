@@ -827,6 +827,15 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             Task {
                 #if canImport(CoreLocation)
                 await self.waitForLocationAnswer(collector)
+                // Location refused or off: no selfie for a check-in that
+                // cannot count. Settings first, then the person tries again.
+                if let block = CheckInCapture.locationBlock(state: collector.lastUpdate?.state, sampled: collector.sampled) {
+                    collector.cancel()
+                    if self.checkInCollector === collector { self.checkInCollector = nil }
+                    self.hideSpinner()
+                    self.presentCheckInLocationBlocked(block, spec: spec)
+                    return
+                }
                 #endif
                 self.hideSpinner()
                 self.presentFaceCapture(toolId: spec.toolId, purpose: CheckInCapture.purpose) { [weak self] sessionId in
@@ -834,6 +843,15 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 }
             }
         }
+    }
+
+    private func presentCheckInLocationBlocked(_ block: CheckInCapture.LocationBlock, spec: CheckInCaptureSpec) {
+        UIAccessibility.post(notification: .announcement, argument: block.message)
+        let host = UIHostingController(rootView: CaptureExplanationView.checkInLocationBlocked(block, branding: brandingHeader) { [weak self] in
+            self?.dismiss(animated: false) { self?.presentCheckIn(spec: spec) }
+        })
+        host.modalPresentationStyle = .fullScreen
+        present(host, animated: true)
     }
 
     #if canImport(CoreLocation)

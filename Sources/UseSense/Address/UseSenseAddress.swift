@@ -224,6 +224,20 @@ final class AddressModule {
                   collector.lastUpdate == nil || collector.lastUpdate?.state == .awaitingPermission {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
+            // Location refused or off: no selfie for a check-in that cannot
+            // count. Settings first; Back returns to the progress screen.
+            if let block = CheckInCapture.locationBlock(state: collector.lastUpdate?.state, sampled: collector.sampled) {
+                collector.cancel()
+                if self.checkInCollector === collector { self.checkInCollector = nil }
+                model.setCheckInBusy(false)
+                AccessibilityAnnouncer.announce(block.message)
+                let blocked = UIHostingController(rootView: CaptureExplanationView.checkInLocationBlocked(block, branding: nil) { [weak host] in
+                    host?.dismiss(animated: true)
+                })
+                blocked.modalPresentationStyle = .fullScreen
+                host.present(blocked, animated: true)
+                return
+            }
             let started: (session: CreateSessionResponse, environment: String)
             do {
                 started = try await client.checkInInitSession(token: token)

@@ -208,6 +208,30 @@ struct DoorPhotoScreen: View {
     }
 }
 
+extension CaptureExplanationView {
+    /// The check-in cannot read a location: Settings, or back to the
+    /// check-in's explanation. Shown before the selfie, never after it.
+    static func checkInLocationBlocked(
+        _ block: CheckInCapture.LocationBlock,
+        branding: USBrandingHeader?,
+        onBack: @escaping () -> Void
+    ) -> CaptureExplanationView {
+        CaptureExplanationView(
+            title: block.title,
+            message: block.message,
+            bullets: [],
+            primaryTitle: "Open Settings",
+            secondaryTitle: "Back",
+            brandColor: USColors.primary,
+            branding: branding,
+            onPrimary: {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            },
+            onSecondary: onBack
+        )
+    }
+}
+
 /// The camera overlay for a door photo (DR-16): the framing guidance and the
 /// location accuracy, over the system camera. It never takes touches, so the
 /// shutter and the camera controls work as usual.

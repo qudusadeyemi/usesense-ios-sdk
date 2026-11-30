@@ -185,6 +185,39 @@ public enum CheckInCapture {
 
     /// A fresh burst id: a UUID v4, as the contract asks.
     static func newBurstId() -> String { UUID().uuidString.lowercased() }
+
+    /// Why a check-in cannot take a location reading at all. A check-in
+    /// without one cannot count, so the selfie is not taken: the person is
+    /// sent to Settings first.
+    enum LocationBlock: Equatable {
+        /// Location is refused for this app (or restricted).
+        case denied
+        /// Location Services are off on the phone: the burst ended before
+        /// it ever sampled.
+        case off
+
+        var title: String { "Turn on location to check in" }
+
+        var message: String {
+            switch self {
+            case .denied:
+                return "Location is off for this app. A check-in needs a location reading at your address. Turn it on in Settings, then try again."
+            case .off:
+                return "Location Services are off on this phone. A check-in needs a location reading at your address. Turn them on in Settings, then try again."
+            }
+        }
+    }
+
+    /// Decided once the location prompt, if any, has been answered. A burst
+    /// that sampled and simply found nothing yet is not blocked: the server
+    /// decides what an empty burst means (SDK-34).
+    static func locationBlock(state: LocationCaptureState?, sampled: Bool) -> LocationBlock? {
+        switch state {
+        case .denied: return .denied
+        case .unavailable where !sampled: return .off
+        default: return nil
+        }
+    }
 }
 
 #if canImport(CoreLocation)
@@ -203,6 +236,8 @@ final class LocationBurstCollector {
     private(set) var log: [LocationReading] = []
     static let maxLogged = 120
     private(set) var lastUpdate: LocationFixer.Update?
+    /// True once the fixer began sampling: location was allowed and on.
+    private(set) var sampled = false
     private(set) var finished = false
     /// When the burst ended, whatever ended it (the budget, the target, a
     /// denial, `settle`'s bound or `cancel`). The contract's 60-second rule
@@ -229,6 +264,7 @@ final class LocationBurstCollector {
         fixer.start(timeoutMs: timeoutMs, accuracyTargetM: accuracyTargetM) { [weak self] update in
             guard let self else { return }
             self.lastUpdate = update
+            if update.state == .acquiring || update.state == .ready { self.sampled = true }
             self.onUpdate?(update)
             if fixer.hasFinished { self.markFinished() }
         }
