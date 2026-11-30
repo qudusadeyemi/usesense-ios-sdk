@@ -33,6 +33,19 @@ final class LocationPrivacyManifestTests: XCTestCase {
         }
     }
 
+    func test_declaresPhotos_forTheFrontageAndDocumentPhotos() throws {
+        let entry = try XCTUnwrap(
+            try collectedTypes().first { $0["NSPrivacyCollectedDataType"] as? String == "NSPrivacyCollectedDataTypePhotosorVideos" },
+            "NSPrivacyCollectedDataTypePhotosorVideos is not declared"
+        )
+        XCTAssertEqual(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool, true)
+        XCTAssertEqual(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool, false)
+        XCTAssertEqual(
+            entry["NSPrivacyCollectedDataTypePurposes"] as? [String],
+            ["NSPrivacyCollectedDataTypePurposeAppFunctionality"]
+        )
+    }
+
     func test_theSdkStillDeclaresNoTracking() throws {
         let url = try XCTUnwrap(Bundle.useSenseResources.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"))
         let root = try XCTUnwrap(
