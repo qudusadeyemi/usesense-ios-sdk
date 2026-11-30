@@ -44,7 +44,7 @@ public struct DoorPhotoCaptureSpec: Sendable, Equatable {
     }
 }
 
-public enum DoorPhotoCapture {
+enum DoorPhotoCapture {
     /// The documentType the photos are uploaded as. The server has no door
     /// type; `frontage` is its store-only type for a photo of the building
     /// front, never read as an ID document.

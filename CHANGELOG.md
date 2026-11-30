@@ -31,7 +31,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   `usesense-address://prompt` link with its one-time code. No background
   location.
 - New public types: `AddressCaptureSpec`, `CheckInCaptureSpec`,
-  `CheckInCapture`, `DoorPhotoCaptureSpec`, `DoorPhotoCapture`.
+  `CheckInCapture` (its `maxBurstMs`), `DoorPhotoCaptureSpec`.
 - **Flows: location steps (the `location` capture kind).** When a Flow asks
   where the person is now, the runner shows the step's form and takes one
   location burst alongside it. It samples until the accuracy the step asked
