@@ -1046,14 +1046,30 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     }
 
     /// Presents the picker for a frontage photo and uploads whatever comes back.
+    ///
+    /// The location form is already presented by the runner, and UIKit drops a
+    /// `present` issued by a controller that is presenting something else
+    /// ("Attempt to present ... which is already presenting"). So the picker
+    /// goes up from the top of the presentation chain: the form.
     private func presentFrontagePicker() {
+        guard !pickingFrontagePhoto else { return }
         pickingFrontagePhoto = true
         let picker = UIImagePickerController()
         picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
         // The dwelling, not the subject.
         if picker.sourceType == .camera { picker.cameraDevice = .rear }
         picker.delegate = self
-        present(picker, animated: true)
+        Self.topPresenter(from: self).present(picker, animated: true)
+    }
+
+    /// The controller a new modal can be presented from: the last one in
+    /// `root`'s presentation chain that is not on its way out.
+    static func topPresenter(from root: UIViewController) -> UIViewController {
+        var top = root
+        while let next = top.presentedViewController, !next.isBeingDismissed {
+            top = next
+        }
+        return top
     }
 
     /// Uploads a frontage photo and records its id for the pending submit.
@@ -1250,6 +1266,14 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         // document primer keeps the run alive; cancelling it here used to make
         // a single mis-tap unrecoverable, and the restart then risked being
         // rejected as a duplicate of the subject's own abandoned attempt.
+        if pickingFrontagePhoto {
+            // The frontage photo is optional and lives on the location form.
+            // Backing out returns to that form untouched: no document step to
+            // restart, and the next pick must not be taken for a frontage photo.
+            pickingFrontagePhoto = false
+            picker.dismiss(animated: true)
+            return
+        }
         picker.dismiss(animated: true) { [weak self] in
             self?.restartDocumentCapture()
         }
