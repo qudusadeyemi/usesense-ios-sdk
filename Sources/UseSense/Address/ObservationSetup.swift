@@ -48,7 +48,8 @@ final class ObservationSetupFlow {
         case motion
         case notifications
         case keepWorking(ObservationPower)
-        case slot(hours: Int)
+        /// RE-24: a slot start in Place time, inside the check-in slots.
+        case slot(hours: Int, starts: [String])
         case failed(String)
         case done(route: String)
         case ended
@@ -134,88 +135,82 @@ final class ObservationSetupFlow {
 
     static let consentWaitSeconds: TimeInterval = 3
 
-    func run() async -> Outcome {
-        var consents: [AddressConsent.Purpose] = []
-        var recordings: [String: Task<Bool, Never>] = [:]
-        func grant(_ p: AddressConsent.Purpose) async {
-            // Recorded before the system prompt that follows (PR-3), waiting
-            // a few seconds at most: one the route has not taken by the
-            // setup call goes with it instead.
-            log.append("consent:\(p.key)")
-            consents.append(p)
-            let record = recordConsent
-            let task = Task { await record(p) }
-            recordings[p.key] = task
-            _ = await Deadline.run(seconds: Self.consentWaitSeconds) { await task.value }
-        }
+    // The stages are split into small methods: one long async function
+    // costs far more code than several short ones (SDK-1).
+    private var consents: [AddressConsent.Purpose] = []
+    private var recordings: [String: Task<Bool, Never>] = [:]
 
+    /// Recorded before the system prompt that follows (PR-3), waiting a few
+    /// seconds at most: one the route has not taken by the setup call goes
+    /// with it instead.
+    private func grant(_ p: AddressConsent.Purpose) async {
+        log.append("consent:\(p.key)")
+        consents.append(p)
+        let record = recordConsent
+        let task = Task { await record(p) }
+        recordings[p.key] = task
+        _ = await Deadline.run(seconds: Self.consentWaitSeconds) { await task.value }
+    }
+
+    /// Our screen, then the system prompt when the person goes on.
+    private func ask(_ screen: Screen, _ name: String, _ prompt: () async -> Void) async {
+        guard await show(screen) == .primary else { return }
+        log.append("prompt:\(name)")
+        await prompt()
+    }
+
+    /// Steps 1 to 3: true when location is allowed all the time.
+    private func locationStages() async -> Bool {
         // 1. Explain. Declining is not a refusal of the check: it goes on
         // with check-ins (SDK-22).
-        let passiveWanted = spec.allowsPassive
-        var background = false
-        if passiveWanted, await show(.explain) == .primary {
-            background = true
-            await grant(backgroundPurpose)
-        }
+        guard spec.allowsPassive, await show(.explain) == .primary else { return false }
+        await grant(backgroundPurpose)
+        // 2. While in use.
+        if source.authorization == .notDetermined { await ask(.whenInUse, "when_in_use") { await source.requestWhenInUse() } }
+        // 3. Always, only after while-in-use was granted. Asked once.
+        if source.authorization == .whenInUse { await ask(.always, "always") { await source.requestAlways() } }
+        guard source.authorization == .always else { return false }
+        // Approximate counts as not working (SDK-21): explained once.
+        if !source.isPrecise { _ = await show(.precision) }
+        return true
+    }
 
-        if background {
-            // 2. While in use.
-            if source.authorization == .notDetermined, await show(.whenInUse) == .primary {
-                log.append("prompt:when_in_use")
-                await source.requestWhenInUse()
-            }
-            // 3. Always, only after while-in-use was granted. Asked once.
-            if source.authorization == .whenInUse, await show(.always) == .primary {
-                log.append("prompt:always")
-                await source.requestAlways()
-            }
-            // Approximate counts as not working (SDK-21): explained once.
-            if source.authorization == .always && !source.isPrecise {
-                _ = await show(.precision)
-            }
+    /// Step 4: motion, optional, only where it would be used. True when allowed.
+    private func motionStage() async -> Bool {
+        guard source.motionAvailable, source.motion != .denied, source.motion != .restricted, await show(.motion) == .primary else { return false }
+        await grant(activityPurpose)
+        if source.motion == .notAsked {
+            log.append("prompt:motion")
+            await source.requestMotion()
         }
-        let always = background && source.authorization == .always
+        return true
+    }
 
-        // 4. Motion, optional, only where it would be used.
-        var activity = false
-        if always && source.motionAvailable && source.motion != .denied && source.motion != .restricted {
-            if await show(.motion) == .primary {
-                activity = true
-                await grant(activityPurpose)
-                if source.motion == .notAsked {
-                    log.append("prompt:motion")
-                    await source.requestMotion()
-                }
-            }
-        }
-
+    func run() async -> Outcome {
+        let always = await locationStages()
+        let activity = always ? await motionStage() : false
         // 5. Notifications, optional (reminders and check-ins use them too).
-        if await source.notifications() == .notAsked, await show(.notifications) == .primary {
-            log.append("prompt:notifications")
-            await source.requestNotifications()
-        }
-
+        if await source.notifications() == .notAsked { await ask(.notifications, "notifications") { await source.requestNotifications() } }
         // 6. Keep it working overnight. "I can't change this" goes on (SDK-24).
         let power = source.power()
-        if always && power.needsExplaining {
-            _ = await show(.keepWorking(power))
-        }
-
+        if always && power.needsExplaining { _ = await show(.keepWorking(power)) }
         // The unannounced check-in's slot, when the step asks for one.
         var slot: String?
-        if let hours = spec.unannouncedSlotHours, case .slot(let start) = await show(.slot(hours: hours)) {
+        if let hours = spec.unannouncedSlotHours,
+           case .slot(let start) = await show(.slot(hours: hours, starts: UnannouncedCheckIn.choices(spec: spec, hours: hours))) {
             slot = start
         }
-
         // 7. The test: what is registered now goes with the setup call.
         let monitoring = always ? startMonitoring() : ObservationMonitoring()
         log.append("monitoring:\(monitoring.visit)")
+        return await submit(slot: slot, monitoring: monitoring, activity: activity)
+    }
 
+    private func submit(slot: String?, monitoring: ObservationMonitoring, activity: Bool) async -> Outcome {
         // A grant the consents route took is not sent again; one it did not
         // take goes with the setup call.
         var unrecorded: [AddressConsent.Purpose] = []
         for p in consents where await recordings[p.key]?.value != true { unrecorded.append(p) }
-
         while true {
             let body = await setupBody(consents: unrecorded, slot: slot, monitoring: monitoring)
             log.append("setup")
@@ -223,6 +218,10 @@ final class ObservationSetupFlow {
                 let json = try await callSetup(body)
                 guard let answer = ObservationSetupAnswer.decode(json, fallbackWindowId: spec.windowId, profile: spec.profile) else {
                     throw FlowError(code: .unknown, message: "Malformed setup answer")
+                }
+                if let slot, let hours = spec.unannouncedSlotHours {
+                    answer.window.unannouncedSlotStart = slot
+                    answer.window.unannouncedSlotHours = hours
                 }
                 adopt(answer, activity)
                 _ = await show(.done(route: answer.window.route))
@@ -333,7 +332,7 @@ enum ObservationSetupCopy {
                 title: "Keep it working overnight",
                 message: "Your phone has a setting that can stop the check working while the app is closed.",
                 bullets: bullets, primary: "Open Settings", secondary: "I can't change this")
-        case .slot(let hours):
+        case .slot(let hours, _):
             return Page(
                 title: "When are you usually \(profile == "shop" ? "at your shop" : "at home")?",
                 message: "Once, we may ask you to check in at a time you didn't plan. Pick a \(hours)-hour time when you are usually there.",
@@ -356,8 +355,6 @@ enum ObservationSetupCopy {
         }
     }
 
-    /// Start times for the unannounced slot: every 3 hours from 06:00.
-    static let slotStarts = ["06:00", "09:00", "12:00", "15:00", "18:00"]
 }
 
 // MARK: - The system side of setup
@@ -435,11 +432,11 @@ struct ObservationSetupView: View {
             onSecondary: page.secondary == nil ? nil : { model.answer(.secondary) }
         )
         .overlay(alignment: .bottom) {
-            if case .slot = model.screen {
+            if case .slot(_, let starts) = model.screen {
                 Picker("Start time", selection: $model.slot) {
-                    ForEach(ObservationSetupCopy.slotStarts, id: \.self) { Text("From \($0)").tag($0) }
+                    ForEach(starts, id: \.self) { Text("From \($0)").tag($0) }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 120)
             }
@@ -450,7 +447,7 @@ struct ObservationSetupView: View {
 @MainActor
 final class ObservationSetupScreenModel: ObservableObject {
     @Published var screen: ObservationSetupFlow.Screen = .explain
-    @Published var slot = ObservationSetupCopy.slotStarts[2]
+    @Published var slot = ""
     let profile: String
     let branding: USBrandingHeader?
     private var waiter: CheckedContinuation<ObservationSetupFlow.Choice, Never>?
@@ -467,6 +464,7 @@ final class ObservationSetupScreenModel: ObservableObject {
 
     func show(_ screen: ObservationSetupFlow.Screen) async -> ObservationSetupFlow.Choice {
         self.screen = screen
+        if case .slot(_, let starts) = screen, !starts.contains(slot) { slot = starts.first ?? "" }
         let page = ObservationSetupCopy.page(screen, profile: profile)
         AccessibilityAnnouncer.announce("\(page.title). \(page.message)")
         return await withCheckedContinuation { waiter = $0 }

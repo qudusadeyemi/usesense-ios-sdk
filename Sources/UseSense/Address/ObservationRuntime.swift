@@ -53,6 +53,7 @@ final class ObservationStateStore {
 final class ObservationRuntime: NSObject {
     nonisolated static let regionPrefix = "ai.usesense.address.region."
     nonisolated static let promptPrefix = "ai.usesense.address-prompt."
+    nonisolated static let slotPrefix = "ai.usesense.address-slot."
 
     static let shared = ObservationRuntime()
 
@@ -292,7 +293,10 @@ final class ObservationRuntime: NSObject {
         } else {
             stopCollection(windowId: w.windowId, reason: w.route == "check_in" ? "route_check_in" : "permission_withdrawn", upload: false)
         }
-        Task { @MainActor in await schedule(prompts: answer.prompts, windowId: w.windowId) }
+        Task { @MainActor in
+            await schedule(prompts: answer.prompts, windowId: w.windowId)
+            await scheduleSlotReminders(windowId: w.windowId)
+        }
     }
 
     /// The activity consent at setup (address.physical_activity).
@@ -326,6 +330,9 @@ final class ObservationRuntime: NSObject {
         Task { @MainActor in
             await AddressReminderScheduler(center: center).cancel(windowId: windowId)
             await self.cancelPrompts(windowId: windowId)
+            // Check-ins, the unannounced one included, go on after a route
+            // change to check_in; any other stop ends them too.
+            if reason != "route_check_in" { await self.cancelSlotReminders(windowId: windowId) }
             if upload { await self.uploadAll() }
         }
     }
@@ -393,7 +400,13 @@ final class ObservationRuntime: NSObject {
 
     private func allows(_ w: ObservationWindow, trigger: String, windowId: String?) -> Bool {
         let effective = (windowId == nil || windowId == w.windowId) ? trigger : "significant_change"
-        return w.allows(trigger: effective, at: now(), calendar: calendar(tokens.load(windowId: w.windowId)?.placeTimeZone))
+        return w.allows(trigger: effective, at: now(), calendar: placeCalendar(w))
+    }
+
+    /// The Place's calendar: the window's time_zone, else the zone a prompt
+    /// named, else the phone's.
+    func placeCalendar(_ w: ObservationWindow) -> Calendar {
+        calendar(w.timeZone ?? tokens.load(windowId: w.windowId)?.placeTimeZone)
     }
 
     private func requestFix() {
@@ -545,16 +558,21 @@ final class ObservationRuntime: NSObject {
                     await pause(at.timeIntervalSince(now()))
                 }
                 sent += 1
-                update(id) { $0.lastUploadAt = self.now() }
-                guard let gz = Gzip.frame(batch.body) else { break }
-                let header = await attest(batch, token: token)
-                let outcome = await client.send(ObservationClient.batchRequest(base: base, token: token.token, batchId: batch.batchId, gzipped: gz, attestation: header))
-                if await !handle(outcome, windowId: id, token: token, batch: batch) { break }
+                if await !send(batch, token: token, base: base) { break }
             }
         }
     }
 
     static let batchesPerWake = 3
+
+    /// One batch: gzip of the exact body, its assertion, the answer applied.
+    private func send(_ batch: QueuedBatch, token: AddressToken, base: URL) async -> Bool {
+        update(batch.windowId) { $0.lastUploadAt = self.now() }
+        guard let gz = Gzip.frame(batch.body) else { return false }
+        let header = await attest(batch, token: token)
+        let outcome = await client.send(ObservationClient.batchRequest(base: base, token: token.token, batchId: batch.batchId, gzipped: gz, attestation: header))
+        return await handle(outcome, windowId: batch.windowId, token: token, batch: batch)
+    }
 
     private func freeze(_ w: ObservationWindow, queue: ObservationQueue) async -> QueuedBatch? {
         let pending = queue.pendingBursts(windowId: w.windowId)
@@ -656,6 +674,7 @@ final class ObservationRuntime: NSObject {
     func apply(_ envelope: ObservationEnvelope, windowId: String) async {
         guard var w = window(windowId) else { return }
         let wasStopped = w.stopped
+        let zone = w.timeZone
         let result = envelope.apply(to: &w)
         if let i = state.windows.firstIndex(where: { $0.windowId == windowId }) { state.windows[i] = w }
         stateStore.save(state)
@@ -667,6 +686,7 @@ final class ObservationRuntime: NSObject {
         }
         if w.isCollecting && w.isPastCollection(now()) { stopCollection(windowId: windowId, reason: "window_ended", upload: false) }
         if !envelope.prompts.isEmpty { await schedule(prompts: envelope.prompts, windowId: windowId) }
+        if w.timeZone != zone && w.unannouncedSlotStart != nil { await scheduleSlotReminders(windowId: windowId) }
     }
 
     // MARK: Prompts (Phase 1 local prompts, scheduled by id)
@@ -679,28 +699,87 @@ final class ObservationRuntime: NSObject {
     /// hours, NT-4), never after it expires. The same id replaces.
     func schedule(prompts: [AddressLocalPrompt], windowId: String) async {
         guard AddressReminderScheduler.canDeliver(await center.authorization()) else { return }
-        let t = now()
-        for p in prompts {
-            let cal = calendar(p.timeZone ?? tokens.load(windowId: windowId)?.placeTimeZone)
-            let at = AddressReminderPlanner.outsideQuietHours(t, calendar: cal)
-            if let expires = p.expiresAt, at >= expires { continue }
-            let content = UNMutableNotificationContent()
-            content.title = p.title.isEmpty ? AddressReminderPlanner.title : p.title
-            content.body = p.body
-            content.sound = .default
-            content.userInfo = [AddressReminderPlanner.userInfoLinkKey: AddressPrompt.link(notificationId: p.notificationId, action: "open_progress", windowId: windowId).absoluteString]
-            let trigger: UNNotificationTrigger
-            if at.timeIntervalSince(t) < 1 {
-                trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
-            } else {
-                var parts = cal.dateComponents([.year, .month, .day, .hour, .minute], from: at)
-                parts.timeZone = cal.timeZone
-                trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
-            }
-            let id = Self.promptIdentifier(windowId: windowId, notificationId: p.notificationId)
-            center.removePending([id])
-            try? await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+        for request in promptRequests(prompts, windowId: windowId) {
+            center.removePending([request.identifier])
+            try? await center.add(request)
         }
+    }
+
+    /// The prompts' notifications, built in one plain pass.
+    private func promptRequests(_ prompts: [AddressLocalPrompt], windowId: String) -> [UNNotificationRequest] {
+        let t = now()
+        let zone = window(windowId)?.timeZone ?? tokens.load(windowId: windowId)?.placeTimeZone
+        return prompts.compactMap { p in
+            let cal = calendar(p.timeZone ?? zone)
+            // NT-4: the unannounced check-in is exempt from quiet hours.
+            let unannounced = p.template == UnannouncedCheckIn.template
+            let at = unannounced ? t : AddressReminderPlanner.outsideQuietHours(t, calendar: cal)
+            if let expires = p.expiresAt, at >= expires { return nil }
+            return Self.request(id: Self.promptIdentifier(windowId: windowId, notificationId: p.notificationId),
+                                title: p.title.isEmpty ? AddressReminderPlanner.title : p.title, body: p.body,
+                                link: AddressPrompt.link(notificationId: p.notificationId, action: unannounced ? "unannounced" : "open_progress", windowId: windowId),
+                                at: at.timeIntervalSince(t) < 1 ? nil : at, calendar: cal)
+        }
+    }
+
+    /// One local notification: now (`at` nil) or at `at` in `calendar`'s zone.
+    @inline(never)
+    static func request(id: String, title: String, body: String, link: URL, at: Date?, calendar: Calendar) -> UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        content.userInfo = [AddressReminderPlanner.userInfoLinkKey: link.absoluteString]
+        let trigger: UNNotificationTrigger
+        if let at {
+            var parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: at)
+            parts.timeZone = calendar.timeZone
+            trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
+        } else {
+            trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+        }
+        return UNNotificationRequest(identifier: id, content: content, trigger: trigger)
+    }
+
+    /// RE-24: a reminder at the start of the picked slot, Place time, on
+    /// each remaining day, so the day of the check-in is not revealed.
+    func scheduleSlotReminders(windowId: String) async {
+        await cancelSlotReminders(windowId: windowId)
+        guard AddressReminderScheduler.canDeliver(await center.authorization()) else { return }
+        for request in slotRequests(windowId: windowId) { try? await center.add(request) }
+    }
+
+    private func slotRequests(windowId: String) -> [UNNotificationRequest] {
+        guard let w = window(windowId), let start = w.unannouncedSlotStart, let ends = w.endsAt ?? w.collectUntil else { return [] }
+        let cal = placeCalendar(w)
+        let body = "Your check-in time starts now. If we ask you to check in at \(w.profile == "shop" ? "your shop" : "home"), you'll have 20 minutes once you open the message."
+        let link = AddressPrompt.link(notificationId: "local-slot", action: "open_progress", windowId: windowId)
+        let day = DateFormatter()
+        day.calendar = cal
+        day.timeZone = cal.timeZone
+        day.dateFormat = "yyyyMMdd"
+        return UnannouncedCheckIn.reminderDates(slotStart: start, now: now(), endsAt: ends, calendar: cal).map {
+            Self.request(id: "\(Self.slotPrefix)\(day.string(from: $0)).\(windowId)", title: AddressReminderPlanner.title, body: body, link: link, at: $0, calendar: cal)
+        }
+    }
+
+    func cancelSlotReminders(windowId: String) async {
+        let ids = await center.pendingIdentifiers().filter { $0.hasPrefix(Self.slotPrefix) && $0.hasSuffix(".\(windowId)") }
+        if !ids.isEmpty { center.removePending(ids) }
+    }
+
+    /// SDK-35: the unannounced prompt was opened. The 20 minutes start at
+    /// the first opening of this prompt and never restart. Returns when
+    /// submitting stops.
+    func openUnannounced(windowId: String, notificationId: String, expiresAt: Date?) -> Date {
+        let t = now()
+        var started = t
+        update(windowId) {
+            if $0.countdownId == notificationId, let s = $0.countdownStartedAt { started = s; return }
+            $0.countdownId = notificationId
+            $0.countdownStartedAt = t
+        }
+        return UnannouncedCheckIn.deadline(openedAt: started, expiresAt: expiresAt)
     }
 
     func cancelPrompts(windowId: String) async {

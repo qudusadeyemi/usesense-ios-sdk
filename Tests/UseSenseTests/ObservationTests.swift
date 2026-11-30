@@ -107,7 +107,7 @@ final class FakeObsHTTP: @unchecked Sendable {
     var answers: [(Int, [String: Any])] = []
     var fallback: (Int, [String: Any]) = (200, ["ack": NSNull(), "command": "continue", "health": "working", "route": "passive"])
 
-    lazy var client = ObservationClient { [unowned self] request in
+    lazy var client = ObservationClient { request in
         self.requests.append(request)
         let (status, body) = self.answers.isEmpty ? self.fallback : self.answers.removeFirst()
         var answer = body
@@ -719,24 +719,24 @@ final class ObservationRuntimeTests: XCTestCase {
         http = FakeObsHTTP()
         stateStorage = InMemoryAddressSecretStorage()
         tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage())
-        queue = ObsTestSupport.tempQueue(now: { [unowned self] in self.now })
+        queue = ObsTestSupport.tempQueue(now: { [weak self] in self?.now ?? Date() })
         service = FakeAttestService()
     }
 
     private func runtime() -> ObservationRuntime {
         let r = ObservationRuntime(
             manager: manager, scheduler: scheduler, motion: motion, wifi: wifi, device: device, center: center, client: http.client,
-            stateStore: ObservationStateStore(storage: stateStorage), tokens: tokens, makeQueue: { [unowned self] in self.queue },
+            stateStore: ObservationStateStore(storage: stateStorage), tokens: tokens, makeQueue: { [weak self] in self?.queue },
             attestor: CheckInAttestor(service: service, store: CheckInAttestationTests.memoryStore())
         )
-        r.now = { [unowned self] in self.now }
+        r.now = { [weak self] in self?.now ?? Date() }
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(identifier: "UTC")!
         r.calendar = { _ in utc }
         // Bursts end when a test ends them (or after a long time).
         r.burstTimer = { _ in try? await Task.sleep(nanoseconds: 30_000_000_000) }
         r.registerKey = { _, _, _ in }
-        r.pause = { [unowned self] s in self.now = self.now.addingTimeInterval(max(0, s)) }
+        r.pause = { [weak self] s in if let self { self.now = self.now.addingTimeInterval(max(0, s)) } }
         return r
     }
 
@@ -1150,5 +1150,218 @@ final class ObservationRuntimeTests: XCTestCase {
         await run.value
         XCTAssertEqual(task.completed, true)
         XCTAssertNotNil(scheduler.pending[ObservationCapability.refreshTaskId] ?? nil)
+    }
+}
+
+// MARK: - Place time zone, the unannounced slot and its countdown
+
+@MainActor
+final class ObservationPlaceTimeTests: XCTestCase {
+    private func at(_ s: String) -> Date { CheckInCapture.date(s)! }
+    private var now = CheckInCapture.date("2026-12-02T19:30:00Z")!
+    private var manager = FakeObsLocationManager()
+    private var center = FakeObsCenter()
+    private var tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+    private var queue = ObsTestSupport.tempQueue()
+    /// The zone each calendar was asked for.
+    private var zonesAsked: [String?] = []
+
+    private func runtime() -> ObservationRuntime {
+        let http = FakeObsHTTP()
+        http.fallback = (500, [:])
+        let r = ObservationRuntime(manager: manager, scheduler: FakeObsScheduler(), motion: FakeObsMotion(), wifi: FakeObsWifi(), device: FakeObsDevice(),
+                                   center: center, client: http.client, stateStore: ObservationStateStore(storage: InMemoryAddressSecretStorage()),
+                                   tokens: tokens, makeQueue: { [weak self] in self?.queue },
+                                   attestor: CheckInAttestor(service: nil, store: CheckInAttestationTests.memoryStore()))
+        r.now = { [weak self] in self?.now ?? Date() }
+        r.calendar = { [weak self] zone in
+            self?.zonesAsked.append(zone)
+            var c = Calendar(identifier: .gregorian)
+            c.timeZone = zone.flatMap(TimeZone.init(identifier:)) ?? TimeZone(identifier: "UTC")!
+            return c
+        }
+        r.burstTimer = { _ in try? await Task.sleep(nanoseconds: 30_000_000_000) }
+        r.pause = { _ in }
+        r.registerKey = { _, _, _ in }
+        return r
+    }
+
+    private func answer(zone: String?, slot: String? = nil, endsAt: String = "2026-12-05T12:00:00Z") -> ObservationSetupAnswer {
+        var raw: [String: Any] = [
+            "window_id": "w1", "observation_token": "obs_abc", "route": "passive",
+            "collect_from": "2026-12-01T00:00:00Z", "collect_until": endsAt, "ends_at": endsAt,
+            "daily_period": ["start": "21:00", "end": "06:00"], "cadence": ["period_margin_minutes": 60],
+            "geofence": ["centre": ["lat": 6.6, "lng": 3.35], "radius_m": 150], "pepper": "p",
+        ]
+        if let zone { raw["time_zone"] = zone }
+        let a = ObservationSetupAnswer.decode(raw, fallbackWindowId: nil, profile: "home")!
+        a.window.unannouncedSlotStart = slot
+        return a
+    }
+
+    private func settle() async {
+        for _ in 0..<30 { await Task.yield(); try? await Task.sleep(nanoseconds: 2_000_000) }
+    }
+
+    /// Contract section 3: time_zone in the answer and a retune; a zone iOS
+    /// does not know is ignored.
+    func test_timeZone_decodedAndRetuned() throws {
+        XCTAssertEqual(answer(zone: "Africa/Lagos").window.timeZone, "Africa/Lagos")
+        XCTAssertNil(answer(zone: "Not/AZone").window.timeZone)
+        XCTAssertNil(answer(zone: nil).window.timeZone)
+        var w = answer(zone: "Africa/Lagos").window
+        let e = try XCTUnwrap(ObservationEnvelope.decode(["command": "retune", "retune": ["time_zone": "Europe/London"], "route": "passive"]))
+        _ = e.apply(to: &w)
+        XCTAssertEqual(w.timeZone, "Europe/London")
+        let stored = try XCTUnwrap(ObservationWindow(stored: w.stored))
+        XCTAssertEqual(stored.timeZone, "Europe/London")
+    }
+
+    /// The daily period is read in the Place's zone from the setup answer,
+    /// not the phone's, and not a prompt's: 19:30Z is 20:30 in Lagos, inside
+    /// 21:00 to 06:00 with the hour's margin; in UTC it is outside.
+    func test_dailyPeriod_readInThePlacesZone() async {
+        let r = runtime()
+        tokens.save(AddressToken(token: "obs_abc", tokenType: "observation", windowId: "w1", expiresAt: nil, firstSeenAt: now,
+                                 apiBaseURL: "https://api.test", placeTimeZone: "UTC"))
+        r.adopt(answer(zone: "Africa/Lagos"), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        zonesAsked = []
+        await r.wake(trigger: "significant_change", seed: (0..<5).map { _ in ObsTestSupport.fix(at: now) })
+        XCTAssertEqual(zonesAsked.first ?? nil, "Africa/Lagos", "the window's zone first")
+        XCTAssertEqual(queue.depth(windowId: "w1") + (queue.frozenBatch(windowId: "w1")?.readings ?? 0) > 0, true, "collected at 20:30 Place time")
+        // Without a time_zone the prompt's zone (then the phone's) is the fallback.
+        let w = ObservationWindow(windowId: "w1", route: "passive")
+        zonesAsked = []
+        _ = r.placeCalendar(w)
+        XCTAssertEqual(zonesAsked, ["UTC"])
+    }
+
+    /// Shops (contract section 3, WP 27): daily_periods per weekday decide the
+    /// gating in Place time, closed days collect only on region and visit
+    /// events, and a period past midnight carries into the next day.
+    func test_dailyPeriods_perWeekday() throws {
+        var lagos = Calendar(identifier: .gregorian)
+        lagos.timeZone = TimeZone(identifier: "Africa/Lagos")!
+        let a = ObservationSetupAnswer.decode([
+            "window_id": "w1", "observation_token": "obs", "route": "passive", "time_zone": "Africa/Lagos",
+            "collect_from": "2026-11-01T00:00:00Z", "collect_until": "2026-12-31T00:00:00Z", "cadence": ["period_margin_minutes": 60],
+            "daily_period": ["start": "09:00", "end": "17:00"],
+            "daily_periods": ["mon": [["start": "09:00", "end": "17:00"]], "tue": [], "wed": [], "thu": [], "fri": [["start": "18:00", "end": "02:00"]],
+                              "sat": [["start": "10:00", "end": "11:00"], ["start": "15:00", "end": "18:00"]], "sun": []],
+        ], fallbackWindowId: nil, profile: "shop")!
+        let w = a.window
+        // 2026-11-30 is a Monday; times below are UTC, Lagos is UTC+1.
+        XCTAssertTrue(w.allows(trigger: "periodic", at: at("2026-11-30T09:00:00Z"), calendar: lagos), "Monday 10:00")
+        XCTAssertFalse(w.allows(trigger: "periodic", at: at("2026-12-01T09:00:00Z"), calendar: lagos), "Tuesday: closed, though daily_period would allow it")
+        XCTAssertTrue(w.allows(trigger: "geofence_enter", at: at("2026-12-01T09:00:00Z"), calendar: lagos), "arrival still counts on a closed day")
+        XCTAssertTrue(w.allows(trigger: "periodic", at: at("2026-12-05T00:30:00Z"), calendar: lagos), "Saturday 01:30: Friday's period past midnight")
+        XCTAssertFalse(w.allows(trigger: "periodic", at: at("2026-12-05T03:30:00Z"), calendar: lagos), "Saturday 04:30: after it and its margin")
+        XCTAssertFalse(w.allows(trigger: "periodic", at: at("2026-12-05T12:00:00Z"), calendar: lagos), "Saturday 13:00: after 11:00 + 1 h, before 15:00 - 1 h")
+        XCTAssertTrue(w.allows(trigger: "periodic", at: at("2026-12-05T16:00:00Z"), calendar: lagos), "Saturday 17:00")
+        let stored = try XCTUnwrap(ObservationWindow(stored: w.stored))
+        XCTAssertEqual(stored.dailyPeriods?[7], [DailyPeriod(start: "10:00", end: "11:00"), DailyPeriod(start: "15:00", end: "18:00")])
+        let e = try XCTUnwrap(ObservationEnvelope.decode(["command": "retune", "route": "passive", "retune": ["daily_periods": ["tue": [["start": "08:00", "end": "12:00"]]]]]))
+        var r = w
+        _ = e.apply(to: &r)
+        XCTAssertTrue(r.allows(trigger: "periodic", at: at("2026-12-01T09:00:00Z"), calendar: lagos), "retuned: Tuesday open")
+    }
+
+    /// RE-24: the slot is picked inside the check-in slots, whole hours that fit.
+    func test_slotChoices_insideTheCheckInSlots() {
+        XCTAssertEqual(UnannouncedCheckIn.starts(in: UnannouncedCheckIn.homeSlots, hours: 3), ["18:00", "19:00", "20:00", "05:00"])
+        XCTAssertEqual(UnannouncedCheckIn.starts(in: [DailyPeriod(start: "09:30", end: "17:00")], hours: 3), ["10:00", "11:00", "12:00", "13:00", "14:00"])
+        XCTAssertEqual(UnannouncedCheckIn.starts(in: [DailyPeriod(start: "22:00", end: "02:00")], hours: 3), ["22:00", "23:00"], "across midnight")
+        let spec = ObservationActionSpec.decode(["kind": "capture", "capture": "observation", "observationConfig": [
+            "profile": "shop", "unannounced_check_in": ["slot_hours": 3], "check_in_slots": [["start": "08:00", "end": "12:00"]]]])
+        XCTAssertEqual(UnannouncedCheckIn.choices(spec: spec, hours: 3), ["08:00", "09:00"])
+    }
+
+    /// Setup shows the picker with those choices and sends the start.
+    func test_setup_picksSlot_andSendsIt() async throws {
+        let source = FakePermissionSource()
+        var shown: ObservationSetupFlow.Screen?
+        var body: [String: Any] = [:]
+        var adopted: ObservationSetupAnswer?
+        let spec = ObservationActionSpec.decode(["kind": "capture", "capture": "observation", "window_id": "w1",
+                                                 "observationConfig": ["profile": "home", "background_ready": true, "unannounced_check_in": ["slot_hours": 3]]])
+        let flow = ObservationSetupFlow(
+            spec: spec, source: source,
+            present: { screen in if case .slot = screen { shown = screen; return .slot("19:00") }; return .primary },
+            recordConsent: { _ in true },
+            callSetup: { b in body = b; return ["window_id": "w1", "observation_token": "obs", "route": "passive"] },
+            startMonitoring: { ObservationMonitoring() },
+            adopt: { a, _ in adopted = a }, device: [:], capabilities: [])
+        _ = await flow.run()
+        XCTAssertEqual(shown, .slot(hours: 3, starts: ["18:00", "19:00", "20:00", "05:00"]))
+        XCTAssertEqual(body["unannounced_slot_start"] as? String, "19:00")
+        XCTAssertEqual(adopted?.window.unannouncedSlotStart, "19:00")
+    }
+
+    /// RE-24: a reminder at the slot's start, Place time, each remaining day;
+    /// kept on a route change to check-ins, gone on any other stop.
+    func test_slotReminders_eachRemainingDay_inPlaceTime() async throws {
+        let r = runtime()
+        r.adopt(answer(zone: "Africa/Lagos", slot: "19:00"), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        let ids = center.requests.keys.filter { $0.hasPrefix(ObservationRuntime.slotPrefix) }.sorted()
+        // Now is 20:30 Lagos on the 2nd: the 3rd and 4th remain (ends 13:00 Lagos on the 5th).
+        XCTAssertEqual(ids, ["ai.usesense.address-slot.20261203.w1", "ai.usesense.address-slot.20261204.w1"])
+        let trigger = try XCTUnwrap(center.requests[ids[0]]?.trigger as? UNCalendarNotificationTrigger)
+        XCTAssertEqual(trigger.dateComponents.hour, 19)
+        XCTAssertEqual(trigger.dateComponents.timeZone?.identifier, "Africa/Lagos")
+        r.stopCollection(windowId: "w1", reason: "route_check_in", upload: false)
+        await settle()
+        XCTAssertEqual(center.requests.keys.filter { $0.hasPrefix(ObservationRuntime.slotPrefix) }.count, 2, "check-ins go on")
+        r.stopAll(reason: "customer")
+        r.stopCollection(windowId: "w1", reason: "customer", upload: false)
+        await settle()
+        XCTAssertTrue(center.requests.keys.filter { $0.hasPrefix(ObservationRuntime.slotPrefix) }.isEmpty)
+    }
+
+    /// SDK-35: 20 minutes from the first opening, never past the prompt's
+    /// expiry; opening again never restarts them.
+    func test_countdown_twentyMinutesFromFirstOpening() {
+        let r = runtime()
+        r.adopt(answer(zone: "Africa/Lagos"), apiBaseURL: URL(string: "https://api.test")!)
+        let first = r.openUnannounced(windowId: "w1", notificationId: "n1", expiresAt: nil)
+        XCTAssertEqual(first, now.addingTimeInterval(1200))
+        now = now.addingTimeInterval(600)
+        XCTAssertEqual(r.openUnannounced(windowId: "w1", notificationId: "n1", expiresAt: nil), first, "reopening does not restart")
+        XCTAssertEqual(r.openUnannounced(windowId: "w1", notificationId: "n2", expiresAt: now.addingTimeInterval(300)), now.addingTimeInterval(300),
+                       "inside the 2 hours the server allows")
+    }
+
+    /// NT-4: the unannounced prompt is exempt from quiet hours and opens the countdown.
+    func test_unannouncedPrompt_notHeldForQuietHours() async throws {
+        let r = runtime()
+        now = at("2026-12-02T23:30:00Z")
+        await r.schedule(prompts: AddressLocalPrompt.decode(["prompts": [
+            ["notification_id": "u1", "template": "NT-UNANNOUNCED", "title": "Please check in now", "body": "b", "time_zone": "UTC"],
+        ]]), windowId: "w1")
+        let request = try XCTUnwrap(center.requests[ObservationRuntime.promptIdentifier(windowId: "w1", notificationId: "u1")])
+        XCTAssertTrue(request.trigger is UNTimeIntervalNotificationTrigger, "shown now, not at 07:00")
+        let link = try XCTUnwrap(AddressReminderPlanner.link(fromUserInfo: request.content.userInfo))
+        XCTAssertEqual(AddressPrompt.parseLocal(link)?.action, "unannounced")
+    }
+
+    /// The progress screen starts the countdown when opened from that prompt
+    /// and refuses to submit once it is over.
+    func test_progressModel_countdownGatesTheSubmit() {
+        let model = AddressProgressModel(module: AddressModule())
+        XCTAssertTrue(model.insideCountdown, "no countdown: nothing to gate")
+        let opened = AddressPrompt(notificationId: "u1", action: "unannounced", windowId: "w1", claimId: nil, exchangeCode: nil)
+        model.startCountdown(opened: opened, taken: [], windowId: "w1")
+        let deadline = try? XCTUnwrap(model.countdownDeadline)
+        XCTAssertEqual(deadline.map { $0.timeIntervalSinceNow } ?? 0, 1200, accuracy: 5)
+        XCTAssertTrue(model.insideCountdown)
+        let model2 = AddressProgressModel(module: AddressModule())
+        model2.startCountdown(opened: nil, taken: AddressLocalPrompt.decode(["prompts": [
+            ["notification_id": "u2", "template": "NT-UNANNOUNCED", "title": "t", "body": "b", "expires_at": CheckInCapture.isoString(Date().addingTimeInterval(-1))],
+        ]]), windowId: "w1")
+        XCTAssertFalse(model2.insideCountdown, "past the prompt's own expiry: no submit")
+        let plain = AddressProgressModel(module: AddressModule())
+        plain.startCountdown(opened: AddressPrompt(notificationId: "x", action: "check_in", windowId: "w1", claimId: nil, exchangeCode: nil), taken: [], windowId: "w1")
+        XCTAssertNil(plain.countdownDeadline, "an ordinary check-in has no countdown")
     }
 }

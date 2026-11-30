@@ -39,7 +39,8 @@ enum ObservationCapability {
 
 /// The `observation` action (contract section 1). Decoded leniently: an
 /// absent field gets the safest default for the person.
-public struct ObservationActionSpec: Sendable, Equatable {
+/// A final class, not a struct, for size (SDK-1); immutable, so it is Sendable.
+public final class ObservationActionSpec: Sendable, Equatable {
     public struct ConsentText: Sendable, Equatable {
         public let textVersion: String
         public let screenId: String
@@ -58,8 +59,37 @@ public struct ObservationActionSpec: Sendable, Equatable {
     let stopKey: String?
     /// `unannounced_check_in: {slot_hours}`; nil when false or absent.
     let unannouncedSlotHours: Int?
+    /// The step's check-in slots in Place time (`check_in_slots`), when the
+    /// config names them; the unannounced slot is picked inside them.
+    let checkInSlots: [DailyPeriod]
     /// The Phase 1 checkInConfig, for when the route is or becomes check_in.
     let checkIn: CheckInCaptureSpec?
+
+    init(stepId: String?, windowId: String?, toolId: String?, profile: String, routes: [String], backgroundReady: Bool,
+         backgroundConsent: ConsentText, activityConsent: ConsentText, headlineKey: String?, bodyKey: String?, stopKey: String?,
+         unannouncedSlotHours: Int?, checkInSlots: [DailyPeriod] = [], checkIn: CheckInCaptureSpec?) {
+        self.stepId = stepId
+        self.windowId = windowId
+        self.toolId = toolId
+        self.profile = profile
+        self.routes = routes
+        self.backgroundReady = backgroundReady
+        self.backgroundConsent = backgroundConsent
+        self.activityConsent = activityConsent
+        self.headlineKey = headlineKey
+        self.bodyKey = bodyKey
+        self.stopKey = stopKey
+        self.unannouncedSlotHours = unannouncedSlotHours
+        self.checkInSlots = checkInSlots
+        self.checkIn = checkIn
+    }
+
+    public static func == (a: ObservationActionSpec, b: ObservationActionSpec) -> Bool {
+        a.stepId == b.stepId && a.windowId == b.windowId && a.toolId == b.toolId && a.profile == b.profile && a.routes == b.routes
+            && a.backgroundReady == b.backgroundReady && a.backgroundConsent == b.backgroundConsent && a.activityConsent == b.activityConsent
+            && a.headlineKey == b.headlineKey && a.bodyKey == b.bodyKey && a.stopKey == b.stopKey
+            && a.unannouncedSlotHours == b.unannouncedSlotHours && a.checkInSlots == b.checkInSlots && a.checkIn == b.checkIn
+    }
 
     var allowsPassive: Bool { routes.contains("passive") && backgroundReady }
 
@@ -103,6 +133,7 @@ public struct ObservationActionSpec: Sendable, Equatable {
             bodyKey: CheckInCapture.text(explain["body_key"]),
             stopKey: CheckInCapture.text(explain["stop_key"]),
             unannouncedSlotHours: unannounced.flatMap { $0 > 0 ? $0 : nil },
+            checkInSlots: (config["check_in_slots"] as? [Any] ?? []).compactMap(DailyPeriod.decode),
             checkIn: checkIn
         )
     }
@@ -120,7 +151,7 @@ enum PermissionState: String, Equatable {
 }
 
 /// The contract's `Permissions` (section 7).
-struct ObservationPermissions: Equatable {
+struct ObservationPermissions {
     var location: PermissionState
     var precise: Bool
     var backgroundLocation: PermissionState
@@ -249,6 +280,36 @@ struct DailyPeriod: Equatable {
         return h * 60 + m
     }
 
+    /// Shop opening hours per weekday (contract section 3, WP 27): keys
+    /// `mon` to `sun`, each a list of periods (empty when closed). Keyed
+    /// here by Calendar weekday, 1 Sunday to 7 Saturday.
+    static let weekdayKeys = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+
+    static func decodeWeek(_ raw: Any?) -> [Int: [DailyPeriod]]? {
+        guard let r = raw as? [String: Any] else { return nil }
+        var out: [Int: [DailyPeriod]] = [:]
+        for (i, key) in weekdayKeys.enumerated() { out[i + 1] = (r[key] as? [Any] ?? []).compactMap(decode) }
+        return out
+    }
+
+    /// Whether `date` is inside any of the week's periods widened by the
+    /// margin, in `calendar`'s zone; a period that ends at or before its
+    /// start runs past midnight into the next day.
+    static func week(_ week: [Int: [DailyPeriod]], contains date: Date, marginMinutes: Int, calendar: Calendar) -> Bool {
+        let today = calendar.startOfDay(for: date)
+        for offset in [-1, 0, 1] {
+            guard let day = calendar.date(byAdding: .day, value: offset, to: today) else { continue }
+            for p in week[calendar.component(.weekday, from: day)] ?? [] {
+                guard let s = minutes(p.start), let e = minutes(p.end) else { continue }
+                let length = e > s ? e - s : e - s + 1440
+                let from = day.addingTimeInterval(Double((s - marginMinutes) * 60))
+                let to = day.addingTimeInterval(Double((s + length + marginMinutes) * 60))
+                if date >= from && date <= to { return true }
+            }
+        }
+        return false
+    }
+
     /// Whether `date` is inside the period widened by `marginMinutes` on
     /// each side, read in `calendar`'s zone (SDK-19).
     func contains(_ date: Date, marginMinutes: Int, calendar: Calendar) -> Bool {
@@ -299,6 +360,9 @@ final class ObservationWindow {
     var collectUntil: Date?
     var endsAt: Date?
     var dailyPeriod: DailyPeriod?
+    /// A shop's opening hours per weekday; when present they decide, not
+    /// `dailyPeriod`.
+    var dailyPeriods: [Int: [DailyPeriod]]?
     var periodMarginMinutes: Int = 60
     var stillSeconds: Int = 900
     var geofence: ObservationGeofence?
@@ -326,6 +390,16 @@ final class ObservationWindow {
     var failures = 0
     /// 413: the next batch carries at most this many readings.
     var batchReadingLimit: Int?
+    /// The Place's IANA zone (setup answer, retune). The daily period and
+    /// the slots are read in it; the phone's zone only when absent.
+    var timeZone: String?
+    /// RE-24: the unannounced check-in slot the person picked ("HH:MM").
+    var unannouncedSlotStart: String?
+    var unannouncedSlotHours = 3
+    /// SDK-35: the unannounced prompt opened, and when (the 20 minutes run
+    /// from the first opening, so reopening never restarts them).
+    var countdownId: String?
+    var countdownStartedAt: Date?
 
     var isCollecting: Bool { !stopped && route == "passive" }
 
@@ -341,6 +415,7 @@ final class ObservationWindow {
         case "geofence_enter", "geofence_exit", "visit", "foreground", "setup_test":
             return true
         default:
+            if let week = dailyPeriods { return DailyPeriod.week(week, contains: now, marginMinutes: periodMarginMinutes, calendar: calendar) }
             return dailyPeriod?.contains(now, marginMinutes: periodMarginMinutes, calendar: calendar) ?? true
         }
     }
@@ -385,6 +460,8 @@ final class ObservationSetupAnswer {
         w.collectUntil = CheckInCapture.date(r["collect_until"])
         w.endsAt = CheckInCapture.date(r["ends_at"])
         w.dailyPeriod = DailyPeriod.decode(r["daily_period"])
+        w.dailyPeriods = DailyPeriod.decodeWeek(r["daily_periods"])
+        w.timeZone = CheckInCapture.text(r["time_zone"]).flatMap { TimeZone(identifier: $0) == nil ? nil : $0 }
         w.periodMarginMinutes = (cadence["period_margin_minutes"] as? NSNumber)?.intValue ?? 60
         w.stillSeconds = int(cadence, "still_seconds", 900)
         w.geofence = ObservationGeofence.decode(r["geofence"])
@@ -406,55 +483,27 @@ final class ObservationSetupAnswer {
 
 /// The command envelope (contract section 7). A class for size (SDK-1).
 final class ObservationEnvelope {
-    struct Retune {
-        var stillSeconds: Int?
-        var periodMarginMinutes: Int?
-        var geofence: ObservationGeofence?
-        var collectUntil: Date?
-        var dailyPeriod: DailyPeriod?
-        var radioWifi: Bool?
-    }
     let ack: String?
     let command: String
     let stopReason: String?
-    let retune: Retune?
+    /// The `retune` object as sent, read field by field in `apply`.
+    let retune: [String: Any]?
     let prompts: [AddressLocalPrompt]
     let health: String?
     let route: String?
 
-    init(ack: String?, command: String, stopReason: String?, retune: Retune?, prompts: [AddressLocalPrompt], health: String?, route: String?) {
-        self.ack = ack
-        self.command = command
-        self.stopReason = stopReason
-        self.retune = retune
-        self.prompts = prompts
-        self.health = health
-        self.route = route
+    init(_ r: [String: Any]) {
+        ack = r["ack"] as? String
+        command = (r["command"] as? String) ?? "continue"
+        stopReason = r["stop_reason"] as? String
+        retune = r["retune"] as? [String: Any]
+        prompts = AddressLocalPrompt.decode(["prompts": r["prompts"] ?? []])
+        health = r["health"] as? String
+        route = r["route"] as? String
     }
 
     static func decode(_ json: Any?) -> ObservationEnvelope? {
-        guard let r = json as? [String: Any] else { return nil }
-        var retune: Retune?
-        if let t = r["retune"] as? [String: Any] {
-            let cadence = t["cadence"] as? [String: Any] ?? [:]
-            retune = Retune(
-                stillSeconds: (cadence["still_seconds"] as? NSNumber)?.intValue,
-                periodMarginMinutes: (cadence["period_margin_minutes"] as? NSNumber)?.intValue,
-                geofence: ObservationGeofence.decode(t["geofence"]),
-                collectUntil: CheckInCapture.date(t["collect_until"]),
-                dailyPeriod: DailyPeriod.decode(t["daily_period"]),
-                radioWifi: (t["radio"] as? [String: Any])?["wifi"] as? Bool
-            )
-        }
-        return ObservationEnvelope(
-            ack: r["ack"] as? String,
-            command: (r["command"] as? String) ?? "continue",
-            stopReason: r["stop_reason"] as? String,
-            retune: retune,
-            prompts: AddressLocalPrompt.decode(["prompts": r["prompts"] ?? []]),
-            health: r["health"] as? String,
-            route: r["route"] as? String
-        )
+        (json as? [String: Any]).map(ObservationEnvelope.init)
     }
 
     /// Applies every field present to `window` (section 7: the command
@@ -464,12 +513,15 @@ final class ObservationEnvelope {
         if let health { window.health = health }
         var regionChanged = false
         if let t = retune {
-            if let v = t.stillSeconds, v > 0 { window.stillSeconds = v }
-            if let v = t.periodMarginMinutes, v >= 0 { window.periodMarginMinutes = v }
-            if let g = t.geofence, g != window.geofence { window.geofence = g; regionChanged = true }
-            if let v = t.collectUntil { window.collectUntil = v }
-            if let v = t.dailyPeriod { window.dailyPeriod = v }
-            if let v = t.radioWifi { window.radioWifi = v }
+            let cadence = t["cadence"] as? [String: Any] ?? [:]
+            if let v = (cadence["still_seconds"] as? NSNumber)?.intValue, v > 0 { window.stillSeconds = v }
+            if let v = (cadence["period_margin_minutes"] as? NSNumber)?.intValue, v >= 0 { window.periodMarginMinutes = v }
+            if let g = ObservationGeofence.decode(t["geofence"]), g != window.geofence { window.geofence = g; regionChanged = true }
+            if let v = CheckInCapture.date(t["collect_until"]) { window.collectUntil = v }
+            if let v = DailyPeriod.decode(t["daily_period"]) { window.dailyPeriod = v }
+            if let v = (t["radio"] as? [String: Any])?["wifi"] as? Bool { window.radioWifi = v }
+            if let v = CheckInCapture.text(t["time_zone"]), TimeZone(identifier: v) != nil { window.timeZone = v }
+            if let v = DailyPeriod.decodeWeek(t["daily_periods"]) { window.dailyPeriods = v }
         }
         var stop = command == "stop"
         if route == "check_in" {
@@ -618,7 +670,7 @@ enum RadioHash {
 
 // MARK: - Activity (CMMotionActivity at upload time)
 
-struct ActivitySample: Equatable {
+struct ActivitySample {
     let start: Date
     /// still, walking, running, on_bicycle, in_vehicle, unknown.
     let type: String
@@ -737,10 +789,16 @@ extension ObservationWindow {
                                         ("la", lastActivityQueryAt), ("nu", nextUploadAt)]
         for (k, v) in dates { if let v { d[k] = v.timeIntervalSince1970 } }
         let texts: [(String, String?)] = [("pe", pepper), ("sr", stopReason), ("ht", haltedToken), ("h", health),
-                                          ("ds", dailyPeriod?.start), ("de", dailyPeriod?.end)]
+                                          ("ds", dailyPeriod?.start), ("de", dailyPeriod?.end), ("tz", timeZone),
+                                          ("us", unannouncedSlotStart), ("ci", countdownId)]
+        if let c = countdownStartedAt { d["cs"] = c.timeIntervalSince1970 }
+        d["uh"] = unannouncedSlotHours
         for (k, v) in texts { if let v { d[k] = v } }
         if let g = geofence { d["g"] = [g.lat, g.lng, g.radiusM, g.outerRadiusM ?? -1] }
         if let l = batchReadingLimit { d["bl"] = l }
+        if let week = dailyPeriods {
+            d["dp"] = Dictionary(uniqueKeysWithValues: week.map { (String($0.key), $0.value.map { [$0.start, $0.end] }) })
+        }
         return d
     }
 
@@ -757,9 +815,74 @@ extension ObservationWindow {
         failures = int("f", 0); batchReadingLimit = d["bl"] as? Int
         radioWifi = (d["rw"] as? Bool) ?? false; activityConsented = (d["ac"] as? Bool) ?? false; stopped = (d["st"] as? Bool) ?? false
         pepper = d["pe"] as? String; stopReason = d["sr"] as? String; haltedToken = d["ht"] as? String; health = d["h"] as? String
+        timeZone = d["tz"] as? String; unannouncedSlotStart = d["us"] as? String; countdownId = d["ci"] as? String
+        countdownStartedAt = date("cs"); unannouncedSlotHours = int("uh", 3)
         if let s = d["ds"] as? String, let e = d["de"] as? String { dailyPeriod = DailyPeriod(start: s, end: e) }
+        if let week = d["dp"] as? [String: [[String]]] {
+            var out: [Int: [DailyPeriod]] = [:]
+            for (k, v) in week { if let day = Int(k) { out[day] = v.compactMap { $0.count == 2 ? DailyPeriod(start: $0[0], end: $0[1]) : nil } } }
+            dailyPeriods = out
+        }
         if let g = d["g"] as? [Double], g.count == 4 {
             geofence = ObservationGeofence(lat: g[0], lng: g[1], radiusM: g[2], outerRadiusM: g[3] < 0 ? nil : g[3])
         }
+    }
+}
+
+// MARK: - The unannounced check-in (RE-24, SDK-35)
+
+enum UnannouncedCheckIn {
+    /// SDK-35: 20 minutes from the moment the prompt is opened.
+    static let countdownSeconds: TimeInterval = 20 * 60
+    static let template = "NT-UNANNOUNCED"
+    /// Home's check-in slots (10.1) when the config names none.
+    static let homeSlots = [DailyPeriod(start: "18:00", end: "23:00"), DailyPeriod(start: "05:00", end: "08:00")]
+
+    /// Slot starts on the hour whose whole `hours` fit inside one of
+    /// `slots` (which may cross midnight).
+    static func starts(in slots: [DailyPeriod], hours: Int) -> [String] {
+        var out: [String] = []
+        for slot in slots {
+            guard let s = DailyPeriod.minutes(slot.start), let e = DailyPeriod.minutes(slot.end) else { continue }
+            let length = (e - s + 1440) % 1440
+            var offset = (60 - s % 60) % 60
+            while offset + hours * 60 <= length {
+                let m = (s + offset) % 1440
+                let text = String(format: "%02d:%02d", m / 60, m % 60)
+                if !out.contains(text) { out.append(text) }
+                offset += 60
+            }
+        }
+        return out
+    }
+
+    /// The slot picker's choices: inside the step's slots, else home's,
+    /// else every 3 hours of the day.
+    static func choices(spec: ObservationActionSpec, hours: Int) -> [String] {
+        let slots = spec.checkInSlots.isEmpty && spec.profile == "home" ? homeSlots : spec.checkInSlots
+        let inside = starts(in: slots, hours: hours)
+        return inside.isEmpty ? ["06:00", "09:00", "12:00", "15:00", "18:00"] : inside
+    }
+
+    /// When submitting stops: 20 minutes after opening, never past the
+    /// prompt's own expiry (the 2 hours the server allows).
+    static func deadline(openedAt: Date, expiresAt: Date?) -> Date {
+        let end = openedAt.addingTimeInterval(countdownSeconds)
+        return expiresAt.map { min($0, end) } ?? end
+    }
+
+    /// The slot-start reminders: one at the slot's start, Place time, on each
+    /// day from `now` until `endsAt` (RE-24: every remaining day, so the
+    /// day is not revealed).
+    static func reminderDates(slotStart: String, now: Date, endsAt: Date, calendar: Calendar) -> [Date] {
+        guard let m = DailyPeriod.minutes(slotStart) else { return [] }
+        var out: [Date] = []
+        var day = calendar.startOfDay(for: now)
+        while day < endsAt, out.count < 31 {
+            if let at = calendar.date(bySettingHour: m / 60, minute: m % 60, second: 0, of: day), at > now, at < endsAt { out.append(at) }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+        return out
     }
 }

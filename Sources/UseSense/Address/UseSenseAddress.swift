@@ -418,6 +418,10 @@ final class AddressModule {
                 model.checkInFinished(message: "We couldn't start the check-in. Open the latest message about your address check.")
                 return
             }
+            guard model.insideCountdown else {
+                model.checkInFinished(message: AddressProgressModel.countdownOverMessage)
+                return
+            }
             let client = self.client(for: token)
             // The grant is awaited (retried once) before the check-in is sent.
             let consent = ConsentGate { purpose in try await client.grant(token: token, purpose: purpose) }
@@ -495,6 +499,11 @@ final class AddressModule {
                             scope: "window:\(token.windowId ?? "")",
                             register: { keyId, attestation in try await client.registerAppAttestKey(token: token, keyId: keyId, attestation: attestation) }
                         )
+                        // SDK-35: an unannounced check-in submits only inside its 20 minutes.
+                        guard model.insideCountdown else {
+                            model.checkInFinished(message: AddressProgressModel.countdownOverMessage)
+                            return
+                        }
                         guard await consent.ensure(AddressConsent.checkIn) else {
                             model.checkInFinished(message: "We couldn't save your consent. Check your connection and try again.")
                             return
@@ -596,6 +605,8 @@ final class AddressProgressModel: ObservableObject {
     @Published private(set) var checkInBusy = false
     /// A link for another window than the one shown: the person chooses.
     @Published private(set) var switchRequest: SwitchRequest?
+    /// SDK-35: an unannounced check-in was opened; submitting stops here.
+    @Published private(set) var countdownDeadline: Date?
     var close: () -> Void = {}
     var startCheckIn: () -> Void = {}
     /// The link or reminder that opened the screen, read once.
@@ -628,6 +639,7 @@ final class AddressProgressModel: ObservableObject {
     var offersCheckIn: Bool {
         // A claim prompt (address token) never opens a check-in.
         guard token?.isObservation == true else { return false }
+        if let d = countdownDeadline, d > Date(), progress?.isEnded == false { return module.canCheckIn() }
         guard let p = progress, !p.isEnded, p.nextAction.kind == "check_in", p.nextAction.availableNow else { return false }
         return module.canCheckIn()
     }
@@ -687,6 +699,7 @@ final class AddressProgressModel: ObservableObject {
             let taken = await module.takePrompts(for: token)
             self.token = taken.token
             prompts = taken.prompts
+            startCountdown(opened: prompt, taken: taken.prompts, windowId: token.windowId)
             for prompt in taken.prompts { await module.markOpened(AddressPrompt(notificationId: prompt.notificationId, action: nil, windowId: token.windowId, claimId: nil, exchangeCode: nil), token: token) }
             await refreshReminders()
             await module.reschedule(for: p, token: taken.token)
@@ -702,6 +715,25 @@ final class AddressProgressModel: ObservableObject {
             announce(message!)
         }
     }
+
+    /// SDK-35: opened from the unannounced prompt (our notification for it,
+    /// or the prompt itself among the ones taken), the 20 minutes start.
+    func startCountdown(opened: AddressPrompt?, taken: [AddressLocalPrompt], windowId: String?) {
+        let held = taken.first { $0.template == UnannouncedCheckIn.template }
+        guard let windowId, let id = held?.notificationId ?? (opened?.action == "unannounced" ? opened?.notificationId : nil) else { return }
+        let deadline = module.observation?.openUnannounced(windowId: windowId, notificationId: id, expiresAt: held?.expiresAt)
+            ?? countdownDeadline ?? UnannouncedCheckIn.deadline(openedAt: Date(), expiresAt: held?.expiresAt)
+        countdownDeadline = deadline
+        // Redrawn when the time is up, so the screen says so.
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow) + 1) { [weak self] in
+            self?.objectWillChange.send()
+        }
+    }
+
+    /// Submitting is allowed: no countdown, or inside it.
+    var insideCountdown: Bool { countdownDeadline.map { Date() <= $0 } ?? true }
+
+    static let countdownOverMessage = "The 20 minutes for this check-in have passed. We'll ask you again on another day."
 
     // MARK: Another window's link (one token per window)
 
@@ -904,9 +936,11 @@ struct AddressProgressScreen: View {
                     USButton("Fix settings", variant: .secondary, size: .small, fullWidth: false) { model.openSettings() }
                 }
             }
-            if let next = AddressProgressCopy.nextAction(p.nextAction, profile: p.profile) {
+            // SDK-35: an unannounced check-in shows its countdown here.
+            if let next = model.countdownDeadline.map({ Self.countdown($0, profile: p.profile, open: model.insideCountdown) })
+                ?? AddressProgressCopy.nextAction(p.nextAction, profile: p.profile).map({ Text($0) }) {
                 card {
-                    Text(next).font(.usBody(15)).foregroundColor(USColors.foreground)
+                    next.font(.usBody(15)).foregroundColor(USColors.foreground)
                     if model.offersCheckIn {
                         USButton("Check in now", variant: .primary, size: .small, fullWidth: false, isLoading: model.checkInBusy) { model.startCheckIn() }
                     }
@@ -923,6 +957,13 @@ struct AddressProgressScreen: View {
                 .accessibilityElement(children: .combine)
             }
         }
+    }
+
+    /// A live countdown drawn by the system (Text's timer style), or the
+    /// words for when it is over.
+    static func countdown(_ deadline: Date, profile: String, open: Bool) -> Text {
+        guard open else { return Text(AddressProgressModel.countdownOverMessage) }
+        return Text("Please check in at \(profile == "shop" ? "your shop" : "home") now. Time left: ") + Text(deadline, style: .timer)
     }
 
     @ViewBuilder private var reminders: some View {
