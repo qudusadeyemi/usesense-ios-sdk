@@ -38,6 +38,10 @@ import Combine
         }
     }
     @Published public var secondaryAction: SecondaryAction?
+    /// Status of the secondary action (the photo), shown under it. Separate
+    /// from `statusLine` so neither overwrites the other.
+    @Published public var secondaryStatus: String?
+    @Published public var secondaryStatusIsGood: Bool = false
 
     public init(fields: [FormField], serverErrors: [String: String] = [:]) {
         self.fields = fields
@@ -123,6 +127,20 @@ public struct FormScreen: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        // No new photo while the step is being submitted.
+                        .disabled(model.isBusy)
+                        .opacity(model.isBusy ? 0.5 : 1)
+                        if let status = model.secondaryStatus {
+                            HStack(spacing: 8) {
+                                Text(model.secondaryStatusIsGood ? "\u{2713}" : "\u{2022}")
+                                    .foregroundColor(model.secondaryStatusIsGood ? brandColor : USColors.mutedForeground)
+                                Text(status)
+                                    .font(.usBody(13.5))
+                                    .foregroundColor(USColors.mutedForeground)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
                     }
                 }
                 .padding(.top, 4)

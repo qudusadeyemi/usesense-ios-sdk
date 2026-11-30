@@ -39,11 +39,16 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// different evidence classes and the scorer weighs them apart.
     private var locationSpec: LocationCaptureSpec?
     private var locationFix: LocationFix?
-    /// The uploaded frontage photo, if the subject provided one.
-    private var frontageDocumentId: String?
-    /// True while the shared image picker is serving the frontage photo rather
-    /// than a document capture, so the delegate knows not to advance the run.
-    private var pickingFrontagePhoto = false
+    /// The step's frontage photo upload. One per location step, cancelled when
+    /// the step ends, so a late upload cannot write onto the next step.
+    private var frontageUpload: FrontagePhotoUpload?
+    /// Delegate of the frontage picker while it is up (the picker holds its
+    /// delegate weakly). Separate from the document picker's delegate.
+    private var frontagePicker: FrontagePickerCoordinator?
+    /// Continue has already asked once for a required frontage photo.
+    private var frontageAsked = false
+    /// Which step the form surface on screen was built for. See `FormSurface`.
+    private var formSurfaceKey: FormSurface.Key?
     #if canImport(CoreLocation)
     private var locationFixer: LocationFixer?
     #endif
@@ -227,6 +232,17 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             finish(.success(FlowRunResult(flowRunId: view.id, state: view.state, outcome: view.outcome)))
             return
         default: break
+        }
+        // A form or location surface that is up belongs to one step. If the
+        // run is no longer on that step, take the surface down before anything
+        // else is presented, then render again.
+        let nextKey = view.isSettled ? nil : FormSurface.key(for: view.pendingAction, stepId: view.cursorStepId)
+        switch FormSurface.decide(current: formModel == nil ? nil : formSurfaceKey, next: nextKey) {
+        case .replace, .dismiss:
+            tearDownFormSurface { [weak self] in self?.render() }
+            return
+        case .none, .present, .reuse:
+            break
         }
         // Completed / errored, or held for a human reviewer. The server sends a
         // review hold as state `awaiting_review` WITH pending action
@@ -443,6 +459,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         // drops a present issued over a controller that is presenting.
         formModel = nil
         formHost = nil
+        formSurfaceKey = nil
         endLocationCapture()
         idNumberPresented = false
         if presentedViewController != nil {
@@ -486,7 +503,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         present(host, animated: true)
     }
 
-    // MARK: - Location surface (address ladder rung 0)
+    // MARK: - Location surface (the here-now burst)
 
     /// Presents the descriptor form and acquires a position alongside it.
     ///
@@ -494,17 +511,20 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// while CoreLocation settles wastes the time they could spend typing, and
     /// the position is not required to continue: this surface never terminates
     /// the step in failure. A denied permission, Location Services switched
-    /// off, or a fix that never arrives all still submit the descriptors and
-    /// advance, at a lower rung, because a low-confidence record that can be
-    /// upgraded is worth more than an abandoned onboarding.
+    /// off, a prompt that is never answered, or a fix that never arrives all
+    /// still submit the descriptors and advance, at a lower rung, because a
+    /// low-confidence record that can be upgraded is worth more than an
+    /// abandoned onboarding.
     private func presentLocation(spec: LocationCaptureSpec) {
+        // render() has already taken down any surface that is not this step's,
+        // so a model here is this step's own: a re-render after invalid_input.
         if let model = formModel {
             model.errors = fieldErrors
             model.isBusy = false
             return
         }
+        endLocationCapture()
         locationSpec = spec
-        locationFix = nil
 
         let model = FormModel(fields: spec.descriptorFields, serverErrors: fieldErrors)
         // `copy.location`, the same keys the web SDK reads. With no title set
@@ -514,15 +534,33 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         let subtitle = FlowCopyResolver.text(\.location?.subtitle, default: "")
         model.subtitle = subtitle.isEmpty ? nil : subtitle
         model.statusLine = LocationCapture.statusText(for: .acquiring)
-        // Offered, never required. The continue button is not held by it.
         if spec.requireFrontagePhoto {
+            // The step needs the photo, and the hint says so. Continue asks
+            // for it once (submitLocation) and then lets the person go on.
             model.secondaryAction = FormModel.SecondaryAction(
                 title: FlowCopyResolver.text(\.location?.frontageLabel, default: "Add a photo of the building"),
-                hint: FlowCopyResolver.text(\.location?.frontageHint, default: "Optional. Helps us recognise the place later.")
+                hint: FlowCopyResolver.text(\.location?.frontageHint, default: "We need a photo of the front of the building.")
             ) { [weak self] in self?.presentFrontagePicker() }
+            frontageUpload = FrontagePhotoUpload { [weak model] status in
+                // Bound to this step's model, not to whatever form is current.
+                guard let model else { return }
+                switch status {
+                case .idle:
+                    model.secondaryStatus = nil
+                case .uploading:
+                    model.secondaryStatus = "Adding your photo..."
+                    model.secondaryStatusIsGood = false
+                case .done:
+                    model.secondaryStatus = FlowCopyResolver.text(\.location?.frontageDone, default: "Photo added.")
+                    model.secondaryStatusIsGood = true
+                case .failed:
+                    model.secondaryStatus = FlowCopyResolver.text(\.location?.frontageFailed, default: "That photo did not upload. You can continue without it.")
+                    model.secondaryStatusIsGood = false
+                }
+            }
         }
         formModel = model
-        frontageDocumentId = nil
+        formSurfaceKey = FormSurface.key(for: .captureLocation(spec: spec), stepId: view_?.cursorStepId)
 
         let host = UIHostingController(rootView: FormScreen(model: model, brandColor: USColors.primary, branding: brandingHeader) { [weak self] in
             self?.submitLocation()
@@ -532,18 +570,18 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         present(host, animated: true)
 
         #if canImport(CoreLocation)
-        // One burst per step. It reports the best fix so far each time it
-        // improves, so submitting early still sends a position.
-        locationFixer?.cancel()
+        // One burst per step, from a fresh fixer. It reports the best fix so
+        // far each time it improves, so submitting early still sends a
+        // position. The updates are bound to this step's model.
         let fixer = LocationFixer()
         locationFixer = fixer
-        fixer.start(timeoutMs: spec.maxWaitMs, accuracyTargetM: spec.accuracyTargetM) { [weak self] update in
-            guard let self, self.locationSpec != nil else { return }
+        fixer.start(timeoutMs: spec.maxWaitMs, accuracyTargetM: spec.accuracyTargetM) { [weak self, weak model] update in
+            guard let self, let model, self.formModel === model else { return }
             self.locationFix = update.fix
-            self.formModel?.statusLine = LocationCapture.statusText(
+            model.statusLine = LocationCapture.statusText(
                 for: update.state, accuracyM: update.fix?.accuracyM, approximate: update.approximate
             )
-            self.formModel?.statusIsGood = (update.state == .ready)
+            model.statusIsGood = (update.state == .ready)
         }
         #else
         model.statusLine = LocationCapture.statusText(for: .unavailable)
@@ -551,7 +589,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     }
 
     private func submitLocation() {
-        guard let model = formModel, let spec = locationSpec else { return }
+        guard let model = formModel, let spec = locationSpec, !model.isBusy else { return }
         var clientErrors: [String: String] = [:]
         var descriptors: [String: Any] = [:]
         for field in model.fields {
@@ -567,47 +605,86 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             return
         }
         model.errors = [:]
+
+        let upload = frontageUpload
+        if LocationCapture.shouldAskForFrontage(
+            required: spec.requireFrontagePhoto,
+            hasPhoto: upload?.documentId != nil,
+            uploading: upload?.isUploading ?? false,
+            alreadyAsked: frontageAsked
+        ) {
+            // Ask once. The next Continue goes through without the photo.
+            frontageAsked = true
+            model.secondaryStatus = "Please add a photo of the building. To go on without it, tap Continue again."
+            model.secondaryStatusIsGood = false
+            return
+        }
         model.isBusy = true
 
-        // Whatever the burst holds at this moment is what we send: the best
-        // fix so far, or none. We do not wait for it to finish: the subject
-        // has decided they are ready, and holding them for CoreLocation would
-        // be the blocking behaviour this surface exists to avoid.
-        let inputs = LocationCapture.buildInputs(
-            fix: locationFix,
-            descriptors: descriptors,
-            frontageDocumentId: frontageDocumentId
-        )
-
         Task {
+            // A photo still uploading is waited for (bounded), with the form
+            // busy, so tapping Continue early does not drop it.
+            let frontageDocumentId = await upload?.settle()
+            // An error screen or the end of the run took the surface away
+            // while we waited.
+            guard formModel === model else { return }
+
+            // Whatever the burst holds at this moment is what we send: the
+            // best fix so far, or none. We do not wait for it to finish: the
+            // subject has decided they are ready, and holding them for
+            // CoreLocation would be the blocking behaviour this surface
+            // exists to avoid.
+            let inputs = LocationCapture.buildInputs(
+                fix: locationFix,
+                descriptors: descriptors,
+                frontageDocumentId: frontageDocumentId
+            )
             await advance(inputs: inputs)
-            if let action = view_?.pendingAction, case .captureLocation = action, !terminalErrorPresented {
-                model.isBusy = false
-            } else {
-                endLocationCapture()
-                dismissForm()
-            }
+            // Still this step's surface: the server rejected the input and
+            // render() refreshed the errors. Otherwise render() has already
+            // taken it down.
+            if formModel === model { model.isBusy = false }
         }
     }
 
-    /// Stops the burst and forgets the step's location state. Called when the
-    /// run moves on and when an error screen replaces the surface.
+    /// Stops the burst and the photo upload and forgets the step's location
+    /// state. Called when the run moves on, when an error screen replaces the
+    /// surface, and when the runner finishes.
     private func endLocationCapture() {
         #if canImport(CoreLocation)
         locationFixer?.cancel()
         locationFixer = nil
         #endif
+        frontageUpload?.cancel()
+        frontageUpload = nil
+        frontagePicker = nil
+        frontageAsked = false
         locationSpec = nil
         locationFix = nil
-        frontageDocumentId = nil
-        pickingFrontagePhoto = false
+    }
+
+    /// Takes the form or location surface down (and anything presented over
+    /// it), then calls `completion`. A new surface can only be presented once
+    /// the old one is gone: UIKit drops a present from a controller that is
+    /// already presenting.
+    private func tearDownFormSurface(_ completion: @escaping () -> Void) {
+        endLocationCapture()
+        formModel = nil
+        formHost = nil
+        formSurfaceKey = nil
+        if presentedViewController != nil {
+            dismiss(animated: false, completion: completion)
+        } else {
+            completion()
+        }
     }
 
     // MARK: - Form surface (branded)
 
     private func presentForm(fields: [FormField]) {
         // Re-render after a server invalid_input: refresh the existing form's
-        // errors instead of re-presenting (keeps the subject's input).
+        // errors instead of re-presenting (keeps the subject's input). render()
+        // has already taken down any surface that is not this step's.
         if let model = formModel {
             model.errors = fieldErrors
             model.isBusy = false
@@ -615,6 +692,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         }
         let model = FormModel(fields: fields, serverErrors: fieldErrors)
         formModel = model
+        formSurfaceKey = FormSurface.key(for: .captureForm(fields: fields), stepId: view_?.cursorStepId)
         let host = UIHostingController(rootView: FormScreen(model: model, brandColor: USColors.primary, branding: brandingHeader) { [weak self] in
             self?.submitForm()
         })
@@ -644,21 +722,12 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         model.isBusy = true
         Task {
             await advance(inputs: values)
-            // If still parked on a form, the server rejected the input (errors are
-            // refreshed via presentForm's guard); otherwise the run moved on, so
-            // tear the form down to reveal the next surface.
-            if let action = view_?.pendingAction, case .captureForm = action {
-                model.isBusy = false
-            } else {
-                dismissForm()
-            }
+            // Still this step's form: the server rejected the input and
+            // render() refreshed the errors. If the run moved on (to anything,
+            // another form included), render() has already taken this form
+            // down before presenting what is next.
+            if formModel === model { model.isBusy = false }
         }
-    }
-
-    private func dismissForm() {
-        formModel = nil
-        formHost?.dismiss(animated: true)
-        formHost = nil
     }
 
     private func validate(field: FormField, raw: Any) -> String? {
@@ -1035,17 +1104,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
         let image = info[.originalImage] as? UIImage
-        let forFrontage = pickingFrontagePhoto
-        pickingFrontagePhoto = false
         picker.dismiss(animated: true) { [weak self] in
             guard let self, let image else { return }
-            if forFrontage {
-                // No confirm screen and no advance. The frontage photo is one
-                // input among several on the same form, so the run must not
-                // move until the subject presses continue.
-                self.uploadFrontagePhoto(image)
-                return
-            }
             self.presentDocumentConfirm(image: image, captureMethod: "upload") { [weak self] in self?.presentUploadPicker() }
         }
     }
@@ -1056,15 +1116,35 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// `present` issued by a controller that is presenting something else
     /// ("Attempt to present ... which is already presenting"). So the picker
     /// goes up from the top of the presentation chain: the form.
+    ///
+    /// The picker has its own delegate object, so a frontage pick can never be
+    /// handled as a document upload and no flag can be left set when the
+    /// picker is cancelled, swiped away, or never appears.
     private func presentFrontagePicker() {
-        guard !pickingFrontagePhoto else { return }
-        pickingFrontagePhoto = true
+        guard locationSpec != nil, let upload = frontageUpload, formModel?.isBusy != true else { return }
+        let presenter = Self.topPresenter(from: self)
+        // Already up (a double tap).
+        if presenter is UIImagePickerController { return }
+
+        let coordinator = FrontagePickerCoordinator()
+        coordinator.onPick = { [weak self, weak upload] image, captureMethod in
+            // `upload` belongs to the step the picker was opened on. If that
+            // step has ended it is cancelled and ignores this.
+            guard let self, let upload else { return }
+            self.uploadFrontagePhoto(image, captureMethod: captureMethod, into: upload)
+        }
+        coordinator.onEnd = { [weak self, weak coordinator] in
+            if let self, self.frontagePicker === coordinator { self.frontagePicker = nil }
+        }
+        frontagePicker = coordinator
+
         let picker = UIImagePickerController()
         picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
         // The dwelling, not the subject.
         if picker.sourceType == .camera { picker.cameraDevice = .rear }
-        picker.delegate = self
-        Self.topPresenter(from: self).present(picker, animated: true)
+        picker.delegate = coordinator
+        picker.presentationController?.delegate = coordinator
+        presenter.present(picker, animated: true)
     }
 
     /// The controller a new modal can be presented from: the last one in
@@ -1077,39 +1157,25 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         return top
     }
 
-    /// Uploads a frontage photo and records its id for the pending submit.
+    /// Uploads a frontage photo into the step's `FrontagePhotoUpload`, which
+    /// holds the id for the pending submit.
     ///
     /// Every failure path leaves the subject able to continue. A photo that
     /// will not upload is one piece of evidence lighter, never a failed step:
     /// failing here would throw away a completed position capture to protect a
-    /// supporting artefact.
-    private func uploadFrontagePhoto(_ image: UIImage) {
+    /// supporting artefact. The server stores a `frontage` upload and nothing
+    /// more: it is never read as an ID document and never drives the run.
+    private func uploadFrontagePhoto(_ image: UIImage, captureMethod: String, into upload: FrontagePhotoUpload) {
         guard let encoded = Self.encodeDocumentForUpload(image) else {
-            formModel?.statusLine = "That photo could not be prepared. You can continue without it."
-            formModel?.statusIsGood = false
+            upload.markFailed()
             return
         }
-        formModel?.statusLine = "Adding your photo..."
-        formModel?.statusIsGood = false
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let response = try await self.client.uploadDocument(
-                    data: encoded, mimeType: "image/jpeg", side: "single",
-                    documentType: "frontage", captureMethod: "camera"
-                )
-                if response.status == "failed" {
-                    self.formModel?.statusLine = FlowCopyResolver.text(\.location?.frontageFailed, default: "That photo did not upload. You can continue without it.")
-                    self.formModel?.statusIsGood = false
-                    return
-                }
-                self.frontageDocumentId = response.documentId
-                self.formModel?.statusLine = FlowCopyResolver.text(\.location?.frontageDone, default: "Photo added.")
-                self.formModel?.statusIsGood = true
-            } catch {
-                self.formModel?.statusLine = FlowCopyResolver.text(\.location?.frontageFailed, default: "That photo did not upload. You can continue without it.")
-                self.formModel?.statusIsGood = false
-            }
+        let client = self.client
+        upload.start {
+            try await client.uploadDocument(
+                data: encoded, mimeType: "image/jpeg", side: "single",
+                documentType: "frontage", captureMethod: captureMethod
+            )
         }
     }
 
@@ -1271,14 +1337,6 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         // document primer keeps the run alive; cancelling it here used to make
         // a single mis-tap unrecoverable, and the restart then risked being
         // rejected as a duplicate of the subject's own abandoned attempt.
-        if pickingFrontagePhoto {
-            // The frontage photo is optional and lives on the location form.
-            // Backing out returns to that form untouched: no document step to
-            // restart, and the next pick must not be taken for a frontage photo.
-            pickingFrontagePhoto = false
-            picker.dismiss(animated: true)
-            return
-        }
         picker.dismiss(animated: true) { [weak self] in
             self?.restartDocumentCapture()
         }
