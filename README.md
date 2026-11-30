@@ -16,7 +16,7 @@ Native iOS SDK for human presence verification. Verify real humans, detect deepf
 |---|---|
 | `NSCameraUsageDescription` | Always. Face and document capture, the optional photo of the building on a location step, check-ins and door photos. |
 | `NSLocationWhenInUseUsageDescription` | To use location steps and check-ins in a Flow. See below before you leave it out. |
-| URL type with scheme `usesense-address` | To open address check prompts from a notification or message (the address module). |
+| A URL type with your app's own scheme (for example `acmebank`) | To open address check prompts from a message (the address module). The same scheme you pass to `UseSenseAddress.configure(deepLinkScheme:)`. |
 
 See [Location steps](#location-steps) for what the location key does and what
 to write in it.
@@ -403,7 +403,7 @@ not collect location in the background in this release.
 
 ```swift
 // application(_:didFinishLaunchingWithOptions:)
-UseSenseAddress.configure()
+UseSenseAddress.configure(deepLinkScheme: "acmebank")   // your app's own scheme
 
 // When a URL opens your app:
 if UseSenseAddress.handle(url: url) { UseSenseAddress.open(from: rootViewController) }
@@ -426,9 +426,18 @@ UseSenseAddress.clear()    // every token, the install's link binding, the SDK's
   asks before switching, naming both checks by area, region and the
   business that asked when the server says them.
 
-- Register the URL scheme `usesense-address` so prompt links open your app.
-  A link may carry a one-time code; the SDK swaps it for a token and never
-  puts the token in a URL or a log.
+- Your app's own scheme, not a shared one. Choose a scheme for your app (3 to
+  64 characters, lowercase, starting with a letter; not `http`, `https`, a
+  scheme the platforms reserve, or anything starting `usesense`). Set it as
+  your organisation's deep link scheme in the Sense dashboard, register it
+  in your Info.plist under `CFBundleURLTypes` > `CFBundleURLSchemes`, and
+  pass the same value to `configure(deepLinkScheme:)`. Prompt links then
+  arrive as `acmebank://prompt?...`, and `handle(url:)` accepts only those.
+  There is no `usesense-address` scheme any more: a scheme every app shared
+  let another app on the phone take your users' links.
+- A link may carry a one-time code; the SDK swaps it for a token (sending the
+  scheme the link came on, which the code is bound to) and never puts the
+  token in a URL or a log.
 - When a check-in is open, the progress screen offers it: our explanation, a
   short location reading and a selfie, then the server's answer.
 - Reminders are asked for on the progress screen, after our own explanation.

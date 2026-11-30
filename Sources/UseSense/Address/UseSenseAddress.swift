@@ -5,21 +5,35 @@ import UserNotifications
 
 /// The address module, first cut (HaA spec 8.3, 8.10, 8.11): the observation
 /// token in the Keychain, the progress screen, local reminders for the window,
-/// and the `usesense-address://prompt` deep link. No background location in
+/// and the `<your scheme>://prompt` deep link. No background location in
 /// this release.
 ///
 /// ```swift
 /// // application(_:didFinishLaunchingWithOptions:)
-/// UseSenseAddress.configure()
+/// UseSenseAddress.configure(deepLinkScheme: "acmebank")
 /// // scene(_:openURLContexts:) or application(_:open:options:)
 /// if UseSenseAddress.handle(url: url) { UseSenseAddress.open(from: root) }
 /// // userNotificationCenter(_:didReceive:withCompletionHandler:)
 /// if UseSenseAddress.handle(notificationResponse: response) { UseSenseAddress.open(from: root) }
 /// ```
 public enum UseSenseAddress {
-    /// Sets the API the module talks to. Call once at launch, before
-    /// returning from `application(_:didFinishLaunchingWithOptions:)`.
-    public static func configure(apiBaseURL: URL = URL(string: "https://api.usesense.ai")!) {
+    /// Sets your app's deep-link scheme and the API the module talks to.
+    /// Call once at launch, before returning from
+    /// `application(_:didFinishLaunchingWithOptions:)`.
+    ///
+    /// `deepLinkScheme` is your app's own URL scheme for address prompts,
+    /// the same value your organisation set as its deep link scheme in
+    /// Sense, registered as a URL type in your Info.plist. There is no
+    /// shared scheme: `handle(url:)` accepts only links on this one. A
+    /// scheme the contract does not allow (for example `http`, `tel` or
+    /// anything starting `usesense`) is refused, and then no link is
+    /// accepted.
+    public static func configure(deepLinkScheme: String, apiBaseURL: URL = URL(string: "https://api.usesense.ai")!) {
+        let scheme = AddressDeepLinkScheme.normalised(deepLinkScheme)
+        if scheme == nil {
+            USTrace.log("address: deep link scheme \"\(deepLinkScheme)\" is not allowed; no prompt link will be accepted")
+        }
+        AddressDeepLinkScheme.configured = scheme
         onMain { AddressModule.shared.apiBaseURL = apiBaseURL }
     }
 
@@ -31,12 +45,13 @@ public enum UseSenseAddress {
         }
     }
 
-    /// Handles a `usesense-address://prompt` link. Returns false for any
-    /// other URL. A link with an exchange code is swapped for a token in the
-    /// background; call `open(from:)` to show the progress screen.
+    /// Handles a `<your scheme>://prompt` link, the scheme being the one
+    /// given to `configure`. Returns false for any other URL. A link with an
+    /// exchange code is swapped for a token in the background; call
+    /// `open(from:)` to show the progress screen.
     @discardableResult
     public static func handle(url: URL) -> Bool {
-        guard let prompt = AddressPrompt.parse(url) else { return false }
+        guard let prompt = AddressPrompt.parse(url, scheme: AddressDeepLinkScheme.configured) else { return false }
         onMain { AddressModule.shared.accept(prompt) }
         return true
     }
@@ -45,8 +60,10 @@ public enum UseSenseAddress {
     /// false for anyone else's.
     @discardableResult
     public static func handle(notificationResponse: UNNotificationResponse) -> Bool {
-        guard let url = AddressReminderPlanner.link(fromUserInfo: notificationResponse.notification.request.content.userInfo) else { return false }
-        return handle(url: url)
+        guard let url = AddressReminderPlanner.link(fromUserInfo: notificationResponse.notification.request.content.userInfo),
+              let prompt = AddressPrompt.parseLocal(url) else { return false }
+        onMain { AddressModule.shared.accept(prompt) }
+        return true
     }
 
     /// Presents the progress screen: the units, health, the next action,
@@ -476,6 +493,18 @@ final class AddressProgressModel: ObservableObject {
 
     static let endedMessage = "This address check has ended on this phone."
 
+    /// The words for a link or token that could not be used.
+    static func failureMessage(_ e: FlowError) -> String {
+        if e.serverCode == "scheme_mismatch" {
+            // D2: the code was issued for another app's scheme.
+            return "This link is for a different app. Open it from the message on the phone where you started your address check."
+        }
+        if e.serverCode == "code_invalid" || e.code == .tokenInvalid || e.code == .tokenExpired {
+            return "This link has expired or was already used. Open the latest message about your address check."
+        }
+        return "We couldn't load your address check. Check your connection and try again."
+    }
+
     /// The check the screen shows.
     var shownToken: AddressToken? { token }
 
@@ -515,9 +544,7 @@ final class AddressProgressModel: ObservableObject {
         self.prompt = nil
         switch await module.resolve(prompt: prompt) {
         case .failure(let e):
-            message = e.serverCode == "code_invalid" || e.code == .tokenInvalid || e.code == .tokenExpired
-                ? "This link has expired or was already used. Open the latest message about your address check."
-                : "We couldn't load your address check. Check your connection and try again."
+            message = Self.failureMessage(e)
             announce(message!)
             return
         case .needsSwitch(let current, let incoming):

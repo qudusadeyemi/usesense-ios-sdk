@@ -30,9 +30,17 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   `ObservationStatus`. The token is kept in the Keychain only; the progress
   screen, "What's collected and how to stop", device-scheduled reminders
   (first evening, check-in slot; never 21:00 to 07:00) and the
-  `usesense-address://prompt` link with its one-time code (ignored when the
+  `<your scheme>://prompt` link with its one-time code (ignored when the
   window's token is already held). A check-in can be taken from the progress
   screen when one is open. No background location.
+- **Your app's own deep-link scheme (source-breaking within this release's
+  address module).** `UseSenseAddress.configure(apiBaseURL:)` is now
+  `configure(deepLinkScheme:apiBaseURL:)`: pass the scheme your organisation
+  set in Sense and your app registers in its Info.plist. `handle(url:)`
+  accepts only links on that scheme, and the token exchange sends it.
+  The shared `usesense-address` scheme is gone. Fix: add
+  `deepLinkScheme: "<your scheme>"` to the `configure` call and replace the
+  `usesense-address` URL type with your own.
 - **`UseSenseAddress.clear(completion:)`**: forgets every token, the
   install's exchange binding and the module's reminders, for sign-out.
   Nothing is sent to the server.

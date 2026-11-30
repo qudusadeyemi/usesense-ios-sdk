@@ -6,29 +6,56 @@ import UserNotifications
 /// calls with that token, the deep link, the progress copy and the local
 /// reminders.
 final class AddressPromptTests: XCTestCase {
-    func test_parsesTheRelayDeepLink() throws {
-        let url = try XCTUnwrap(URL(string: "usesense-address://prompt?n=ntf_1&a=check_in&w=win_1&c=clm_1&code=xc_abc"))
-        XCTAssertEqual(AddressPrompt.parse(url), AddressPrompt(notificationId: "ntf_1", action: "check_in", windowId: "win_1", claimId: "clm_1", exchangeCode: "xc_abc"))
+    func test_parsesTheRelayDeepLinkOnTheHostsOwnScheme() throws {
+        let url = try XCTUnwrap(URL(string: "acmebank://prompt?n=ntf_1&a=check_in&w=win_1&c=clm_1&code=xc_abc"))
+        XCTAssertEqual(AddressPrompt.parse(url, scheme: "acmebank"),
+                       AddressPrompt(notificationId: "ntf_1", action: "check_in", windowId: "win_1", claimId: "clm_1", exchangeCode: "xc_abc", scheme: "acmebank"))
+        XCTAssertEqual(AddressPrompt.parse(URL(string: "AcmeBank://prompt?n=1")!, scheme: "acmebank")?.scheme, "acmebank", "schemes are not case sensitive")
     }
 
-    func test_refusesAnythingElse() {
-        for s in ["https://usesense.ai/prompt?n=1", "usesense-address://other?n=1", "usesense-address://prompt", "usesense-address://prompt?x=1", "myapp://prompt?n=1"] {
-            XCTAssertNil(AddressPrompt.parse(URL(string: s)!), s)
+    /// D2: no shared scheme. Only the configured one is accepted, and with
+    /// none configured nothing is.
+    func test_refusesAnythingElse_includingTheOldSharedScheme() {
+        for s in ["https://usesense.ai/prompt?n=1", "acmebank://other?n=1", "acmebank://prompt", "acmebank://prompt?x=1",
+                  "otherapp://prompt?n=1", "usesense-address://prompt?n=1&code=xc"] {
+            XCTAssertNil(AddressPrompt.parse(URL(string: s)!, scheme: "acmebank"), s)
         }
+        XCTAssertNil(AddressPrompt.parse(URL(string: "acmebank://prompt?n=1")!, scheme: nil), "no scheme configured: nothing accepted")
+        XCTAssertNil(AddressPrompt.parseLocal(URL(string: "acmebank://prompt?n=1")!), "a host link is not a local one")
+    }
+
+    /// The contract's rules for a scheme.
+    func test_aSchemeFollowsTheContractsRules() {
+        for ok in ["acmebank", "acme-bank.app", "a1+b", "abc"] { XCTAssertTrue(AddressDeepLinkScheme.isValid(ok), ok) }
+        for bad in ["ab", "1acme", "acme_bank", "Acme", "usesense-address", "usesense", "usesense-acme", "http", "https", "tel",
+                    "x-apple-health", "app-settings", "itms-apps", String(repeating: "a", count: 65)] {
+            XCTAssertFalse(AddressDeepLinkScheme.isValid(bad), bad)
+        }
+        XCTAssertEqual(AddressDeepLinkScheme.normalised(" AcmeBank "), "acmebank")
+        XCTAssertNil(AddressDeepLinkScheme.normalised("usesense-address"))
     }
 
     func test_aLocalNotificationsLinkRoundTrips() {
         let link = AddressPrompt.link(notificationId: "local-first-evening", action: "open_progress", windowId: "win_1")
-        XCTAssertEqual(AddressPrompt.parse(link)?.windowId, "win_1")
-        XCTAssertNil(AddressPrompt.parse(link)?.exchangeCode, "a local link never carries a code")
+        XCTAssertNotEqual(link.scheme, "usesense-address")
+        XCTAssertEqual(AddressPrompt.parseLocal(link)?.windowId, "win_1")
+        XCTAssertNil(AddressPrompt.parseLocal(link)?.exchangeCode, "a local link never carries a code")
+        XCTAssertNil(AddressPrompt.parse(link, scheme: "acmebank"), "never accepted as an incoming link")
         XCTAssertEqual(AddressReminderPlanner.link(fromUserInfo: [AddressReminderPlanner.userInfoLinkKey: link.absoluteString]), link)
         XCTAssertNil(AddressReminderPlanner.link(fromUserInfo: ["other": "x"]), "someone else's notification")
         XCTAssertNil(AddressReminderPlanner.link(fromUserInfo: [AddressReminderPlanner.userInfoLinkKey: "https://evil.example/prompt?n=1"]))
     }
 
-    func test_publicHandle_claimsOnlyItsOwnLinks() {
+    func test_publicHandle_claimsOnlyLinksOnTheConfiguredScheme() {
+        let before = AddressDeepLinkScheme.configured
+        defer { AddressDeepLinkScheme.configured = before }
+        UseSenseAddress.configure(deepLinkScheme: "acmebank")
         XCTAssertFalse(UseSenseAddress.handle(url: URL(string: "https://example.com")!))
-        XCTAssertTrue(UseSenseAddress.handle(url: URL(string: "usesense-address://prompt?n=ntf_1&w=win_1")!))
+        XCTAssertFalse(UseSenseAddress.handle(url: URL(string: "usesense-address://prompt?n=ntf_1&w=win_1")!))
+        XCTAssertTrue(UseSenseAddress.handle(url: URL(string: "acmebank://prompt?n=ntf_1&w=win_1")!))
+        UseSenseAddress.configure(deepLinkScheme: "usesense-address")
+        XCTAssertNil(AddressDeepLinkScheme.configured, "a refused scheme accepts nothing")
+        XCTAssertFalse(UseSenseAddress.handle(url: URL(string: "usesense-address://prompt?n=ntf_1&w=win_1")!))
     }
 }
 
@@ -141,7 +168,7 @@ final class AddressModuleClientTests: XCTestCase {
 
     func test_exchangeSendsExactlyCodeAndBinding_andReadsToken() async throws {
         let captured = LockedBox<URLRequest>()
-        let prompt = AddressPrompt(notificationId: "n", action: nil, windowId: "win_1", claimId: "clm_1", exchangeCode: "xc_1")
+        let prompt = AddressPrompt(notificationId: "n", action: nil, windowId: "win_1", claimId: "clm_1", exchangeCode: "xc_1", scheme: "acmebank")
         let c = client(body: [
             "token": "obs_new", "token_type": "observation", "window_id": "win_9",
             "expires_at": "2027-01-15T08:00:00Z", "attestation_tier": "none",
@@ -159,7 +186,20 @@ final class AddressModuleClientTests: XCTestCase {
         XCTAssertEqual(r.value(forHTTPHeaderField: "Idempotency-Key"), AddressModuleClient.exchangeIdempotencyKey("xc_1"))
         XCTAssertFalse(r.url!.absoluteString.contains("xc_1"), "the code goes in the body, never the URL")
         let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: r.httpBody!) as? [String: String])
-        XCTAssertEqual(body, ["code": "xc_1", "binding": "install-1234"])
+        XCTAssertEqual(body, ["code": "xc_1", "binding": "install-1234", "scheme": "acmebank"], "D2: the scheme the link arrived on")
+    }
+
+    /// D2: a code issued under another scheme is refused 403 scheme_mismatch;
+    /// the screen says the link is for another app.
+    @MainActor func test_aSchemeMismatchIsReportedAsSuch() async {
+        let c = client(status: 403, body: ["error": "wrong app", "code": "scheme_mismatch"], captured: LockedBox())
+        do {
+            _ = try await c.exchange(code: "x", binding: "install-1234", prompt: AddressPrompt(notificationId: "n", action: nil, windowId: nil, claimId: nil, exchangeCode: "x", scheme: "acmebank"))
+            XCTFail("expected an error")
+        } catch let e as FlowError {
+            XCTAssertEqual(e.serverCode, "scheme_mismatch")
+            XCTAssertTrue(AddressProgressModel.failureMessage(e).contains("different app"))
+        } catch { XCTFail("\(error)") }
     }
 
     func test_anAddressTokenIsNotTheWindowsToken() async throws {
@@ -355,7 +395,7 @@ final class AddressReminderTests: XCTestCase {
         let first = try XCTUnwrap(plan.first { $0.template == "NT-FIRST-EVENING" })
         XCTAssertEqual(first.fireAt, at("2026-12-01T18:30:00Z"))
         XCTAssertEqual(first.body, "Tonight is night 1. Keep your phone on and with you at home.")
-        XCTAssertEqual(AddressPrompt.parse(first.link)?.windowId, "win_1")
+        XCTAssertEqual(AddressPrompt.parseLocal(first.link)?.windowId, "win_1")
         XCTAssertEqual(first.identifier(windowId: "win_1"), "ai.usesense.address.NT-FIRST-EVENING.win_1")
     }
 

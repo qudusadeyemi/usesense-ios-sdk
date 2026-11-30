@@ -46,7 +46,7 @@ enum AddressReminderPlanner {
 
     /// The deep link a notification of ours carries, or nil for anyone else's.
     static func link(fromUserInfo info: [AnyHashable: Any]) -> URL? {
-        guard let link = info[userInfoLinkKey] as? String, let url = URL(string: link), AddressPrompt.parse(url) != nil else { return nil }
+        guard let link = info[userInfoLinkKey] as? String, let url = URL(string: link), AddressPrompt.parseLocal(url) != nil else { return nil }
         return url
     }
 

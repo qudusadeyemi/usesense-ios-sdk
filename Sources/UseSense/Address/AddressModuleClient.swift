@@ -20,10 +20,51 @@ import Foundation
 import CryptoKit
 #endif
 
-/// A deep link from a prompt: `usesense-address://prompt?n=&a=&w=&c=&code=`
+/// The host app's own deep-link scheme for prompt links (contract D2: a
+/// scheme per app; there is no shared one). The same value the organisation
+/// set as `deep_link_scheme`; the host registers it as a URL type.
+enum AddressDeepLinkScheme {
+    /// Schemes the contract refuses for an organisation, so the SDK refuses
+    /// them too.
+    static let reserved: Set<String> = [
+        "usesense-address", "http", "https", "file", "ftp", "mailto", "tel", "telprompt", "sms", "facetime",
+        "facetime-audio", "maps", "itms", "itms-apps", "itms-services", "market", "intent", "content", "android-app",
+        "javascript", "data", "about", "blob", "ws", "wss", "geo", "shareddocuments", "prefs", "app-settings", "usesense",
+    ]
+
+    /// Lowercase, 3 to 64 characters, a letter first, then a-z, 0-9, +, .
+    /// or -; none of the reserved ones, `x-apple-*` or `usesense-*`.
+    static func isValid(_ scheme: String) -> Bool {
+        guard (3...64).contains(scheme.count), let first = scheme.first, first.isASCII, first.isLowercase, first.isLetter else { return false }
+        guard scheme.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || "+.-".contains($0)) }) else { return false }
+        if reserved.contains(scheme) || scheme.hasPrefix("x-apple-") || scheme.hasPrefix("usesense-") { return false }
+        return true
+    }
+
+    /// The scheme a configure call names, lowercased (URL schemes are not
+    /// case sensitive), or nil when it is not one the contract allows.
+    static func normalised(_ scheme: String) -> String? {
+        let s = scheme.trimmingCharacters(in: .whitespaces).lowercased()
+        return isValid(s) ? s : nil
+    }
+
+    private static let lock = NSLock()
+    private static var stored: String?
+
+    /// Set by `UseSenseAddress.configure`. Readable from any thread.
+    static var configured: String? {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+}
+
+/// A deep link from a prompt: `<host scheme>://prompt?n=&a=&w=&c=&code=`
 /// (notifications/relay.ts buildDeepLink). Only ids and a one-time code.
 struct AddressPrompt: Equatable {
-    static let scheme = "usesense-address"
+    /// The scheme of the links the SDK puts in its own local notifications.
+    /// They never leave the notification's userInfo, are never opened by
+    /// the system and are read only by `handle(notificationResponse:)`.
+    static let localScheme = "usesense-local-prompt"
 
     let notificationId: String?
     let action: String?
@@ -31,26 +72,44 @@ struct AddressPrompt: Equatable {
     let claimId: String?
     /// API-20: a one-time exchange code, swapped for a token. Never a token.
     let exchangeCode: String?
+    /// The scheme the link arrived on, lowercased. The exchange carries it
+    /// (D2: a code is bound to the scheme it was issued under).
+    var scheme: String? = nil
 
-    static func parse(_ url: URL) -> AddressPrompt? {
-        guard url.scheme?.lowercased() == scheme, url.host?.lowercased() == "prompt",
+    /// A link on the host's scheme. Nil for any other scheme (including
+    /// any scheme at all when none is configured), another host, or a link
+    /// that names nothing.
+    static func parse(_ url: URL, scheme expected: String?) -> AddressPrompt? {
+        guard let expected, let scheme = url.scheme?.lowercased(), scheme == expected.lowercased() else { return nil }
+        return parseAny(url, scheme: scheme)
+    }
+
+    /// A link the SDK put in one of its own local notifications.
+    static func parseLocal(_ url: URL) -> AddressPrompt? {
+        guard url.scheme?.lowercased() == localScheme else { return nil }
+        return parseAny(url, scheme: nil)
+    }
+
+    private static func parseAny(_ url: URL, scheme: String?) -> AddressPrompt? {
+        guard url.host?.lowercased() == "prompt",
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
         func value(_ name: String) -> String? {
             guard let v = items.first(where: { $0.name == name })?.value?.trimmingCharacters(in: .whitespaces), !v.isEmpty else { return nil }
             return v
         }
         let prompt = AddressPrompt(
-            notificationId: value("n"), action: value("a"), windowId: value("w"), claimId: value("c"), exchangeCode: value("code")
+            notificationId: value("n"), action: value("a"), windowId: value("w"), claimId: value("c"), exchangeCode: value("code"),
+            scheme: scheme
         )
         // A link that names nothing is not ours to act on.
         if prompt.notificationId == nil && prompt.windowId == nil && prompt.claimId == nil && prompt.exchangeCode == nil { return nil }
         return prompt
     }
 
-    /// The link a local notification carries, in the same format.
+    /// The link a local notification carries. Never a code.
     static func link(notificationId: String, action: String, windowId: String?) -> URL {
         var c = URLComponents()
-        c.scheme = scheme
+        c.scheme = localScheme
         c.host = "prompt"
         var items = [URLQueryItem(name: "n", value: notificationId), URLQueryItem(name: "a", value: action)]
         if let windowId { items.append(URLQueryItem(name: "w", value: windowId)) }
@@ -213,11 +272,13 @@ final class AddressModuleClient: @unchecked Sendable {
         #endif
     }
 
-    /// Swaps a one-time code for a token (contract: `{code, binding}` in,
+    /// Swaps a one-time code for a token (contract: `{code, binding, scheme}` in,
     /// `{token, token_type, window_id?, claim_id?, expires_at,
     /// attestation_tier}` out). The token is read from `token` only.
     func exchange(code: String, binding: String, prompt: AddressPrompt, now: Date = Date()) async throws -> AddressToken {
-        let body: [String: Any] = ["code": code, "binding": binding]
+        var body: [String: Any] = ["code": code, "binding": binding]
+        // D2: the scheme the link arrived on; a code is bound to it.
+        if let scheme = prompt.scheme { body["scheme"] = scheme }
         let r = try request("POST", "/v1/address/tokens/exchange", token: nil, body: body, idempotencyKey: Self.exchangeIdempotencyKey(code))
         guard let json = try await send(r) as? [String: Any],
               let token = json["token"] as? String, !token.isEmpty else {
