@@ -2,20 +2,25 @@
 //  LocationFixer.swift
 //  UseSense
 //
-//  CoreLocation wrapper for address capture. Everything decidable without a
-//  device lives in LocationCapture.swift; this file is the IO.
+//  CoreLocation wrapper for the here-now burst. Everything decidable without
+//  a device lives in LocationCapture.swift; this file is the IO.
 //
 //  Foreground only. `requestWhenInUseAuthorization` is the only authorization
-//  this ever asks for, and nothing here requests `authorizedAlways`. The
-//  location capture contract covers foreground capture; passive home inference
-//  is a separate, separately consented instrument and will get its own surface.
+//  this ever asks for, and nothing here requests `authorizedAlways` or
+//  temporary full accuracy. Background observation is a separate, separately
+//  consented module.
 //
 
 import Foundation
 #if canImport(CoreLocation)
 import CoreLocation
 
-/// Acquires a single position fix, then stops.
+/// Takes one location burst, then stops.
+///
+/// Sampling runs until the burst is complete (five usable readings, or the
+/// accuracy target reached) or the wait budget runs out. The best fix so far
+/// is reported as soon as there is one and again each time it improves, so a
+/// person who submits early still sends a position.
 ///
 /// Every failure path resolves rather than throwing, because the caller must
 /// submit either way: a denied permission still advances the step with the
@@ -23,10 +28,21 @@ import CoreLocation
 /// report.
 final class LocationFixer: NSObject, CLLocationManagerDelegate {
 
-    /// Called exactly once, on the main queue, with whatever we ended up with.
-    private var completion: ((LocationFix?, LocationCaptureState) -> Void)?
+    /// What the fixer reports, always on the main queue. `approximate` is
+    /// true when the person granted approximate location only.
+    struct Update: Equatable {
+        let fix: LocationFix?
+        let state: LocationCaptureState
+        let approximate: Bool
+    }
+
+    private var onUpdate: ((Update) -> Void)?
     private let manager: CLLocationManager
     private var timeoutWork: DispatchWorkItem?
+    private var burst = LocationBurst()
+    private var waitMs = 20_000
+    private var started = false
+    private var sampling = false
     private var finished = false
 
     override init() {
@@ -39,90 +55,142 @@ final class LocationFixer: NSObject, CLLocationManagerDelegate {
         manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
     }
 
-    /// Starts acquisition. `timeoutMs` bounds the whole attempt, including the
-    /// permission prompt, so a subject who ignores the dialog is not stuck.
-    func start(timeoutMs: Int, completion: @escaping (LocationFix?, LocationCaptureState) -> Void) {
-        self.completion = completion
+    /// Starts the burst. Must be called on the main queue.
+    ///
+    /// `timeoutMs` bounds the sampling. The clock starts when sampling does,
+    /// not while the permission prompt is up: a person who reads the prompt
+    /// before answering still gets the full budget.
+    func start(
+        timeoutMs: Int,
+        accuracyTargetM: Double? = nil,
+        hasPurposeString: Bool = FlowRunnerCapability.hasLocationPurposeString(),
+        onUpdate: @escaping (Update) -> Void
+    ) {
+        guard !started else { return }
+        started = true
+        self.onUpdate = onUpdate
+        waitMs = max(0, timeoutMs)
+        burst = LocationBurst(accuracyTargetM: accuracyTargetM)
 
-        let status: CLAuthorizationStatus
-        if #available(iOS 14.0, *) {
-            status = manager.authorizationStatus
-        } else {
-            status = CLLocationManager.authorizationStatus()
+        // `locationServicesEnabled()` can block, and iOS warns when it is
+        // called on the main thread, so it is read on a background queue.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let enabled = CLLocationManager.locationServicesEnabled()
+            DispatchQueue.main.async { self?.begin(servicesEnabled: enabled, hasPurposeString: hasPurposeString) }
         }
+    }
 
-        guard CLLocationManager.locationServicesEnabled() else {
-            finish(nil, .unavailable)
-            return
-        }
-
-        switch status {
-        case .denied, .restricted:
-            // Do not re-prompt. iOS will not show the dialog again anyway, and
-            // pretending otherwise wastes the subject's time.
-            finish(nil, .denied)
-            return
-        case .notDetermined:
+    private func begin(servicesEnabled: Bool, hasPurposeString: Bool) {
+        guard !finished else { return }
+        let decision = LocationCapture.startDecision(
+            servicesEnabled: servicesEnabled,
+            status: manager.authorizationStatus,
+            hasPurposeString: hasPurposeString
+        )
+        switch decision {
+        case .finish(let state):
+            if state == .unavailable, servicesEnabled, !hasPurposeString {
+                USTrace.log("flows location: \(FlowRunnerCapability.locationPurposeStringKey) is missing from the host app's Info.plist; continuing without a position")
+            }
+            finish(state)
+        case .requestThenSample:
+            // The answer arrives in locationManagerDidChangeAuthorization.
             manager.requestWhenInUseAuthorization()
-        default:
-            break
+        case .sample:
+            beginSampling()
         }
+    }
 
+    /// Stops the burst without reporting anything further.
+    func cancel() {
+        finished = true
+        onUpdate = nil
+        stop()
+    }
+
+    private func beginSampling() {
+        guard !finished, !sampling else { return }
+        sampling = true
         let work = DispatchWorkItem { [weak self] in
-            // Timed out. Whatever the reason, the subject continues without a
-            // position rather than being held here.
-            self?.finish(nil, .unavailable)
+            // Out of time. Whatever the burst holds is the answer.
+            self?.finish(.unavailable)
         }
         timeoutWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: work)
-
-        manager.requestLocation()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(waitMs), execute: work)
+        manager.startUpdatingLocation()
     }
 
-    func cancel() {
-        finish(nil, .unavailable)
+    private var isApproximate: Bool {
+        manager.accuracyAuthorization == .reducedAccuracy
     }
 
-    private func finish(_ fix: LocationFix?, _ state: LocationCaptureState) {
-        guard !finished else { return }
-        finished = true
+    private func stop() {
         timeoutWork?.cancel()
         timeoutWork = nil
         manager.stopUpdatingLocation()
-        let done = completion
-        completion = nil
-        DispatchQueue.main.async { done?(fix, state) }
+    }
+
+    /// Ends the burst. If it holds a fix the state is `.ready` whatever ended
+    /// it; `emptyState` is reported only when there is no fix at all.
+    private func finish(_ emptyState: LocationCaptureState) {
+        guard !finished else { return }
+        finished = true
+        stop()
+        let fix = burst.reduced()
+        report(Update(fix: fix, state: fix == nil ? emptyState : .ready, approximate: fix != nil && isApproximate))
+        onUpdate = nil
+    }
+
+    private func report(_ update: Update) {
+        let send = onUpdate
+        if Thread.isMainThread {
+            send?(update)
+        } else {
+            DispatchQueue.main.async { send?(update) }
+        }
     }
 
     // MARK: - CLLocationManagerDelegate
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let best = locations.last else {
-            finish(nil, .unavailable)
+        guard sampling, !finished else { return }
+        let before = burst.best
+        let now = Date()
+        for location in locations {
+            burst.add(LocationCapture.reading(from: location), now: now)
+        }
+        // With an approximate grant iOS delivers one coarse position and then
+        // very little, so the first usable reading ends the burst.
+        if burst.isComplete || (isApproximate && burst.best != nil) {
+            finish(.unavailable)
             return
         }
-        // A negative horizontalAccuracy is CoreLocation's way of saying the
-        // coordinate is invalid, and it is easy to miss because the reading
-        // still carries plausible-looking numbers.
-        guard let fix = LocationCapture.fix(from: best, attested: false) else {
-            finish(nil, .unavailable)
-            return
+        if burst.best != before {
+            report(Update(fix: burst.reduced(), state: .ready, approximate: isApproximate))
         }
-        finish(fix, .ready)
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        let denied = (error as NSError).code == CLError.denied.rawValue
-        finish(nil, denied ? .denied : .unavailable)
+        guard !finished else { return }
+        switch (error as? CLError)?.code {
+        case .denied:
+            finish(.denied)
+        case .locationUnknown:
+            // "No position yet", not a failure: CoreLocation keeps trying and
+            // the wait budget decides when to stop.
+            break
+        default:
+            finish(.unavailable)
+        }
     }
 
-    @available(iOS 14.0, *)
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard started, !finished else { return }
         switch manager.authorizationStatus {
         case .denied, .restricted:
-            finish(nil, .denied)
+            finish(.denied)
         case .authorizedWhenInUse, .authorizedAlways:
-            manager.requestLocation()
+            beginSampling()
         default:
             break
         }

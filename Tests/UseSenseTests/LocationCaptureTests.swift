@@ -1,4 +1,5 @@
 import XCTest
+import CoreLocation
 @testable import UseSenseSDK
 
 /// Tests for location capture (address ladder rung 0).
@@ -79,6 +80,30 @@ final class LocationCaptureTests: XCTestCase {
         XCTAssertEqual(out["rung"] as? String, "at_the_door")
     }
 
+    func testTheFrozenWireShapeHasNoOtherKeys() {
+        // The contract is frozen: a fix is exactly these five keys beside the
+        // descriptors. No timestamp, no provider, no simulated flag. Anything
+        // new needs a new capture kind, not a new key here.
+        let fix = LocationFix(latitude: 6.4281, longitude: 3.4219, accuracyM: 24, attested: false, simulated: true)
+        let out = LocationCapture.buildInputs(fix: fix, descriptors: descriptors, requestedRung: .atTheDoor)
+        XCTAssertEqual(
+            Set(out.keys),
+            ["latitude", "longitude", "accuracy_m", "attested", "rung", "street_name", "locality"]
+        )
+        XCTAssertTrue(out["accuracy_m"] is Int, "accuracy_m is whole metres")
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(out))
+    }
+
+    func testASimulatedFixIsSubmittedButNeverAttested() {
+        // iOS said software produced this position. The contract's answer is
+        // to send it with attested false and not to block.
+        let fix = LocationFix(latitude: 6.4281, longitude: 3.4219, accuracyM: 5, attested: true, simulated: true)
+        let out = LocationCapture.buildInputs(fix: fix, descriptors: [:], requestedRung: .atTheDoor)
+        XCTAssertEqual(out["attested"] as? Bool, false)
+        XCTAssertEqual(out["latitude"] as? Double, 6.4281)
+        XCTAssertEqual(out["rung"] as? String, "at_the_door")
+    }
+
     // MARK: - No position is not a failure
 
     func testNoFixSubmitsDescriptorsAloneAtALowerRung() {
@@ -110,6 +135,183 @@ final class LocationCaptureTests: XCTestCase {
 
     func testReportsTheAccuracyAchievedNotTheOneRequested() {
         XCTAssertTrue(LocationCapture.statusText(for: .ready, accuracyM: 137)!.contains("137 m"))
+    }
+
+    func testAnApproximateFixSaysSoAndStillLetsThePersonContinue() {
+        let text = LocationCapture.statusText(for: .ready, accuracyM: 4200, approximate: true)!
+        XCTAssertTrue(text.contains("Approximate"))
+        XCTAssertTrue(text.contains("still continue"))
+        XCTAssertFalse(text.contains("4200"))
+    }
+
+    // MARK: - Permission states
+
+    func testAGrantedPermissionSamples() {
+        for status in [CLAuthorizationStatus.authorizedWhenInUse, .authorizedAlways] {
+            XCTAssertEqual(
+                LocationCapture.startDecision(servicesEnabled: true, status: status, hasPurposeString: true),
+                .sample
+            )
+        }
+    }
+
+    func testDeniedAndRestrictedDoNotPromptAgain() {
+        for status in [CLAuthorizationStatus.denied, .restricted] {
+            XCTAssertEqual(
+                LocationCapture.startDecision(servicesEnabled: true, status: status, hasPurposeString: true),
+                .finish(.denied)
+            )
+        }
+    }
+
+    func testNotDeterminedAsksOnce() {
+        XCTAssertEqual(
+            LocationCapture.startDecision(servicesEnabled: true, status: .notDetermined, hasPurposeString: true),
+            .requestThenSample
+        )
+    }
+
+    func testNotDeterminedWithoutThePurposeStringNeverAsks() {
+        // iOS would not show the prompt, and no answer would ever arrive.
+        XCTAssertEqual(
+            LocationCapture.startDecision(servicesEnabled: true, status: .notDetermined, hasPurposeString: false),
+            .finish(.unavailable)
+        )
+    }
+
+    func testLocationServicesOffIsUnavailableWhateverThePermission() {
+        XCTAssertEqual(
+            LocationCapture.startDecision(servicesEnabled: false, status: .authorizedWhenInUse, hasPurposeString: true),
+            .finish(.unavailable)
+        )
+    }
+
+    func testAuthorizationStatusMapsToTheStateShown() {
+        XCTAssertEqual(LocationCapture.state(for: .authorizedWhenInUse), .acquiring)
+        XCTAssertEqual(LocationCapture.state(for: .authorizedAlways), .acquiring)
+        XCTAssertEqual(LocationCapture.state(for: .denied), .denied)
+        XCTAssertEqual(LocationCapture.state(for: .restricted), .denied)
+        XCTAssertEqual(LocationCapture.state(for: .notDetermined), .idle)
+    }
+
+    // MARK: - The burst
+
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func reading(
+        _ accuracy: Double, age: TimeInterval = 1, lat: Double = 6.4281, lng: Double = 3.4219, simulated: Bool = false
+    ) -> LocationReading {
+        LocationReading(
+            latitude: lat, longitude: lng, accuracyM: accuracy,
+            timestamp: now.addingTimeInterval(-age), simulated: simulated
+        )
+    }
+
+    func testTheBurstReducesToItsMostAccurateReading() {
+        var burst = LocationBurst()
+        burst.add(reading(65, lat: 6.4290), now: now)
+        burst.add(reading(18, lat: 6.4281), now: now)
+        burst.add(reading(40, lat: 6.4285), now: now)
+        let fix = burst.reduced()
+        XCTAssertEqual(fix?.latitude, 6.4281)
+        XCTAssertEqual(fix?.accuracyM, 18)
+        XCTAssertEqual(fix?.attested, false)
+        XCTAssertEqual(fix?.simulated, false)
+        XCTAssertFalse(burst.isComplete)
+    }
+
+    func testOnATieTheLaterReadingWins() {
+        var burst = LocationBurst()
+        burst.add(reading(20, lat: 6.1), now: now)
+        burst.add(reading(20, lat: 6.2), now: now)
+        XCTAssertEqual(burst.reduced()?.latitude, 6.2)
+    }
+
+    func testTheBurstStopsAtFiveReadings() {
+        var burst = LocationBurst()
+        for accuracy in [50.0, 45, 40, 35, 30] {
+            XCTAssertTrue(burst.add(reading(accuracy), now: now))
+        }
+        XCTAssertTrue(burst.isComplete)
+        XCTAssertFalse(burst.add(reading(5), now: now), "a sixth reading is not taken")
+        XCTAssertEqual(burst.readings.count, LocationBurst.maxReadings)
+        XCTAssertEqual(burst.reduced()?.accuracyM, 30)
+    }
+
+    func testReachingTheAccuracyTargetEndsTheBurstEarly() {
+        var burst = LocationBurst(accuracyTargetM: 150)
+        burst.add(reading(400), now: now)
+        XCTAssertFalse(burst.isComplete)
+        burst.add(reading(120), now: now)
+        XCTAssertTrue(burst.isComplete)
+    }
+
+    func testMissingTheTargetNeverRejectsTheFix() {
+        // The target is advisory. The best fix goes up with its real accuracy.
+        var burst = LocationBurst(accuracyTargetM: 50)
+        burst.add(reading(900), now: now)
+        XCTAssertFalse(burst.isComplete)
+        XCTAssertEqual(burst.reduced()?.accuracyM, 900)
+    }
+
+    func testANonsenseTargetIsNoTarget() {
+        XCTAssertNil(LocationBurst(accuracyTargetM: 0).accuracyTargetM)
+        XCTAssertNil(LocationBurst(accuracyTargetM: -5).accuracyTargetM)
+        XCTAssertNil(LocationBurst(accuracyTargetM: .nan).accuracyTargetM)
+    }
+
+    func testAReadingOlderThanSixtySecondsIsDropped() {
+        // CoreLocation often delivers a cached position first. It says where
+        // the phone was, not where the person is now.
+        var burst = LocationBurst()
+        XCTAssertFalse(burst.add(reading(10, age: 61), now: now))
+        XCTAssertTrue(burst.add(reading(10, age: 60), now: now))
+        XCTAssertEqual(burst.readings.count, 1)
+    }
+
+    func testInvalidReadingsAreDropped() {
+        var burst = LocationBurst()
+        XCTAssertFalse(burst.add(reading(-1), now: now), "negative accuracy means an invalid coordinate")
+        XCTAssertFalse(burst.add(reading(.nan), now: now))
+        XCTAssertFalse(burst.add(reading(10, lat: 0, lng: 0), now: now), "null island")
+        XCTAssertFalse(burst.add(reading(10, lat: 91), now: now))
+        XCTAssertNil(burst.reduced())
+        XCTAssertNil(burst.best)
+    }
+
+    func testOneSimulatedReadingMarksTheWholeBurst() {
+        // The most accurate reading is clean, but the burst is not.
+        var burst = LocationBurst()
+        burst.add(reading(80, simulated: true), now: now)
+        burst.add(reading(12), now: now)
+        let fix = burst.reduced(attested: true)
+        XCTAssertEqual(fix?.accuracyM, 12)
+        XCTAssertEqual(fix?.simulated, true)
+        let out = LocationCapture.buildInputs(fix: fix, descriptors: [:], requestedRung: nil)
+        XCTAssertEqual(out["attested"] as? Bool, false)
+    }
+
+    func testACoreLocationReadingBecomesABurstReading() {
+        let taken = Date(timeIntervalSince1970: 1_800_000_000)
+        let location = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 6.4281, longitude: 3.4219),
+            altitude: 12, horizontalAccuracy: 23.7, verticalAccuracy: 4, timestamp: taken
+        )
+        let reading = LocationCapture.reading(from: location)
+        XCTAssertEqual(reading.latitude, 6.4281)
+        XCTAssertEqual(reading.longitude, 3.4219)
+        XCTAssertEqual(reading.accuracyM, 23.7)
+        XCTAssertEqual(reading.timestamp, taken)
+        XCTAssertFalse(reading.simulated, "a reading with no source information is not marked simulated")
+    }
+
+    func testANegativeAccuracyFromCoreLocationIsNotTrustworthy() {
+        let location = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 6.4281, longitude: 3.4219),
+            altitude: 0, horizontalAccuracy: -1, verticalAccuracy: -1, timestamp: Date()
+        )
+        XCTAssertFalse(LocationCapture.isTrustworthy(location))
+        XCTAssertNil(LocationCapture.fix(from: location, attested: false))
     }
 
     // MARK: - Decoding the action

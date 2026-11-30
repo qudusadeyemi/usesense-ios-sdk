@@ -313,6 +313,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         // state both fire — the first wins, subsequent calls are no-ops.
         if didFinish { return }
         didFinish = true
+        endLocationCapture()
         let cb = completion
         // Clear the per-run appearance + copy so a subsequent run (or any other
         // SDK surface) starts from the built-in tokens / copy rather than this
@@ -442,6 +443,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         // drops a present issued over a controller that is presenting.
         formModel = nil
         formHost = nil
+        endLocationCapture()
         idNumberPresented = false
         if presentedViewController != nil {
             dismiss(animated: false) { [weak self] in self?.present(host, animated: true) }
@@ -524,13 +526,18 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         present(host, animated: true)
 
         #if canImport(CoreLocation)
+        // One burst per step. It reports the best fix so far each time it
+        // improves, so submitting early still sends a position.
+        locationFixer?.cancel()
         let fixer = LocationFixer()
         locationFixer = fixer
-        fixer.start(timeoutMs: spec.maxWaitMs) { [weak self] fix, state in
-            guard let self else { return }
-            self.locationFix = fix
-            self.formModel?.statusLine = LocationCapture.statusText(for: state, accuracyM: fix?.accuracyM)
-            self.formModel?.statusIsGood = (state == .ready)
+        fixer.start(timeoutMs: spec.maxWaitMs, accuracyTargetM: spec.accuracyTargetM) { [weak self] update in
+            guard let self, self.locationSpec != nil else { return }
+            self.locationFix = update.fix
+            self.formModel?.statusLine = LocationCapture.statusText(
+                for: update.state, accuracyM: update.fix?.accuracyM, approximate: update.approximate
+            )
+            self.formModel?.statusIsGood = (update.state == .ready)
         }
         #else
         model.statusLine = LocationCapture.statusText(for: .unavailable)
@@ -556,11 +563,10 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         model.errors = [:]
         model.isBusy = true
 
-        // Whatever the position state is at this moment is what we send. We do
-        // not wait for a pending fix: the subject has decided they are ready,
-        // and holding them for CoreLocation would be the blocking behaviour
-        // this surface exists to avoid. A fix that arrives later simply misses
-        // this submit, and the record can be upgraded afterwards.
+        // Whatever the burst holds at this moment is what we send: the best
+        // fix so far, or none. We do not wait for it to finish: the subject
+        // has decided they are ready, and holding them for CoreLocation would
+        // be the blocking behaviour this surface exists to avoid.
         let inputs = LocationCapture.buildInputs(
             fix: locationFix,
             descriptors: descriptors,
@@ -570,19 +576,26 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
 
         Task {
             await advance(inputs: inputs)
-            if let action = view_?.pendingAction, case .captureLocation = action {
+            if let action = view_?.pendingAction, case .captureLocation = action, !terminalErrorPresented {
                 model.isBusy = false
             } else {
-                #if canImport(CoreLocation)
-                locationFixer?.cancel()
-                locationFixer = nil
-                #endif
-                locationSpec = nil
-                locationFix = nil
-                frontageDocumentId = nil
+                endLocationCapture()
                 dismissForm()
             }
         }
+    }
+
+    /// Stops the burst and forgets the step's location state. Called when the
+    /// run moves on and when an error screen replaces the surface.
+    private func endLocationCapture() {
+        #if canImport(CoreLocation)
+        locationFixer?.cancel()
+        locationFixer = nil
+        #endif
+        locationSpec = nil
+        locationFix = nil
+        frontageDocumentId = nil
+        pickingFrontagePhoto = false
     }
 
     // MARK: - Form surface (branded)
