@@ -7,15 +7,16 @@
 //  taken within 10 seconds of the shutter (DR-15), sent as JPEG at 960 px on
 //  the long edge, quality 80, with no EXIF (DR-17).
 //
-//  Server state when this was written: no adapter sends `capture: "door"`,
-//  there is no door documentType and no door-captures route. The only image
-//  type the documents endpoint stores without extracting it is `frontage`
-//  (hosted-document-upload.ts), which is what these photos are, so they go up
-//  as that. The advance payload below is this client's proposal, isolated in
-//  `buildInputs`; see the report.
+//  Wire shapes follow haa-phase1-contract.md: the action carries
+//  `min_photos` and `max_photos`; photos go up through the run's document
+//  upload as `frontage` (store only), each with its own burst started at the
+//  shutter; the advance is `{capability, photos, camera_error?}`.
 //
 
 import Foundation
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -38,8 +39,8 @@ public struct DoorPhotoCaptureSpec: Sendable, Equatable {
     static func decode(_ raw: [String: Any]) -> DoorPhotoCaptureSpec {
         DoorPhotoCaptureSpec(
             toolId: raw["toolId"] as? String,
-            minPhotos: (raw["minPhotos"] as? NSNumber)?.intValue ?? 1,
-            maxPhotos: (raw["maxPhotos"] as? NSNumber)?.intValue ?? 3
+            minPhotos: ((raw["min_photos"] ?? raw["minPhotos"]) as? NSNumber)?.intValue ?? 1,
+            maxPhotos: ((raw["max_photos"] ?? raw["maxPhotos"]) as? NSNumber)?.intValue ?? 3
         )
     }
 }
@@ -54,8 +55,16 @@ enum DoorPhotoCapture {
     static let jpegQuality: CGFloat = 0.8
     /// DR-15: the burst a photo is tied to is taken within this of the shutter.
     static let burstWindowS: TimeInterval = 10
-    /// The burst that runs while the camera is open.
-    static let burstWaitMs = 20_000
+    /// The contract: each photo's own burst starts at the shutter and runs
+    /// up to 10 s.
+    static let photoBurstMs = 10_000
+    /// The reading shown in the camera while it is open (display only).
+    static let cameraBurstMs = 60_000
+
+    /// Why no photo could be taken (contract `camera_error`).
+    enum CameraError: String, Equatable {
+        case denied, unavailable
+    }
 
     /// DR-16: the in-camera framing guidance.
     static let guidance = "Step back so the door and any signboard fit in the picture."
@@ -101,6 +110,18 @@ enum DoorPhotoCapture {
         return abs(date.timeIntervalSince(fallback)) <= 60 ? date : fallback
     }
 
+    #if canImport(AVFoundation)
+    /// Why the camera cannot be used now, or nil when it can. Not yet asked
+    /// is not an error: the system prompt comes after our screen.
+    static func cameraError(sourceAvailable: Bool, authorization: AVAuthorizationStatus) -> CameraError? {
+        guard sourceAvailable else { return .unavailable }
+        switch authorization {
+        case .denied, .restricted: return .denied
+        default: return nil
+        }
+    }
+    #endif
+
     /// The readings tied to a photo: those taken within 10 seconds of the
     /// shutter, either side.
     static func readings(_ all: [LocationReading], shutterAt: Date) -> [LocationReading] {
@@ -115,10 +136,12 @@ enum DoorPhotoCapture {
         let readings: [LocationReading]
     }
 
-    /// The `inputs` of the door advance: the photos in the order taken, each
-    /// with its document id, shutter time and burst.
-    static func buildInputs(_ photos: [Photo], now: Date = Date()) -> [String: Any] {
-        [
+    /// The `inputs` of the door advance, exactly the contract's:
+    /// `{capability: "photo", photos: [{document_id, captured_at, burst}],
+    /// camera_error?}`. `camera_error` only when no photo could be taken, and
+    /// then `photos` is `[]`.
+    static func buildInputs(_ photos: [Photo], cameraError: CameraError? = nil, now: Date = Date()) -> [String: Any] {
+        var out: [String: Any] = [
             "capability": "photo",
             "photos": photos.map { p -> [String: Any] in
                 [
@@ -128,6 +151,8 @@ enum DoorPhotoCapture {
                 ]
             },
         ]
+        if photos.isEmpty, let cameraError { out["camera_error"] = cameraError.rawValue }
+        return out
     }
 
     #if canImport(UIKit)

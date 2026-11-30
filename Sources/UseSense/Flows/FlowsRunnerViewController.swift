@@ -3,6 +3,7 @@ import UIKit
 import SwiftUI
 import SafariServices
 import VisionKit
+import AVFoundation
 
 /// Drives a Flow Run end to end. One state machine; one of four surfaces
 /// rendered per parked action (face / document / form / consent). Mirrors the
@@ -193,7 +194,12 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         }
     }
 
-    private func advance(inputs: [String: Any]) async {
+    /// `beforeRender`, when given, sees the new run view first and calls
+    /// `proceed` to render it (the check-in shows its result in between).
+    private func advance(
+        inputs: [String: Any],
+        beforeRender: ((FlowRunView, @escaping () -> Void) -> Void)? = nil
+    ) async {
         USTrace.log("flows advance inputs=\(inputs.keys.sorted())")
         showSpinner()
         do {
@@ -202,7 +208,11 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             applyResolvedAppearance(server: next.branding?.appearance)
             applyResolvedCopy(server: next.branding?.copy)
             fieldErrors = [:]
-            render()
+            if let beforeRender {
+                beforeRender(next) { [weak self] in self?.render() }
+            } else {
+                render()
+            }
         } catch let e as FlowError where e.code == .invalidInput {
             // Inline per-field errors; do not terminate the run.
             fieldErrors = e.details
@@ -809,7 +819,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         checkInCollector?.cancel()
         let collector = LocationBurstCollector()
         checkInCollector = collector
-        collector.start(timeoutMs: spec.maxWaitMs, accuracyTargetM: spec.accuracyTargetM)
+        collector.start(timeoutMs: spec.maxWaitMs, accuracyTargetM: nil)
         #endif
         dismiss(animated: false) { [weak self] in
             guard let self else { return }
@@ -819,7 +829,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 await self.waitForLocationAnswer(collector)
                 #endif
                 self.hideSpinner()
-                self.presentFaceCapture(toolId: spec.toolId) { [weak self] sessionId in
+                self.presentFaceCapture(toolId: spec.toolId, purpose: CheckInCapture.purpose) { [weak self] sessionId in
                     self?.submitCheckIn(sessionId: sessionId, burstId: burstId, waitMs: spec.maxWaitMs)
                 }
             }
@@ -853,8 +863,40 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             }
             checkInCollector = nil
             #endif
-            // The server decides the result (SDK-34) and answers with the run.
-            await advance(inputs: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings))
+            // The server decides the result (SDK-34) and answers with the run,
+            // the result at the top level as `check_in`. Its words are shown
+            // before the run moves on.
+            await advance(
+                inputs: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings),
+                beforeRender: { [weak self] next, proceed in
+                    guard let self, let result = next.checkIn else { return proceed() }
+                    self.presentCheckInResult(result, then: proceed)
+                }
+            )
+        }
+    }
+
+    /// The server's words for the check-in, then the run moves on. Never a
+    /// verdict of the client's own (SDK-34).
+    private func presentCheckInResult(_ result: CheckInResult, then proceed: @escaping () -> Void) {
+        hideSpinner()
+        UIAccessibility.post(notification: .announcement, argument: result.message)
+        let host = UIHostingController(rootView: CaptureExplanationView(
+            title: "Check-in",
+            message: result.message,
+            bullets: [],
+            primaryTitle: FlowCopyResolver.text(\.buttons?.continue, default: "Continue"),
+            secondaryTitle: nil,
+            brandColor: USColors.primary,
+            branding: brandingHeader,
+            onPrimary: { [weak self] in self?.dismiss(animated: false) { proceed() } },
+            onSecondary: nil
+        ))
+        host.modalPresentationStyle = .fullScreen
+        if presentedViewController != nil {
+            dismiss(animated: false) { [weak self] in self?.present(host, animated: true) }
+        } else {
+            present(host, animated: true)
         }
     }
 
@@ -877,6 +919,10 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 guard let self, let model else { return }
                 // `address.door_capture` is asked before the camera opens.
                 self.recordConsent(AddressConsent.doorCapture)
+                if let error = self.doorCameraError() {
+                    self.noDoorCamera(error, model: model)
+                    return
+                }
                 model.showsExplanation = false
                 self.presentDoorCamera()
             },
@@ -891,13 +937,21 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         present(host, animated: true)
     }
 
+    /// The camera, if it can be used now; otherwise the reason it cannot,
+    /// which the door step's intro then offers to continue without.
+    private func doorCameraError() -> DoorPhotoCapture.CameraError? {
+        DoorPhotoCapture.cameraError(
+            sourceAvailable: UIImagePickerController.isSourceTypeAvailable(.camera),
+            authorization: AVCaptureDevice.authorizationStatus(for: .video)
+        )
+    }
+
     /// The in-app camera only (DR-15: no gallery), with the framing guidance
-    /// and the location accuracy over it (DR-16), and a fresh burst running
-    /// while it is open.
+    /// and the location accuracy over it (DR-16).
     private func presentDoorCamera() {
         guard let model = doorModel, model.canTakeMore else { return }
-        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
-            model.setStatus("The camera is not available on this device.", good: false)
+        if let error = doorCameraError() {
+            noDoorCamera(error, model: model)
             return
         }
         let presenter = Self.topPresenter(from: self)
@@ -906,29 +960,31 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         let overlay = DoorCameraOverlay(frame: presenter.view.bounds)
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         #if canImport(CoreLocation)
+        // Display only: the accuracy shown in the camera. Each photo's own
+        // burst starts at the shutter (below).
         doorCollector?.cancel()
-        let collector = LocationBurstCollector()
-        doorCollector = collector
-        collector.onUpdate = { [weak overlay] update in overlay?.setAccuracy(DoorPhotoCapture.accuracyText(update)) }
-        collector.start(timeoutMs: DoorPhotoCapture.burstWaitMs, accuracyTargetM: nil)
+        let display = LocationBurstCollector()
+        doorCollector = display
+        display.onUpdate = { [weak overlay] update in overlay?.setAccuracy(DoorPhotoCapture.accuracyText(update)) }
+        display.start(timeoutMs: DoorPhotoCapture.cameraBurstMs, accuracyTargetM: nil)
         #endif
 
         let coordinator = DoorPickerCoordinator()
         coordinator.onPick = { [weak self, weak model] image, shutterAt in
             guard let self, let model, self.doorModel === model else { return }
-            var readings: [LocationReading] = []
-            #if canImport(CoreLocation)
-            readings = DoorPhotoCapture.readings(collector.readings, shutterAt: shutterAt)
-            collector.cancel()
-            #endif
-            self.uploadDoorPhoto(image, shutterAt: shutterAt, readings: readings, into: model)
+            self.takeDoorPhoto(image, shutterAt: shutterAt, into: model)
         }
-        coordinator.onEnd = { [weak self, weak coordinator] in
+        coordinator.onEnd = { [weak self, weak coordinator, weak model] in
             guard let self else { return }
             if self.doorPicker === coordinator { self.doorPicker = nil }
             #if canImport(CoreLocation)
-            collector.cancel()
+            display.cancel()
             #endif
+            // The camera was refused in the system prompt: no photo can be
+            // taken, so the intro offers to go on without one.
+            if let model, self.doorModel === model, let error = self.doorCameraError() {
+                self.noDoorCamera(error, model: model)
+            }
         }
         doorPicker = coordinator
 
@@ -941,10 +997,21 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         presenter.present(picker, animated: true)
     }
 
-    /// Downscales (960 px, quality 80, no EXIF), uploads, and keeps only the
-    /// document id and a small preview: the full image is not kept and
-    /// nothing is written to disk.
-    private func uploadDoorPhoto(_ image: UIImage, shutterAt: Date, readings: [LocationReading], into model: DoorPhotoModel) {
+    private func noDoorCamera(_ error: DoorPhotoCapture.CameraError, model: DoorPhotoModel) {
+        model.cameraError = error
+        if model.taken.isEmpty { model.showsExplanation = true }
+        model.setStatus(
+            error == .denied
+                ? "Camera access is off for this app. You can continue without photos, or allow the camera in Settings."
+                : "The camera is not available on this device. You can continue without photos.",
+            good: false
+        )
+    }
+
+    /// One photo: its own burst from the shutter (up to 10 s) while it
+    /// uploads, at 960 px, quality 80, no EXIF. Only the document id and a
+    /// small preview are kept; nothing is written to disk.
+    private func takeDoorPhoto(_ image: UIImage, shutterAt: Date, into model: DoorPhotoModel) {
         let thumbnail = DoorPhotoCapture.thumbnail(image)
         guard let data = DoorPhotoCapture.encode(image) else {
             model.setStatus("That photo could not be used. Please take it again.", good: false)
@@ -953,6 +1020,11 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         let base64 = data.base64EncodedString()
         model.uploading = true
         model.setStatus("Adding your photo...", good: false)
+        let burstId = CheckInCapture.newBurstId()
+        #if canImport(CoreLocation)
+        let burst = LocationBurstCollector()
+        burst.start(timeoutMs: DoorPhotoCapture.photoBurstMs, accuracyTargetM: nil)
+        #endif
         let client = self.client
         Task { [weak self, weak model] in
             let result: FlowsClient.UploadDocumentResponse?
@@ -964,6 +1036,11 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             } catch {
                 result = nil
             }
+            var readings: [LocationReading] = []
+            #if canImport(CoreLocation)
+            readings = await burst.settle(timeoutNs: UInt64(DoorPhotoCapture.photoBurstMs) * 1_000_000)
+            burst.cancel()
+            #endif
             guard let self, let model, self.doorModel === model else { return }
             model.uploading = false
             guard let result, result.status != "failed" else {
@@ -972,12 +1049,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             }
             model.add(DoorPhotoModel.Taken(
                 thumbnail: thumbnail,
-                photo: DoorPhotoCapture.Photo(
-                    documentId: result.documentId,
-                    capturedAt: shutterAt,
-                    burstId: CheckInCapture.newBurstId(),
-                    readings: readings
-                )
+                photo: DoorPhotoCapture.Photo(documentId: result.documentId, capturedAt: shutterAt, burstId: burstId, readings: readings)
             ))
         }
     }
@@ -986,8 +1058,11 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         guard let model = doorModel, model.canContinue else { return }
         model.isBusy = true
         model.error = nil
-        let inputs = DoorPhotoCapture.buildInputs(model.photos)
+        let inputs = DoorPhotoCapture.buildInputs(model.photos, cameraError: model.photos.isEmpty ? model.cameraError : nil)
         Task {
+            // The server may add `door: {...}` at the top level once its
+            // vision service exists; until then there is none and the run
+            // simply moves on.
             await advance(inputs: inputs)
             if doorModel === model { model.isBusy = false }
         }
@@ -1237,7 +1312,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// `onCaptured` replaces the face step's own advance with the caller's,
     /// given the capture's session id (the check-in). Without it the face
     /// step behaves exactly as before.
-    private func presentFaceCapture(toolId: String?, onCaptured: ((String) -> Void)? = nil) {
+    private func presentFaceCapture(toolId: String?, purpose: String? = nil, onCaptured: ((String) -> Void)? = nil) {
         USTrace.log("flows presentFaceCapture tool=\(toolId ?? "nil")")
         // Hosted parity: show the face primer first ("Take a selfie" + the do's),
         // then mint the capture session on the CTA and hand off to the existing
@@ -1251,7 +1326,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                     do {
                         // Same-device proof for a Device Trust check earlier in the run (never blocks).
                         let binding = await DeviceBinding.collect()
-                        let response = try await self.client.initSession(toolId: toolId, deviceBinding: binding)
+                        let response = try await self.client.initSession(toolId: toolId, deviceBinding: binding, purpose: purpose)
                         self.dismiss(animated: false) { self.presentCaptureViewController(with: response, onCaptured: onCaptured) }
                     } catch let e as FlowError {
                         // A failed init-session (including a response the

@@ -7,7 +7,8 @@
 //
 //    POST /v1/address/tokens/exchange                 swap a deep link's code (API-20)
 //    GET  /v1/address/windows/{id}/progress           the progress screen (16.4)
-//    GET  /v1/address/windows/{id}/consents/collected "What's collected" (PR-4)
+//    POST /v1/address/windows/{id}/check-ins/init-session  a check-in's face session
+//    POST /v1/address/windows/{id}/check-ins          the check-in (contract)
 //    POST /v1/address/windows/{id}/consents           a withdrawal (16.3)
 //    POST /v1/address/windows/{id}/stop               the customer stops (16.3)
 //
@@ -140,27 +141,6 @@ struct AddressProgress: Equatable {
     }
 }
 
-/// One row of "What's collected and how to stop" (PR-4, privacy/consent.ts).
-struct AddressCollectedItem: Equatable {
-    let purpose: String
-    let state: String
-    let canStop: Bool
-    let textVersion: String?
-
-    static func decodeList(_ json: Any) -> [AddressCollectedItem]? {
-        guard let r = json as? [String: Any], let rows = r["purposes"] as? [[String: Any]] else { return nil }
-        return rows.compactMap { row in
-            guard let purpose = row["purpose"] as? String else { return nil }
-            return AddressCollectedItem(
-                purpose: purpose,
-                state: (row["state"] as? String) ?? "not_asked",
-                canStop: (row["can_stop"] as? Bool) ?? false,
-                textVersion: row["text_version"] as? String
-            )
-        }
-    }
-}
-
 final class AddressModuleClient: @unchecked Sendable {
     typealias Fetcher = FlowsClient.Fetcher
 
@@ -220,19 +200,22 @@ final class AddressModuleClient: @unchecked Sendable {
         #endif
     }
 
-    /// Swaps a one-time code for a token. The response is read leniently:
-    /// the server route does not exist yet (see the report), so the token is
-    /// taken from `token`, `observation_token` or `address_token`.
-    func exchange(code: String, prompt: AddressPrompt, now: Date = Date()) async throws -> AddressToken {
-        let body: [String: Any] = ["code": code, "sdk": ["platform": "ios", "version": UseSenseAPIClient.sdkVersion]]
+    /// Swaps a one-time code for a token (contract: `{code, binding}` in,
+    /// `{token, token_type, window_id?, claim_id?, expires_at,
+    /// attestation_tier}` out). The token is read from `token` only.
+    func exchange(code: String, binding: String, prompt: AddressPrompt, now: Date = Date()) async throws -> AddressToken {
+        let body: [String: Any] = ["code": code, "binding": binding]
         let r = try request("POST", "/v1/address/tokens/exchange", token: nil, body: body, idempotencyKey: Self.exchangeIdempotencyKey(code))
         guard let json = try await send(r) as? [String: Any],
-              let token = (json["token"] ?? json["observation_token"] ?? json["address_token"]) as? String, !token.isEmpty else {
+              let token = json["token"] as? String, !token.isEmpty else {
             throw FlowError(code: .unknown, message: "Malformed token exchange response")
         }
+        let type = json["token_type"] as? String
         return AddressToken(
             token: token,
-            windowId: (json["window_id"] as? String) ?? prompt.windowId,
+            tokenType: type,
+            // A window's id belongs only to an observation token.
+            windowId: (json["window_id"] as? String) ?? (type == "address" ? nil : prompt.windowId),
             claimId: (json["claim_id"] as? String) ?? prompt.claimId,
             expiresAt: AddressProgress.date(json["expires_at"]),
             firstSeenAt: now,
@@ -254,15 +237,6 @@ final class AddressModuleClient: @unchecked Sendable {
         return progress
     }
 
-    func collected(token: AddressToken) async throws -> [AddressCollectedItem] {
-        guard let windowId = token.windowId else { return [] }
-        let r = try request("GET", Self.windowPath(windowId, "/consents/collected"), token: token.token)
-        guard let json = try await send(r), let items = AddressCollectedItem.decodeList(json) else {
-            throw FlowError(code: .unknown, message: "Malformed consent list")
-        }
-        return items
-    }
-
     /// Withdraws one purpose (PR-2: the others are untouched).
     func withdraw(token: AddressToken, purpose: String, textVersion: String?) async throws {
         guard let windowId = token.windowId else { return }
@@ -272,6 +246,34 @@ final class AddressModuleClient: @unchecked Sendable {
             "screen_id": "ios/address/whats-collected",
         ]
         _ = try await send(try request("POST", Self.windowPath(windowId, "/consents"), token: token.token, body: body))
+    }
+
+    // MARK: Check-in out of a run (contract)
+
+    /// The check-in's face session. Same shape as the in-run init-session;
+    /// `environment` when the server includes it, for the capture's routing.
+    func checkInInitSession(token: AddressToken) async throws -> (session: CreateSessionResponse, environment: String?) {
+        guard let windowId = token.windowId else { throw FlowError(code: .unknown, message: "No window") }
+        let r = try request("POST", Self.windowPath(windowId, "/check-ins/init-session"), token: token.token, body: ["purpose": CheckInCapture.purpose])
+        let json = try await send(r)
+        return (try FlowsClient.decodeInitSession(json), (json as? [String: Any])?["environment"] as? String)
+    }
+
+    /// The check-in: exactly `{burst, session_id}`. The server answers
+    /// `{result, unit_date?, message_key}`.
+    func submitCheckIn(token: AddressToken, inputs: [String: Any]) async throws -> CheckInResult {
+        guard let windowId = token.windowId else { throw FlowError(code: .unknown, message: "No window") }
+        let r = try request("POST", Self.windowPath(windowId, "/check-ins"), token: token.token, body: inputs)
+        guard let result = CheckInResult.decode(try await send(r)) else {
+            throw FlowError(code: .unknown, message: "Malformed check-in response")
+        }
+        return result
+    }
+
+    /// A grant made on our own screen out of a run (16.3 window consents).
+    func grant(token: AddressToken, purpose: AddressConsent.Purpose) async throws {
+        guard let windowId = token.windowId else { return }
+        _ = try await send(try request("POST", Self.windowPath(windowId, "/consents"), token: token.token, body: AddressConsent.body(purpose)))
     }
 
     func stop(token: AddressToken) async throws {

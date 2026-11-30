@@ -16,6 +16,8 @@ struct CaptureExplanationView: View {
     let secondaryTitle: String?
     let brandColor: Color
     let branding: USBrandingHeader?
+    /// A status line under the bullets (why no photo can be taken).
+    var note: String? = nil
     let onPrimary: () -> Void
     let onSecondary: (() -> Void)?
 
@@ -37,6 +39,9 @@ struct CaptureExplanationView: View {
                             Text(text).font(.usBody(15)).foregroundColor(USColors.foreground).fixedSize(horizontal: false, vertical: true)
                         }
                         .accessibilityElement(children: .combine)
+                    }
+                    if let note {
+                        Text(note).font(.usBody(14)).foregroundColor(USColors.criticalText).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.top, 4)
@@ -71,8 +76,11 @@ final class DoorPhotoModel: ObservableObject {
     @Published var isBusy = false
     /// The server's error for the step, if any.
     @Published var error: String?
-    /// The customer has not yet granted `address.door_capture`.
+    /// The customer has not yet granted `address.door_capture`, or no photo
+    /// can be taken and the intro offers to go on without one.
     @Published var showsExplanation = true
+    /// Set when no photo can be taken (contract `camera_error`).
+    @Published var cameraError: DoorPhotoCapture.CameraError?
 
     var announce: (String) -> Void = { UIAccessibility.post(notification: .announcement, argument: $0) }
 
@@ -81,7 +89,13 @@ final class DoorPhotoModel: ObservableObject {
     }
 
     var canTakeMore: Bool { taken.count < spec.maxPhotos && !uploading && !isBusy }
-    var canContinue: Bool { taken.count >= spec.minPhotos && !uploading && !isBusy }
+    var canContinue: Bool {
+        guard !uploading && !isBusy else { return false }
+        return taken.count >= spec.minPhotos || (taken.isEmpty && cameraError != nil)
+    }
+
+    /// The intro offers this when no photo can be taken.
+    var offersContinueWithoutPhotos: Bool { taken.isEmpty && cameraError != nil }
 
     func add(_ taken: Taken) {
         self.taken.append(taken)
@@ -121,16 +135,21 @@ struct DoorPhotoScreen: View {
                     "We note your location when each photo is taken.",
                     "Faces and number plates are blurred before anything is stored.",
                 ],
-                primaryTitle: "Open the camera",
-                secondaryTitle: "Cancel",
+                primaryTitle: model.offersContinueWithoutPhotos ? "Continue without photos" : "Open the camera",
+                secondaryTitle: model.offersContinueWithoutPhotos ? (model.cameraError == .denied ? "Open Settings" : nil) : "Cancel",
                 brandColor: brandColor,
                 branding: branding,
-                onPrimary: onExplained,
-                onSecondary: onDecline
+                note: model.offersContinueWithoutPhotos ? model.status : nil,
+                onPrimary: model.offersContinueWithoutPhotos ? onContinue : onExplained,
+                onSecondary: model.offersContinueWithoutPhotos ? (model.cameraError == .denied ? openSettings : nil) : onDecline
             )
         } else {
             review
         }
+    }
+
+    private func openSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
     }
 
     private var review: some View {

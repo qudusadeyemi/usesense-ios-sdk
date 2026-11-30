@@ -20,7 +20,9 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   in-app camera only, with framing guidance and the location accuracy, each
   tied to readings within 10 seconds of the shutter; 960 px, quality 80, no
   EXIF, nothing written to disk. Announced only with the camera purpose string
-  and a rear camera.
+  and a rear camera. Each photo has its own burst from the shutter (up to 10
+  s). When the camera is refused or unavailable, the step offers to continue
+  without photos and sends `camera_error`.
 - **Consent screens** before any system prompt on these steps, recording
   `address.claim`, `address.check_in` and `address.door_capture`.
 - **`UseSenseAddress`, first cut**: `configure`, `status`, `handle(url:)`,
@@ -28,8 +30,9 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   `ObservationStatus`. The token is kept in the Keychain only; the progress
   screen, "What's collected and how to stop", device-scheduled reminders
   (first evening, check-in slot; never 21:00 to 07:00) and the
-  `usesense-address://prompt` link with its one-time code. No background
-  location.
+  `usesense-address://prompt` link with its one-time code (ignored when the
+  window's token is already held). A check-in can be taken from the progress
+  screen when one is open. No background location.
 - New public types: `AddressCaptureSpec`, `CheckInCaptureSpec`,
   `CheckInCapture` (its `maxBurstMs`), `DoorPhotoCaptureSpec`.
 - **Flows: location steps (the `location` capture kind).** When a Flow asks

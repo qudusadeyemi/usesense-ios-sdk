@@ -102,28 +102,51 @@ final class AddressModuleClientTests: XCTestCase {
         }
     }
 
-    func test_exchangeSwapsTheCode_withAStableIdempotencyKey_andNoBearer() async throws {
+    func test_exchangeSendsExactlyCodeAndBinding_andReadsToken() async throws {
         let captured = LockedBox<URLRequest>()
         let prompt = AddressPrompt(notificationId: "n", action: nil, windowId: "win_1", claimId: "clm_1", exchangeCode: "xc_1")
-        let c = client(body: ["token": "obs_new", "expires_at": "2027-01-15T08:00:00Z"], captured: captured)
-        let t = try await c.exchange(code: "xc_1", prompt: prompt)
-        XCTAssertEqual(t.token, "obs_new")
-        XCTAssertEqual(t.windowId, "win_1", "from the link when the response has none")
+        let c = client(body: [
+            "token": "obs_new", "token_type": "observation", "window_id": "win_9",
+            "expires_at": "2027-01-15T08:00:00Z", "attestation_tier": "none",
+            "observation_token": "obs_wrong",
+        ], captured: captured)
+        let t = try await c.exchange(code: "xc_1", binding: "install-1234", prompt: prompt)
+        XCTAssertEqual(t.token, "obs_new", "read from token only")
+        XCTAssertEqual(t.tokenType, "observation")
+        XCTAssertTrue(t.isObservation)
+        XCTAssertEqual(t.windowId, "win_9")
         XCTAssertEqual(t.expiresAt, Date(timeIntervalSince1970: 1_800_000_000))
         let r = try XCTUnwrap(captured.value)
         XCTAssertEqual(r.url?.path, "/v1/address/tokens/exchange")
         XCTAssertNil(r.value(forHTTPHeaderField: "Authorization"))
         XCTAssertEqual(r.value(forHTTPHeaderField: "Idempotency-Key"), AddressModuleClient.exchangeIdempotencyKey("xc_1"))
-        XCTAssertEqual(AddressModuleClient.exchangeIdempotencyKey("xc_1"), AddressModuleClient.exchangeIdempotencyKey("xc_1"))
         XCTAssertFalse(r.url!.absoluteString.contains("xc_1"), "the code goes in the body, never the URL")
-        let body = try JSONSerialization.jsonObject(with: r.httpBody!) as? [String: Any]
-        XCTAssertEqual(body?["code"] as? String, "xc_1")
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: r.httpBody!) as? [String: String])
+        XCTAssertEqual(body, ["code": "xc_1", "binding": "install-1234"])
+    }
+
+    func test_anAddressTokenIsNotTheWindowsToken() async throws {
+        let prompt = AddressPrompt(notificationId: "n", action: nil, windowId: "win_1", claimId: "clm_1", exchangeCode: "xc")
+        let c = client(body: ["token": "adt_1", "token_type": "address", "claim_id": "clm_1", "expires_at": "2027-01-15T08:00:00Z"], captured: LockedBox())
+        let t = try await c.exchange(code: "xc", binding: "install-1234", prompt: prompt)
+        XCTAssertFalse(t.isObservation)
+        XCTAssertNil(t.windowId, "check-ins belong to windows; a claim token has none")
+    }
+
+    func test_bindingIsEightTo128SafeCharacters() {
+        XCTAssertTrue(AddressBinding.isValid(UUID().uuidString.lowercased()))
+        XCTAssertFalse(AddressBinding.isValid("short"))
+        XCTAssertFalse(AddressBinding.isValid(String(repeating: "a", count: 129)))
+        XCTAssertFalse(AddressBinding.isValid("has space here"))
+        let storage = InMemoryAddressSecretStorage()
+        let id = AddressBinding.id(storage: storage)
+        XCTAssertEqual(AddressBinding.id(storage: storage), id, "stable per install, so a repeated exchange gets the same token")
     }
 
     func test_anUsedOrExpiredCodeIsReportedAsSuch() async {
         let c = client(status: 410, body: ["error": "gone", "code": "code_invalid"], captured: LockedBox())
         do {
-            _ = try await c.exchange(code: "x", prompt: AddressPrompt(notificationId: "n", action: nil, windowId: nil, claimId: nil, exchangeCode: "x"))
+            _ = try await c.exchange(code: "x", binding: "install-1234", prompt: AddressPrompt(notificationId: "n", action: nil, windowId: nil, claimId: nil, exchangeCode: "x"))
             XCTFail("expected an error")
         } catch let e as FlowError {
             XCTAssertEqual(e.code, .tokenInvalid)
@@ -166,12 +189,35 @@ final class AddressModuleClientTests: XCTestCase {
         XCTAssertEqual(captured.value?.url?.path, "/v1/address/windows/win_1/consents")
     }
 
-    func test_collectedListDecodes() throws {
-        let items = try XCTUnwrap(AddressCollectedItem.decodeList(["purposes": [
-            ["purpose": "address.claim", "state": "granted", "can_stop": true, "text_version": "v1"],
-            ["purpose": "address.check_in", "state": "not_asked", "can_stop": false],
-        ]]))
-        XCTAssertEqual(items.map(\.canStop), [true, false])
+    func test_outOfRunCheckIn_initSessionAndSubmit() async throws {
+        let captured = LockedBox<URLRequest>()
+        let c = client(body: ["result": "counted", "unit_date": "2027-01-15", "message_key": "check_in.counted"], captured: captured)
+        _ = try? await c.checkInInitSession(token: token)
+        var r = try XCTUnwrap(captured.value)
+        XCTAssertEqual(r.url?.path, "/v1/address/windows/win_1/check-ins/init-session")
+        XCTAssertEqual(r.httpMethod, "POST")
+        XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer obs_secret")
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: r.httpBody!) as? [String: String], ["purpose": "check_in"])
+
+        let inputs = CheckInCapture.buildInputs(sessionId: "sess_1", burstId: "b1", readings: [])
+        let result = try await c.submitCheckIn(token: token, inputs: inputs)
+        XCTAssertEqual(result, CheckInResult(result: "counted", unitDate: "2027-01-15", messageKey: "check_in.counted"))
+        r = try XCTUnwrap(captured.value)
+        XCTAssertEqual(r.url?.path, "/v1/address/windows/win_1/check-ins")
+        XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer obs_secret")
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: r.httpBody!) as? [String: Any])
+        XCTAssertEqual(Set(body.keys), ["burst", "session_id"])
+        XCTAssertEqual((body["burst"] as? [String: Any])?["readings"] as? [String], [], "an empty burst is still sent")
+    }
+
+    func test_outOfRunConsentGoesToTheWindowsConsents() async throws {
+        let captured = LockedBox<URLRequest>()
+        let c = client(status: 204, body: nil, captured: captured)
+        try await c.grant(token: token, purpose: AddressConsent.checkIn)
+        XCTAssertEqual(captured.value?.url?.path, "/v1/address/windows/win_1/consents")
+        let body = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: String]
+        XCTAssertEqual(body?["purpose"], "address.check_in")
+        XCTAssertEqual(body?["action"], "granted")
     }
 }
 
@@ -342,6 +388,7 @@ final class AddressModuleTests: XCTestCase {
         let module = AddressModule()
         let storage = InMemoryAddressSecretStorage()
         module.store = AddressTokenStore(storage: storage)
+        module.bindingId = { "install-1234" }
         let calls = LockedBox<Int>()
         calls.set(0)
         let statusBox = LockedBox<Int>()
@@ -350,7 +397,7 @@ final class AddressModuleTests: XCTestCase {
             AddressModuleClient(baseURL: base) { request in
                 calls.set((calls.value ?? 0) + 1)
                 let status = statusBox.value ?? 200
-                let body: [String: Any] = status == 200 ? ["token": "obs_1", "window_id": "win_9"] : ["error": "gone", "code": "code_invalid"]
+                let body: [String: Any] = status == 200 ? ["token": "obs_1", "token_type": "observation", "window_id": "win_9"] : ["error": "gone", "code": "code_invalid"]
                 return (try JSONSerialization.data(withJSONObject: body), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
             }
         }
@@ -369,6 +416,31 @@ final class AddressModuleTests: XCTestCase {
         module.accept(AddressPrompt(notificationId: "n", action: nil, windowId: nil, claimId: "c", exchangeCode: "used"))
         guard case .failure(let e) = await module.currentToken() else { return XCTFail("expected a failure") }
         XCTAssertEqual(e.serverCode, "code_invalid")
+    }
+
+    func test_aCodeIsIgnoredWhenTheWindowsObservationTokenIsHeld() async {
+        let module = AddressModule()
+        module.store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        module.store.save(AddressToken(token: "obs_held", tokenType: "observation", windowId: "win_1", claimId: nil, expiresAt: nil, firstSeenAt: Date(), apiBaseURL: "https://api.usesense.ai"))
+        let calls = LockedBox<Int>()
+        module.makeClient = { base in AddressModuleClient(baseURL: base) { _ in calls.set(1); throw URLError(.cancelled) } }
+        module.accept(AddressPrompt(notificationId: "n", action: "check_in", windowId: "win_1", claimId: nil, exchangeCode: "xc"))
+        XCTAssertNil(module.exchange)
+        guard case .success(let t) = await module.currentToken() else { return XCTFail("the held token serves") }
+        XCTAssertEqual(t.token, "obs_held")
+        XCTAssertNil(calls.value)
+        // Another window's code is exchanged.
+        module.accept(AddressPrompt(notificationId: "n", action: "check_in", windowId: "win_2", claimId: nil, exchangeCode: "xc"))
+        XCTAssertNotNil(module.exchange)
+    }
+
+    func test_anAddressTokenNeverReplacesTheWindowsObservationToken() {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(AddressToken(token: "obs_held", tokenType: "observation", windowId: "win_1", claimId: nil, expiresAt: nil, firstSeenAt: Date(), apiBaseURL: "x"))
+        store.save(AddressToken(token: "adt_1", tokenType: "address", windowId: nil, claimId: "clm_1", expiresAt: nil, firstSeenAt: Date(), apiBaseURL: "x"))
+        XCTAssertEqual(store.load()?.token, "obs_held")
+        store.save(AddressToken(token: "obs_2", tokenType: "observation", windowId: "win_2", claimId: nil, expiresAt: nil, firstSeenAt: Date(), apiBaseURL: "x"))
+        XCTAssertEqual(store.load()?.token, "obs_2", "a newer window's token replaces it")
     }
 
     func test_aLinkWithoutACodeCallsNothing() async {

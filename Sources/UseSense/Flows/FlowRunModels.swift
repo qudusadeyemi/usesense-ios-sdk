@@ -391,6 +391,9 @@ public struct FlowRunView {
     public let environment: String
     public let pendingAction: PendingAction?
     public let branding: Branding?
+    /// A check-in's result, at the top level of the advance response
+    /// (`check_in: {result, unit_date?, message_key}`).
+    var checkIn: CheckInResult? = nil
 
     /// The dashboard branding layer for the run. Every field is optional: a
     /// value the operator never configured is nil, never a built-in default
@@ -435,7 +438,9 @@ public struct FlowRunView {
                 copy: b.copy
             )
         }
-        return FlowRunView(id: id, state: state, outcome: outcome, cursorStepId: cursor, environment: environment, pendingAction: action, branding: branding)
+        var view = FlowRunView(id: id, state: state, outcome: outcome, cursorStepId: cursor, environment: environment, pendingAction: action, branding: branding)
+        view.checkIn = CheckInResult.decode(root["check_in"])
+        return view
     }
 }
 

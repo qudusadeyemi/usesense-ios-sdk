@@ -101,6 +101,17 @@ final class AddressModule {
     var center: AddressNotificationCenter = SystemAddressNotificationCenter()
     var makeClient: (URL) -> AddressModuleClient = { AddressModuleClient(baseURL: $0) }
     var now: () -> Date = Date.init
+    /// The exchange's `binding` (contract): this install's id.
+    #if canImport(Security)
+    var bindingId: () -> String = { AddressBinding.id() }
+    #else
+    var bindingId: () -> String = { UUID().uuidString.lowercased() }
+    #endif
+    /// Whether this host can take a check-in (location and camera purpose
+    /// strings, a front camera): the same test as `check_in_v1`.
+    var canCheckIn: () -> Bool = {
+        FlowRunnerCapability.declared(host: FlowRunnerCapability.currentHost).contains(FlowRunnerCapability.checkInV1)
+    }
 
     /// The last prompt handled, and its exchange while it runs.
     private(set) var pendingPrompt: AddressPrompt?
@@ -115,12 +126,16 @@ final class AddressModule {
     func accept(_ prompt: AddressPrompt) {
         pendingPrompt = prompt
         guard let code = prompt.exchangeCode else { return }
+        // The contract: a native SDK that already holds the window's
+        // observation token ignores the code.
+        if let held = store.load(), held.isObservation, held.windowId != nil, held.windowId == prompt.windowId { return }
         let client = makeClient(apiBaseURL)
         let store = self.store
         let now = self.now()
+        let binding = bindingId()
         exchange = Task { @MainActor in
             do {
-                let token = try await client.exchange(code: code, prompt: prompt, now: now)
+                let token = try await client.exchange(code: code, binding: binding, prompt: prompt, now: now)
                 return .success(store.save(token))
             } catch let e as FlowError {
                 return .failure(e)
@@ -150,9 +165,122 @@ final class AddressModule {
         model.close = { [weak host] in
             host?.dismiss(animated: true) { completion?() }
         }
+        model.startCheckIn = { [weak self, weak host, weak model] in
+            guard let self, let host, let model else { return }
+            self.presentCheckIn(over: host, model: model)
+        }
         FlowsRunnerViewController.topPresenter(from: presenter).present(host, animated: true)
         pendingPrompt = nil
         Task { await model.load() }
+    }
+
+    // MARK: Check-in out of a run (contract)
+
+    private var checkInCollector: LocationBurstCollector?
+
+    /// Our explanation (PR-3), the consent, the burst, the face session from
+    /// the window's init-session route, the face capture, then the check-in.
+    /// The result is the server's words (SDK-34).
+    func presentCheckIn(over host: UIViewController, model: AddressProgressModel) {
+        let explanation = UIHostingController(rootView: CaptureExplanationView(
+            title: "Check in at your address",
+            message: "This takes about 10 seconds: a quick location reading, then a selfie.",
+            bullets: [
+                "We take a short location reading while you are at the address.",
+                "Then a selfie, to confirm it is you.",
+                "We tell you the result straight away.",
+            ],
+            primaryTitle: "Start check-in",
+            secondaryTitle: "Not now",
+            brandColor: USColors.primary,
+            branding: nil,
+            onPrimary: { [weak self, weak host, weak model] in
+                guard let self, let host, let model else { return }
+                host.dismiss(animated: false) { self.runCheckIn(over: host, model: model) }
+            },
+            onSecondary: { [weak host] in host?.dismiss(animated: true) }
+        ))
+        explanation.modalPresentationStyle = .fullScreen
+        host.present(explanation, animated: true)
+    }
+
+    private func runCheckIn(over host: UIViewController, model: AddressProgressModel) {
+        Task { @MainActor in
+            guard case .success(let token) = await currentToken() else {
+                model.checkInFinished(message: "We couldn't start the check-in. Open the latest message about your address check.")
+                return
+            }
+            let client = self.client(for: token)
+            Task { try? await client.grant(token: token, purpose: AddressConsent.checkIn) }
+            let burstId = CheckInCapture.newBurstId()
+            checkInCollector?.cancel()
+            let collector = LocationBurstCollector()
+            checkInCollector = collector
+            collector.start(timeoutMs: CheckInCapture.maxBurstMs, accuracyTargetM: nil)
+            model.setCheckInBusy(true)
+            // The location prompt, if any, is answered before the camera opens.
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline, !collector.finished,
+                  collector.lastUpdate == nil || collector.lastUpdate?.state == .awaitingPermission {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            let started: (session: CreateSessionResponse, environment: String?)
+            do {
+                started = try await client.checkInInitSession(token: token)
+            } catch {
+                collector.cancel()
+                model.checkInFinished(message: "We couldn't start the check-in. Check your connection and try again.")
+                return
+            }
+            let capture = Self.captureViewController(
+                session: started.session, apiBaseURL: client.baseURL, environment: started.environment
+            ) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let decision):
+                    Task { @MainActor in
+                        let readings = await collector.settle(timeoutNs: UInt64(CheckInCapture.maxBurstMs) * 1_000_000)
+                        collector.cancel()
+                        self.checkInCollector = nil
+                        let inputs = CheckInCapture.buildInputs(sessionId: decision.sessionId, burstId: burstId, readings: readings)
+                        do {
+                            let answer = try await client.submitCheckIn(token: token, inputs: inputs)
+                            model.checkInFinished(message: answer.message)
+                            await model.load()
+                        } catch {
+                            model.checkInFinished(message: "Your check-in did not go through. Check your connection and try again.")
+                        }
+                    }
+                case .failure:
+                    collector.cancel()
+                    self.checkInCollector = nil
+                    model.checkInFinished(message: "The check-in was not finished. You can try again.")
+                }
+            }
+            host.present(capture, animated: true)
+        }
+    }
+
+    /// The existing face capture against a session the caller minted, as
+    /// the Flows runner builds it (no result screen of its own).
+    static func captureViewController(
+        session response: CreateSessionResponse,
+        apiBaseURL: URL,
+        environment: String?,
+        completion: @escaping (Result<RedactedDecisionObject, UseSenseError>) -> Void
+    ) -> UIViewController {
+        let config = UseSenseConfig(
+            apiEndpoint: apiBaseURL.appendingPathComponent("v1").absoluteString,
+            apiKey: "flow_runner",
+            environment: environment == "sandbox" ? .sandbox : .production,
+            options: SDKOptions(showsResultScreen: false)
+        )
+        let session = UseSenseSession(config: config, sessionType: .enrollment)
+        session.injectHostedSessionData(response)
+        let vc = UseSenseViewController(session: session, onComplete: completion)
+        vc.dismissesBeforeCallback = true
+        vc.modalPresentationStyle = .fullScreen
+        return vc
     }
 
     func stop() async -> Result<Void, FlowError> {
@@ -191,10 +319,30 @@ final class AddressProgressModel: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var message: String?
     @Published private(set) var reminders: Reminders = .unknown
-    @Published private(set) var collected: [AddressCollectedItem]?
     @Published var showsCollected = false
     @Published private(set) var stopped = false
+    /// The server's words for the last check-in from this screen.
+    @Published private(set) var checkInMessage: String?
+    @Published private(set) var checkInBusy = false
     var close: () -> Void = {}
+    var startCheckIn: () -> Void = {}
+
+    /// A check-in is offered when the server says one is open now and this
+    /// host can take one.
+    var offersCheckIn: Bool {
+        // A claim prompt (address token) never opens a check-in.
+        guard token?.isObservation == true else { return false }
+        guard let p = progress, !p.isEnded, p.nextAction.kind == "check_in", p.nextAction.availableNow else { return false }
+        return module.canCheckIn()
+    }
+
+    func setCheckInBusy(_ busy: Bool) { checkInBusy = busy }
+
+    func checkInFinished(message: String) {
+        checkInBusy = false
+        checkInMessage = message
+        announce(message)
+    }
 
     private let module: AddressModule
     private var token: AddressToken?
@@ -270,24 +418,21 @@ final class AddressProgressModel: ObservableObject {
 
     // MARK: What's collected (PR-4)
 
-    func loadCollected() async {
-        showsCollected = true
-        guard let token else { collected = []; return }
-        do {
-            collected = try await module.client(for: token).collected(token: token)
-        } catch {
-            // The list could not be read: the screen still offers the stops
-            // this phone can act on.
-            collected = []
-        }
-    }
+    /// The contract has no "what's collected" read for a window yet, so this
+    /// is the fixed list of what this SDK can collect for a window. Each
+    /// purpose can be stopped on its own (PR-2) through the window's
+    /// consents route.
+    static let collectedPurposes: [AddressConsent.Purpose] = [AddressConsent.claim, AddressConsent.checkIn, AddressConsent.doorCapture]
+    @Published private(set) var withdrawn: Set<String> = []
 
-    func withdraw(_ item: AddressCollectedItem) async {
-        guard let token else { return }
+    func showCollected() { showsCollected = true }
+
+    func withdraw(_ purpose: AddressConsent.Purpose) async {
+        guard let token, token.windowId != nil else { return }
         do {
-            try await module.client(for: token).withdraw(token: token, purpose: item.purpose, textVersion: item.textVersion)
-            announce("\(AddressProgressCopy.purposeTitle(item.purpose)) stopped.")
-            await loadCollected()
+            try await module.client(for: token).withdraw(token: token, purpose: purpose.key, textVersion: purpose.textVersion)
+            withdrawn.insert(purpose.key)
+            announce("\(AddressProgressCopy.purposeTitle(purpose.key)) stopped.")
         } catch {
             announce("That did not go through. Try again.")
         }
@@ -334,7 +479,7 @@ struct AddressProgressScreen: View {
                     if model.progress != nil { reminders }
                     if model.showsCollected { collected }
                     else if model.progress != nil {
-                        USButton("What's collected and how to stop", variant: .ghost, size: .default) { Task { await model.loadCollected() } }
+                        USButton("What's collected and how to stop", variant: .ghost, size: .default) { model.showCollected() }
                     }
                 }
                 .padding(.top, 8)
@@ -378,7 +523,15 @@ struct AddressProgressScreen: View {
                 }
             }
             if let next = AddressProgressCopy.nextAction(p.nextAction, profile: p.profile) {
-                card { Text(next).font(.usBody(15)).foregroundColor(USColors.foreground) }
+                card {
+                    Text(next).font(.usBody(15)).foregroundColor(USColors.foreground)
+                    if model.offersCheckIn {
+                        USButton("Check in now", variant: .primary, size: .small, fullWidth: false, isLoading: model.checkInBusy) { model.startCheckIn() }
+                    }
+                }
+            }
+            if let message = model.checkInMessage {
+                card { Text(message).font(.usBody(15)).foregroundColor(USColors.foreground) }
             }
         }
     }
@@ -418,21 +571,22 @@ struct AddressProgressScreen: View {
         card {
             Text("What's collected and how to stop").font(.usBody(15, .semibold)).foregroundColor(USColors.foreground)
                 .accessibilityAddTraits(.isHeader)
-            if let items = model.collected {
-                ForEach(items, id: \.purpose) { item in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(AddressProgressCopy.purposeTitle(item.purpose)).font(.usBody(14)).foregroundColor(USColors.foreground)
-                            Text(AddressProgressCopy.purposeState(item.state)).font(.usBody(12)).foregroundColor(USColors.mutedForeground)
-                        }
-                        Spacer()
-                        if item.canStop {
-                            Button("Stop") { Task { await model.withdraw(item) } }
-                                .accessibilityLabel("Stop \(AddressProgressCopy.purposeTitle(item.purpose))")
+            ForEach(AddressProgressModel.collectedPurposes, id: \.key) { purpose in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(AddressProgressCopy.purposeTitle(purpose.key)).font(.usBody(14)).foregroundColor(USColors.foreground)
+                        if model.withdrawn.contains(purpose.key) {
+                            Text("Stopped").font(.usBody(12)).foregroundColor(USColors.mutedForeground)
                         }
                     }
-                    .accessibilityElement(children: .contain)
+                    Spacer()
+                    if !model.withdrawn.contains(purpose.key) {
+                        Button("Stop") { Task { await model.withdraw(purpose) } }
+                            .accessibilityLabel("Stop \(AddressProgressCopy.purposeTitle(purpose.key))")
+                    }
                 }
+                .accessibilityElement(children: .contain)
+            }
                 Text("On this phone: reminders only. Nothing is collected in the background.")
                     .font(.usBody(13)).foregroundColor(USColors.mutedForeground)
                 if model.reminders == .on {
@@ -443,9 +597,6 @@ struct AddressProgressScreen: View {
                 } else {
                     USButton("Stop my address check", variant: .ghost, size: .small, fullWidth: false) { confirmStop = true }
                 }
-            } else {
-                ProgressView()
-            }
         }
     }
 }

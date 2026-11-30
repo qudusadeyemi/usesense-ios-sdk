@@ -13,14 +13,24 @@ final class CheckInCaptureTests: XCTestCase {
         LocationReading(latitude: lat, longitude: lng, accuracyM: acc, timestamp: now.addingTimeInterval(-ago), simulated: simulated)
     }
 
-    func test_decodesTheCheckInAction_andHoldsTheBurstToTwentySeconds() throws {
-        let action = try PendingAction.decode(["kind": "capture", "capture": "check_in", "toolId": "residency_digital", "locationMaxWaitMs": 45_000, "locationAccuracyTargetM": 25])
-        XCTAssertEqual(action, .captureCheckIn(spec: CheckInCaptureSpec(toolId: "residency_digital", accuracyTargetM: 25, maxWaitMs: 20_000)))
-        XCTAssertEqual(CheckInCaptureSpec.decode([:]).maxWaitMs, 20_000)
-        XCTAssertEqual(CheckInCaptureSpec(maxWaitMs: 0).maxWaitMs, 1_000)
+    func test_decodesTheContractsCheckInAction() throws {
+        let action = try PendingAction.decode([
+            "kind": "capture", "capture": "check_in", "toolId": "residency_digital", "window_id": "win_1",
+            "checkInConfig": ["slot": ["opens_at": "2027-01-15T18:00:00Z", "closes_at": "2027-01-15T21:00:00Z"],
+                              "unannounced": true, "expires_at": "2027-01-15T20:00:00.000Z"],
+        ])
+        guard case .captureCheckIn(let spec) = action else { return XCTFail("\(action)") }
+        XCTAssertEqual(spec.toolId, "residency_digital")
+        XCTAssertEqual(spec.windowId, "win_1")
+        XCTAssertEqual(spec.slotOpensAt, Date(timeIntervalSince1970: 1_800_036_000))
+        XCTAssertEqual(spec.slotClosesAt, Date(timeIntervalSince1970: 1_800_046_800))
+        XCTAssertTrue(spec.unannounced)
+        XCTAssertEqual(spec.expiresAt, Date(timeIntervalSince1970: 1_800_043_200))
+        XCTAssertEqual(spec.maxWaitMs, 20_000, "a burst is up to 20 s")
+        XCTAssertEqual(CheckInCaptureSpec.decode([:]), CheckInCaptureSpec())
     }
 
-    func test_payloadIsTheBurstAndTheFaceSession_andNothingElse() throws {
+    func test_advanceInputsAreExactlyBurstAndSessionId() throws {
         let inputs = CheckInCapture.buildInputs(
             sessionId: "sess_1", burstId: "b1",
             readings: [reading(6.6401, 3.3712, ago: 3), reading(6.6402, 3.3713, acc: 8, ago: 1)],
@@ -29,43 +39,90 @@ final class CheckInCaptureTests: XCTestCase {
         XCTAssertEqual(Set(inputs.keys), ["session_id", "burst"], "the client never sends a result (SDK-34)")
         XCTAssertEqual(inputs["session_id"] as? String, "sess_1")
         let burst = try XCTUnwrap(inputs["burst"] as? [String: Any])
+        XCTAssertEqual(Set(burst.keys), ["burst_id", "readings"])
         XCTAssertEqual(burst["burst_id"] as? String, "b1")
         let readings = try XCTUnwrap(burst["readings"] as? [[String: Any]])
         XCTAssertEqual(readings.count, 2)
-        XCTAssertEqual(Set(readings[0].keys), ["lat", "lng", "accuracy_m", "captured_at", "mock"])
+        XCTAssertEqual(Set(readings[0].keys), ["lat", "lng", "accuracy_m", "captured_at"], "no mock key unless iOS said simulated; never attested")
         XCTAssertEqual(readings[0]["lat"] as? Double, 6.6401, "oldest first")
         XCTAssertEqual(readings[1]["accuracy_m"] as? Double, 8)
-        XCTAssertEqual(readings[0]["mock"] as? Bool, false)
-        XCTAssertNotNil(ISO8601DateFormatter.withFractions.date(from: readings[0]["captured_at"] as! String))
+        let at = try XCTUnwrap(readings[0]["captured_at"] as? String)
+        XCTAssertTrue(at.hasSuffix("Z"), "UTC")
+        XCTAssertEqual(ISO8601DateFormatter.withFractions.date(from: at), now.addingTimeInterval(-3))
     }
 
-    func test_aSimulatedReadingIsSentMarked_notDropped() throws {
+    func test_aSimulatedReadingIsSentAsMockTrue_notDropped() throws {
         // SDK-34: the server decides what a mocked reading means.
         let burst = CheckInCapture.burst(id: "b", readings: [reading(6.64, 3.37, simulated: true)], now: now)
         let readings = try XCTUnwrap(burst["readings"] as? [[String: Any]])
         XCTAssertEqual(readings.first?["mock"] as? Bool, true)
     }
 
-    func test_oldAndUnusableReadingsAreDroppedOnTheDevice() throws {
+    func test_unknownAccuracyIsNull_andDoesNotDropTheReading() throws {
+        let burst = CheckInCapture.burst(id: "b", readings: [reading(6.64, 3.37, acc: -1), reading(6.64, 3.37, acc: .nan)], now: now)
+        let readings = try XCTUnwrap(burst["readings"] as? [[String: Any]])
+        XCTAssertEqual(readings.count, 2)
+        XCTAssertTrue(readings.allSatisfy { $0["accuracy_m"] is NSNull })
+        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: burst), "null serialises")
+    }
+
+    func test_theContractsDropsHappenOnTheDevice() throws {
         let burst = CheckInCapture.burst(id: "b", readings: [
-            reading(6.64, 3.37, ago: 61),          // SDK-13: older than 60 s
-            reading(0, 0),                          // null island
-            reading(6.64, 3.37, acc: -1),           // invalid accuracy
-            reading(6.64, 3.37, ago: 59),
+            reading(6.64, 3.37, ago: 61),           // more than 60 s before the burst ended
+            reading(0.00005, -0.00009),             // within 0.0001 degrees of 0,0
+            reading(.infinity, 3.37),               // non-finite
+            reading(91, 3.37),                      // out of range
+            reading(6.64, 181),                     // out of range
+            reading(0.0002, 0),                     // near the equator, not null island: kept
+            reading(6.64, 3.37, ago: 60),           // exactly 60 s: kept
         ], now: now)
-        XCTAssertEqual((burst["readings"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((burst["readings"] as? [[String: Any]])?.count, 2)
     }
 
-    func test_noReadingsStillSubmits() throws {
-        // A denied permission is a check-in the server answers, never a block.
-        let inputs = CheckInCapture.buildInputs(sessionId: "s", burstId: "b", readings: [], now: now)
-        XCTAssertEqual(((inputs["burst"] as? [String: Any])?["readings"] as? [Any])?.count, 0)
+    func test_aBurstWithNoUsableReadingIsSentEmpty_neverOmitted() throws {
+        let inputs = CheckInCapture.buildInputs(sessionId: "s", burstId: "b", readings: [reading(0, 0)], now: now)
+        let burst = try XCTUnwrap(inputs["burst"] as? [String: Any])
+        XCTAssertEqual(burst["burst_id"] as? String, "b")
+        XCTAssertEqual((burst["readings"] as? [Any])?.count, 0)
     }
 
-    func test_burstIdsAreFreshAndWithinTheServersLimit() {
+    func test_theResultIsReadFromCheckInAtTheTopLevel() throws {
+        let view = try FlowRunView.decode([
+            "flowRun": ["id": "fr_1", "state": "in_progress", "environment": "production", "pendingAction": NSNull()],
+            "check_in": ["result": "counted", "unit_date": "2027-01-15", "message_key": "check_in.counted"],
+        ])
+        XCTAssertEqual(view.checkIn, CheckInResult(result: "counted", unitDate: "2027-01-15", messageKey: "check_in.counted"))
+        XCTAssertEqual(view.checkIn?.message, "Check-in counted. Thank you.")
+        let plain = try FlowRunView.decode(["flowRun": ["id": "fr_1", "state": "in_progress", "environment": "production"]])
+        XCTAssertNil(plain.checkIn)
+        XCTAssertNotNil(CheckInResult.decode(["result": "not_at_place", "message_key": "check_in.not_at_place"])?.message)
+        XCTAssertEqual(CheckInResult.decode(["result": "x"])?.messageKey, "check_in.x")
+    }
+
+    func test_theFaceInitSessionSaysCheckIn_andTheFaceStepSaysNothing() async throws {
+        let captured = LockedBox<URLRequest>()
+        let body: [String: Any] = [
+            "session_id": "s", "session_token": "t", "nonce": "n",
+            "policy": [:], "upload": [:],
+        ]
+        let client = FlowsClient(flowRunId: "fr_1", sdkToken: "tok", apiBaseURL: URL(string: "https://api.usesense.ai")!) { request in
+            captured.set(request)
+            return (try JSONSerialization.data(withJSONObject: body), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        _ = try? await client.initSession(toolId: "residency_digital", deviceBinding: nil, purpose: CheckInCapture.purpose)
+        var sent = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: Any]
+        XCTAssertEqual(sent?["purpose"] as? String, "check_in")
+        _ = try? await client.initSession(toolId: "face", deviceBinding: nil)
+        sent = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: Any]
+        XCTAssertNil(sent?["purpose"])
+    }
+
+    func test_burstIdsAreFreshUuidV4s() {
         let a = CheckInCapture.newBurstId()
         XCTAssertNotEqual(a, CheckInCapture.newBurstId())
-        XCTAssertLessThanOrEqual(a.count, 64)
+        let uuid = try? XCTUnwrap(UUID(uuidString: a))
+        XCTAssertNotNil(uuid)
+        XCTAssertEqual(Array(a)[14], "4", "version 4")
     }
 }
 
@@ -139,8 +196,10 @@ final class LocationBurstCollectorTests: XCTestCase {
 /// The `door` photo kind (door_photo_v1, 9.6).
 final class DoorPhotoCaptureTests: XCTestCase {
     func test_decodesTheDoorAction_andHoldsItToOneToThreePhotos() throws {
-        let action = try PendingAction.decode(["kind": "capture", "capture": "door", "toolId": "residency_digital", "maxPhotos": 9])
-        XCTAssertEqual(action, .captureDoorPhoto(spec: DoorPhotoCaptureSpec(toolId: "residency_digital", minPhotos: 1, maxPhotos: 3)))
+        let action = try PendingAction.decode(["kind": "capture", "capture": "door", "toolId": "residency_digital", "min_photos": 2, "max_photos": 9])
+        XCTAssertEqual(action, .captureDoorPhoto(spec: DoorPhotoCaptureSpec(toolId: "residency_digital", minPhotos: 2, maxPhotos: 3)))
+        let contract = try PendingAction.decode(["kind": "capture", "capture": "door", "toolId": "address_capture", "min_photos": 1, "max_photos": 3])
+        XCTAssertEqual(contract, .captureDoorPhoto(spec: DoorPhotoCaptureSpec(toolId: "address_capture", minPhotos: 1, maxPhotos: 3)))
         XCTAssertEqual(DoorPhotoCaptureSpec(minPhotos: 0, maxPhotos: 0), DoorPhotoCaptureSpec(minPhotos: 1, maxPhotos: 1))
         XCTAssertEqual(DoorPhotoCaptureSpec(minPhotos: 5, maxPhotos: 2).minPhotos, 2)
     }
@@ -194,18 +253,46 @@ final class DoorPhotoCaptureTests: XCTestCase {
         XCTAssertEqual(DoorPhotoCapture.shutterTime(metadata: off, fallback: fallback), fallback)
     }
 
-    func test_payloadCarriesEachPhotoWithItsBurst() throws {
+    func test_advanceInputsAreExactlyTheContracts() throws {
         let t = Date(timeIntervalSince1970: 1_800_000_000)
         let inputs = DoorPhotoCapture.buildInputs([
             DoorPhotoCapture.Photo(documentId: "doc_1", capturedAt: t, burstId: "b1",
                                    readings: [LocationReading(latitude: 6.64, longitude: 3.37, accuracyM: 9, timestamp: t, simulated: false)]),
             DoorPhotoCapture.Photo(documentId: "doc_2", capturedAt: t, burstId: "b2", readings: []),
-        ], now: t)
-        XCTAssertEqual(inputs["capability"] as? String, "photo", "DR-5: no AR module, so photo")
+        ], cameraError: .denied, now: t)
+        XCTAssertEqual(Set(inputs.keys), ["capability", "photos"], "camera_error only when there are no photos")
+        XCTAssertEqual(inputs["capability"] as? String, "photo")
         let photos = try XCTUnwrap(inputs["photos"] as? [[String: Any]])
+        XCTAssertEqual(Set(photos[0].keys), ["document_id", "captured_at", "burst"])
         XCTAssertEqual(photos.map { $0["document_id"] as? String }, ["doc_1", "doc_2"])
+        XCTAssertEqual(photos[0]["captured_at"] as? String, "2027-01-15T08:00:00.000Z")
         XCTAssertEqual(((photos[0]["burst"] as? [String: Any])?["readings"] as? [Any])?.count, 1)
-        XCTAssertEqual(((photos[1]["burst"] as? [String: Any])?["readings"] as? [Any])?.count, 0, "a photo without a fix still goes up")
+        XCTAssertEqual((photos[1]["burst"] as? [String: Any])?["burst_id"] as? String, "b2", "an empty burst is still sent")
+        XCTAssertEqual(((photos[1]["burst"] as? [String: Any])?["readings"] as? [Any])?.count, 0)
+    }
+
+    func test_noPhotoPossible_sendsCameraErrorWithEmptyPhotos() throws {
+        for error in [DoorPhotoCapture.CameraError.denied, .unavailable] {
+            let inputs = DoorPhotoCapture.buildInputs([], cameraError: error)
+            XCTAssertEqual(Set(inputs.keys), ["capability", "photos", "camera_error"])
+            XCTAssertEqual(inputs["camera_error"] as? String, error.rawValue)
+            XCTAssertEqual((inputs["photos"] as? [Any])?.count, 0)
+        }
+        XCTAssertEqual(DoorPhotoCapture.CameraError.denied.rawValue, "denied")
+        XCTAssertEqual(DoorPhotoCapture.CameraError.unavailable.rawValue, "unavailable")
+    }
+
+    func test_cameraErrorFromTheDevice() {
+        XCTAssertEqual(DoorPhotoCapture.cameraError(sourceAvailable: false, authorization: .authorized), .unavailable)
+        XCTAssertEqual(DoorPhotoCapture.cameraError(sourceAvailable: true, authorization: .denied), .denied)
+        XCTAssertEqual(DoorPhotoCapture.cameraError(sourceAvailable: true, authorization: .restricted), .denied)
+        XCTAssertNil(DoorPhotoCapture.cameraError(sourceAvailable: true, authorization: .notDetermined), "the prompt comes after our screen")
+        XCTAssertNil(DoorPhotoCapture.cameraError(sourceAvailable: true, authorization: .authorized))
+    }
+
+    func test_eachPhotoHasItsOwnBurstOfUpToTenSeconds() {
+        XCTAssertEqual(DoorPhotoCapture.photoBurstMs, 10_000)
+        XCTAssertEqual(DoorPhotoCapture.documentType, "frontage")
     }
 
     func test_theCameraShowsTheAccuracyAndNeverBlames() {
@@ -225,5 +312,17 @@ final class DoorPhotoCaptureTests: XCTestCase {
         XCTAssertFalse(model.canTakeMore)
         model.uploading = true
         XCTAssertFalse(model.canContinue, "not while a photo is still uploading")
+    }
+
+    @MainActor
+    func test_withNoCamera_theIntroOffersToContinueWithoutPhotos() {
+        let model = DoorPhotoModel(spec: DoorPhotoCaptureSpec())
+        model.announce = { _ in }
+        XCTAssertFalse(model.offersContinueWithoutPhotos)
+        model.cameraError = .denied
+        XCTAssertTrue(model.offersContinueWithoutPhotos)
+        XCTAssertTrue(model.canContinue)
+        model.add(.init(thumbnail: UIImage(), photo: DoorPhotoCapture.Photo(documentId: "d", capturedAt: Date(), burstId: "b", readings: [])))
+        XCTAssertFalse(model.offersContinueWithoutPhotos, "a photo was taken after all")
     }
 }

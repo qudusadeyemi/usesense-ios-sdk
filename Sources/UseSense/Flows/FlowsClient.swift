@@ -193,13 +193,23 @@ public final class FlowsClient: @unchecked Sendable {
     /// Start a face capture. `deviceBinding` (see `DeviceBinding`) lets the
     /// server reuse a Device Trust check from earlier in the run only when it
     /// came from this device.
-    func initSession(toolId: String?, deviceBinding: [String: Any]?) async throws -> CreateSessionResponse {
+    func initSession(toolId: String?, deviceBinding: [String: Any]?, purpose: String? = nil) async throws -> CreateSessionResponse {
         var body: [String: Any] = toolId.map { ["toolId": $0] } ?? [:]
         // What this SDK can do, e.g. run a server step-up round.
         body["capabilities"] = StepUpCapability.all
         if let deviceBinding { body["device_binding"] = deviceBinding }
+        // The check-in's face session says what it is for (contract: purpose
+        // "check_in"). The face step sends none, as before.
+        if let purpose { body["purpose"] = purpose }
         let request = try makeRequest(method: "POST", suffix: "/init-session", body: body)
-        guard var json = try await send(request) as? [String: Any] else {
+        return try Self.decodeInitSession(try await send(request))
+    }
+
+    /// An init-session response as a `CreateSessionResponse`, with a
+    /// synthetic 15-minute expiry when the server sends none. Shared with the
+    /// out-of-run check-in, whose init-session has the same shape.
+    static func decodeInitSession(_ any: Any?) throws -> CreateSessionResponse {
+        guard var json = any as? [String: Any] else {
             throw FlowError(code: .unknown, message: "Malformed init-session response")
         }
         if json["expires_at"] == nil {

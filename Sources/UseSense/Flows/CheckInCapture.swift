@@ -8,80 +8,164 @@
 //  place (SDK-34): it sends the readings as the device reported them,
 //  simulated ones marked `mock`, and the server answers.
 //
-//  The burst shape is the server's `CheckInBurst` (residency/types.ts):
-//  `{burst_id, readings: [{lat, lng, accuracy_m, captured_at, mock}]}`. The
-//  route that takes it in a foreground run does not exist on the server yet
-//  (only the residency engine's `submitCheckIn`), so the step submits
-//  through the run's own advance call. See the report for the gap.
+//  Wire shapes follow haa-phase1-contract.md (the canonical contract for
+//  the server and every SDK): the burst `{burst_id, readings: [{lat, lng,
+//  accuracy_m, captured_at, mock?}]}`, the in-run advance `{burst,
+//  session_id}` and the out-of-run routes under
+//  /v1/address/windows/:id/check-ins.
 //
 
 import Foundation
 
-/// Everything a `check_in` capture step asks for. Every field is optional on
-/// the wire and decoding never throws.
+/// Everything a `check_in` capture step asks for (haa-phase1-contract.md:
+/// `{kind: "capture", capture: "check_in", toolId, window_id, checkInConfig?}`).
+/// Every field is optional on the wire and decoding never throws.
 public struct CheckInCaptureSpec: Sendable, Equatable {
     public let toolId: String?
-    /// Advisory: the burst ends early once a reading is this good.
-    public let accuracyTargetM: Double?
-    /// The burst's wait budget, held to 1 to 20 seconds (8.4: a burst is at
-    /// most 20 seconds).
+    /// The residency window the check-in counts for.
+    public let windowId: String?
+    /// The check-in slot, when the server names one.
+    public let slotOpensAt: Date?
+    public let slotClosesAt: Date?
+    /// An unannounced check-in (RE-24).
+    public let unannounced: Bool
+    /// When the prompt stops being valid.
+    public let expiresAt: Date?
+    /// The burst's wait budget: 20 seconds (8.4: a burst is at most 20 seconds).
     public let maxWaitMs: Int
 
-    public init(toolId: String? = nil, accuracyTargetM: Double? = nil, maxWaitMs: Int = CheckInCapture.maxBurstMs) {
+    public init(
+        toolId: String? = nil,
+        windowId: String? = nil,
+        slotOpensAt: Date? = nil,
+        slotClosesAt: Date? = nil,
+        unannounced: Bool = false,
+        expiresAt: Date? = nil,
+        maxWaitMs: Int = CheckInCapture.maxBurstMs
+    ) {
         self.toolId = toolId
-        self.accuracyTargetM = accuracyTargetM
+        self.windowId = windowId
+        self.slotOpensAt = slotOpensAt
+        self.slotClosesAt = slotClosesAt
+        self.unannounced = unannounced
+        self.expiresAt = expiresAt
         self.maxWaitMs = min(max(maxWaitMs, 1_000), CheckInCapture.maxBurstMs)
     }
 
     static func decode(_ raw: [String: Any]) -> CheckInCaptureSpec {
-        CheckInCaptureSpec(
+        let cfg = raw["checkInConfig"] as? [String: Any] ?? [:]
+        let slot = cfg["slot"] as? [String: Any] ?? [:]
+        return CheckInCaptureSpec(
             toolId: raw["toolId"] as? String,
-            accuracyTargetM: (raw["locationAccuracyTargetM"] as? NSNumber)?.doubleValue,
-            maxWaitMs: (raw["locationMaxWaitMs"] as? NSNumber)?.intValue ?? CheckInCapture.maxBurstMs
+            windowId: raw["window_id"] as? String,
+            slotOpensAt: CheckInCapture.date(slot["opens_at"]),
+            slotClosesAt: CheckInCapture.date(slot["closes_at"]),
+            unannounced: (cfg["unannounced"] as? Bool) ?? false,
+            expiresAt: CheckInCapture.date(cfg["expires_at"])
         )
+    }
+}
+
+/// What the server answers a check-in with: `check_in` at the top level of
+/// the advance response in a run, or the whole body of
+/// `POST /v1/address/windows/:id/check-ins` out of a run.
+struct CheckInResult: Equatable {
+    let result: String
+    let unitDate: String?
+    let messageKey: String
+
+    static func decode(_ raw: Any?) -> CheckInResult? {
+        guard let r = raw as? [String: Any], let result = r["result"] as? String else { return nil }
+        return CheckInResult(
+            result: result,
+            unitDate: r["unit_date"] as? String,
+            messageKey: (r["message_key"] as? String) ?? "check_in.\(result)"
+        )
+    }
+
+    /// The words for the server's message key. The client never decides
+    /// whether the check-in was at the place (SDK-34): it says what the
+    /// server said.
+    var message: String {
+        switch messageKey {
+        case "check_in.counted": return "Check-in counted. Thank you."
+        case "check_in.recorded": return "Check-in recorded. Thank you."
+        case "check_in.already_counted": return "You've already checked in for this day. Thank you."
+        case "check_in.pending": return "We've received your check-in and are still checking it."
+        case "check_in.face_failed": return "We couldn't confirm it was you. You can try again."
+        case "check_in.not_at_place": return "This check-in didn't look like it was at the address. You can try again when you're there."
+        case "check_in.no_location": return "We couldn't get your location for this check-in. Turn on location and try again at the address."
+        case "check_in.location_too_coarse": return "Your location wasn't precise enough. Turn on precise location and try again."
+        case "check_in.outside_region": return "This check-in was outside the area of your address. You can try again when you're there."
+        case "check_in.out_of_slot": return "This check-in was outside the check-in time, so it doesn't count for today."
+        default: return "We've received your check-in."
+        }
     }
 }
 
 public enum CheckInCapture {
     /// 8.4: a burst is up to 5 fixes over at most 20 seconds.
     public static let maxBurstMs = 20_000
-    /// SDK-13: fixes older than this at capture are discarded on the device.
+    /// The contract: a reading captured more than 60 s before the burst
+    /// ended is dropped.
     static let maxReadingAgeS: TimeInterval = 60
+    /// The contract: a position within 0.0001 degrees of 0,0 is dropped.
+    static let nullIslandTolerance = 0.0001
+    /// The face init-session purpose for a check-in.
+    static let purpose = "check_in"
 
-    /// One reading in the server's `BurstReading` shape.
+    static func date(_ v: Any?) -> Date? {
+        guard let s = v as? String else { return nil }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: s)
+    }
+
+    /// One reading in the contract's shape. `accuracy_m` is null when the
+    /// accuracy is unknown or negative. `mock` is sent only when iOS says the
+    /// reading was simulated: absent means unknown, never "not mocked".
     static func reading(_ r: LocationReading) -> [String: Any] {
-        [
+        var out: [String: Any] = [
             "lat": r.latitude,
             "lng": r.longitude,
-            "accuracy_m": r.accuracyM,
+            "accuracy_m": (r.accuracyM.isFinite && r.accuracyM >= 0) ? r.accuracyM as Any : NSNull(),
             "captured_at": isoString(r.timestamp),
-            "mock": r.simulated,
         ]
+        if r.simulated { out["mock"] = true }
+        return out
     }
 
     static func isoString(_ date: Date) -> String {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        f.timeZone = TimeZone(identifier: "UTC")
         return f.string(from: date)
     }
 
-    /// The burst as the server's `CheckInBurst`. Readings older than 60
-    /// seconds, or not usable at all (null island, out of range, invalid
-    /// accuracy), are dropped; simulated ones are kept and marked, because
-    /// the server, not the client, decides what they mean (SDK-34).
+    /// Whether a reading may be sent at all: finite, in range, not near 0,0,
+    /// and not captured more than 60 s before the burst ended. An unknown
+    /// accuracy alone never drops a reading.
+    static func isSendable(_ r: LocationReading, burstEndedAt: Date) -> Bool {
+        guard r.latitude.isFinite, r.longitude.isFinite,
+              (-90...90).contains(r.latitude), (-180...180).contains(r.longitude) else { return false }
+        if abs(r.latitude) < nullIslandTolerance && abs(r.longitude) < nullIslandTolerance { return false }
+        return burstEndedAt.timeIntervalSince(r.timestamp) <= maxReadingAgeS
+    }
+
+    /// The contract's burst: `{burst_id, readings}`. With no usable reading
+    /// it is `{burst_id, readings: []}`, never omitted. Simulated readings
+    /// are kept and marked: the server decides what they mean (SDK-34).
     static func burst(id: String, readings: [LocationReading], now: Date = Date()) -> [String: Any] {
-        let kept = readings.filter { r in
-            r.accuracyM.isFinite && r.accuracyM >= 0
-                && LocationCapture.isUsableFix(latitude: r.latitude, longitude: r.longitude)
-                && now.timeIntervalSince(r.timestamp) <= maxReadingAgeS
-        }
+        let kept = readings.filter { isSendable($0, burstEndedAt: now) }
         return [
             "burst_id": id,
             "readings": kept.sorted { $0.timestamp < $1.timestamp }.map(reading),
         ]
     }
 
-    /// The `inputs` of the check-in advance: the burst and the face session.
+    /// The `inputs` of the check-in advance, exactly `{burst, session_id}`.
     /// Nothing about the result: the server decides it.
     static func buildInputs(sessionId: String, burstId: String, readings: [LocationReading], now: Date = Date()) -> [String: Any] {
         [
@@ -90,7 +174,7 @@ public enum CheckInCapture {
         ]
     }
 
-    /// A fresh burst id (the server holds it to 64 characters).
+    /// A fresh burst id: a UUID v4, as the contract asks.
     static func newBurstId() -> String { UUID().uuidString.lowercased() }
 }
 

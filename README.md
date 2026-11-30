@@ -418,6 +418,8 @@ UseSenseAddress.stop()     // the person stops the check; reminders are cancelle
 - Register the URL scheme `usesense-address` so prompt links open your app.
   A link may carry a one-time code; the SDK swaps it for a token and never
   puts the token in a URL or a log.
+- When a check-in is open, the progress screen offers it: our explanation, a
+  short location reading and a selfie, then the server's answer.
 - Reminders are asked for on the progress screen, after our own explanation.
   The SDK schedules at most two a day and nothing between 9 pm and 7 am, and
   only ever replaces or cancels its own pending notifications.

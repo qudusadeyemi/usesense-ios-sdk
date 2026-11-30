@@ -18,8 +18,11 @@ import Security
 /// A token for one window (or, outside a window, one claim), as the server
 /// issued it.
 struct AddressToken: Codable, Equatable {
-    /// `obs_...`, sent as `Authorization: Bearer`.
+    /// `obs_...` or `adt_...`, sent as `Authorization: Bearer`.
     let token: String
+    /// `observation` (one window) or `address` (one claim), as the exchange
+    /// said. Nil for a token stored before the field existed.
+    var tokenType: String? = nil
     var windowId: String?
     var claimId: String?
     /// When the server says it expires. Nil: the server did not say, and the
@@ -30,6 +33,10 @@ struct AddressToken: Codable, Equatable {
     var firstSeenAt: Date
     /// The API the token belongs to.
     var apiBaseURL: String
+
+    /// An observation token is the window's token. A token stored without a
+    /// type but with a window is one too.
+    var isObservation: Bool { tokenType == "observation" || (tokenType == nil && windowId != nil) }
 
     func isExpired(now: Date = Date()) -> Bool {
         guard let expiresAt else { return false }
@@ -49,12 +56,17 @@ protocol AddressSecretStorage: AnyObject {
 final class KeychainAddressSecretStorage: AddressSecretStorage {
     static let service = "ai.usesense.address"
     static let account = "observation-token"
+    private let account: String
+
+    init(account: String = KeychainAddressSecretStorage.account) {
+        self.account = account
+    }
 
     private var baseQuery: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: Self.account,
+            kSecAttrAccount as String: account,
         ]
     }
 
@@ -88,6 +100,27 @@ final class KeychainAddressSecretStorage: AddressSecretStorage {
 
     func delete() {
         lastStatus = SecItemDelete(baseQuery as CFDictionary)
+    }
+}
+#endif
+
+#if canImport(Security)
+/// The exchange's `binding` for a native app with no device key yet: a
+/// random id made once per install and kept in the Keychain, so repeating an
+/// exchange from this app returns the same token (API-20).
+enum AddressBinding {
+    static let account = "exchange-binding"
+
+    static func id(storage: AddressSecretStorage = KeychainAddressSecretStorage(account: account)) -> String {
+        if let data = storage.read(), let id = String(data: data, encoding: .utf8), isValid(id) { return id }
+        let id = UUID().uuidString.lowercased()
+        storage.write(Data(id.utf8))
+        return id
+    }
+
+    /// The contract: 8 to 128 safe characters.
+    static func isValid(_ id: String) -> Bool {
+        (8...128).contains(id.count) && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
     }
 }
 #endif
@@ -132,12 +165,17 @@ final class AddressTokenStore {
     }
 
     /// Stores `token`. A token for the window already held keeps the day the
-    /// window was first seen.
+    /// window was first seen. An address token never replaces a window's
+    /// observation token that is still valid: the window's token is the one
+    /// the progress screen, reminders and check-ins need.
     @discardableResult
     func save(_ token: AddressToken) -> AddressToken {
         var next = token
-        if let held = load(), held.windowId != nil, held.windowId == token.windowId {
-            next.firstSeenAt = min(held.firstSeenAt, token.firstSeenAt)
+        if let held = load() {
+            if held.isObservation && !token.isObservation { return held }
+            if held.windowId != nil, held.windowId == token.windowId {
+                next.firstSeenAt = min(held.firstSeenAt, token.firstSeenAt)
+            }
         }
         if let data = try? Self.encoder.encode(next) { storage.write(data) }
         return next
