@@ -552,6 +552,61 @@ enum AddressCaptureInputs {
 /// The consent purposes this SDK asks for on our own screen before any
 /// system prompt (20.1, PR-3), with the copy version recorded against each
 /// grant (PR-1).
+/// The consent grants recorded on our screens, awaited before the step that
+/// needs them is sent: the server refuses a check-in or door photos with no
+/// grant (403 consent_required), so the grant's POST must have been answered
+/// first. A failed grant is tried once more; the caller shows an inline
+/// error when that fails too.
+@MainActor
+final class ConsentGate {
+    typealias Record = (AddressConsent.Purpose) async throws -> Void
+
+    private let record: Record
+    private var pending: [String: Task<Bool, Never>] = [:]
+    private var granted: Set<String> = []
+
+    init(record: @escaping Record) {
+        self.record = record
+    }
+
+    /// Records the grant now (our screen was just shown), without waiting.
+    func start(_ purpose: AddressConsent.Purpose) {
+        granted.remove(purpose.key)
+        pending[purpose.key] = makeTask(purpose)
+    }
+
+    /// True once the grant is recorded: the one in flight, or else a fresh
+    /// one, tried at most twice in all.
+    func ensure(_ purpose: AddressConsent.Purpose) async -> Bool {
+        if granted.contains(purpose.key) { return true }
+        let first = pending[purpose.key] ?? makeTask(purpose)
+        pending[purpose.key] = nil
+        if await first.value { granted.insert(purpose.key); return true }
+        if await makeTask(purpose).value { granted.insert(purpose.key); return true }
+        return false
+    }
+
+    /// The server says there is no grant (consent_required): the next
+    /// `ensure` records it again.
+    func forget(_ purpose: AddressConsent.Purpose) {
+        granted.remove(purpose.key)
+        pending[purpose.key] = nil
+    }
+
+    private func makeTask(_ purpose: AddressConsent.Purpose) -> Task<Bool, Never> {
+        let record = self.record
+        return Task { @MainActor in
+            do {
+                try await record(purpose)
+                return true
+            } catch {
+                USTrace.log("flows address consent \(purpose.key) not recorded: \(error)")
+                return false
+            }
+        }
+    }
+}
+
 enum AddressConsent {
     struct Purpose: Equatable {
         let key: String

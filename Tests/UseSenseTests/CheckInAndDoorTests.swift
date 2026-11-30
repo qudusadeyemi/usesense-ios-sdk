@@ -507,6 +507,9 @@ final class CheckInAttestationTests: XCTestCase {
     private let nonce = "an_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
     private let burstId = "0b6f7c1e-8d1a-4c3b-9f2e-1a2b3c4d5e6f"
     private let sessionId = "sess_ABC"
+    private var inputs: [String: Any] { ["session_id": sessionId, "burst": ["burst_id": burstId, "readings": [[String: Any]]()]] }
+
+    private struct InvalidKey: Error {}
 
     private final class FakeService: CheckInAppAttestService {
         var isSupported = true
@@ -514,23 +517,66 @@ final class CheckInAttestationTests: XCTestCase {
         var attestHashes: [Data] = []
         var assertionHashes: [Data] = []
         var assertionError: Error?
+        /// Assertions refused as an invalid key, this many times.
+        var invalidKeyAssertions = 0
         func generateKey() async throws -> String { keys += 1; return keys == 1 ? "a2V5LWlkLTAwMDE=" : "a2V5LWlkLTAwMDI=" }
         func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data { attestHashes.append(clientDataHash); return Data("attestation-object".utf8) }
         func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
+            if invalidKeyAssertions > 0 { invalidKeyAssertions -= 1; throw InvalidKey() }
             if let assertionError { throw assertionError }
             assertionHashes.append(clientDataHash)
             return Data("assertion-object".utf8)
         }
     }
 
+    private func attestor(_ service: FakeService?) -> CheckInAttestor {
+        CheckInAttestor(service: service, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage(),
+                        isInvalidKey: { $0 is InvalidKey })
+    }
+
     private func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
 
-    func test_theAttestedDataAndItsHashAreTheContracts() {
-        XCTAssertEqual(CheckInAttestation.attestedData(nonce: nonce, burstId: burstId, sessionId: sessionId), "\(nonce)|\(burstId)|\(sessionId)")
-        XCTAssertEqual(hex(CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId)),
-                       "c6b5e21e1828ff7da10873258d9be6248fe00f8114796d7074fe438a020ce544", "SHA-256 of D, no case change")
-        XCTAssertEqual(hex(CheckInAttestation.registrationClientDataHash(keyId: "a2V5LWlkLTAwMDE=")),
-                       "4f46e6b078db7f8d9929fcf29fddf70ce5c25618eea31d7b11a3dacb22b062ca", "SHA-256(\"usesense-address-key|\" + key_id)")
+    /// FS1: the contract's worked example, pinned. R is formatted with the
+    /// POSIX locale whatever the device's locale.
+    func test_theContractsWorkedExample() throws {
+        let readings: [[String: Any]] = [
+            ["lat": 6.601234, "lng": 3.351511, "accuracy_m": 12.5, "captured_at": "2026-12-01T19:00:01.000Z", "mock": false],
+            ["lat": -0.5, "lng": 3.35, "accuracy_m": NSNull(), "captured_at": "2026-12-01T19:00:02.000Z"],
+        ]
+        let r = CheckInAttestation.readingsText(readings)
+        XCTAssertEqual(r, "6.601234,3.351511,12.5,2026-12-01T19:00:01.000Z,0\n-0.500000,3.350000,,2026-12-01T19:00:02.000Z,")
+        XCTAssertEqual(hex(CheckInAttestation.sha256(r)), "67637819fe0543c5b958f05221043072296de4d1d125ead0f7d68bd04cb2f3fa")
+        let d = CheckInAttestation.attestedData(nonce: "an_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", burstId: "3f2b8c1e-9a4d-4e7b-8c2a-1d5e6f7a8b9c",
+                                                sessionId: "ses_7Qx2Lm9Pz", readingsText: r)
+        XCTAssertEqual(d, "an_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|3f2b8c1e-9a4d-4e7b-8c2a-1d5e6f7a8b9c|ses_7Qx2Lm9Pz|67637819fe0543c5b958f05221043072296de4d1d125ead0f7d68bd04cb2f3fa")
+        XCTAssertEqual(hex(CheckInAttestation.clientDataHash(nonce: "an_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", burstId: "3f2b8c1e-9a4d-4e7b-8c2a-1d5e6f7a8b9c",
+                                                             sessionId: "ses_7Qx2Lm9Pz", readingsText: r)),
+                       "5326645ffe826081e9f2d65902f0973ff4311b2e5b9fe2ea50faf47e5f1eed21")
+        XCTAssertEqual(CheckInAttestation.readingsText([]), "", "no readings: R is empty")
+        XCTAssertEqual(CheckInAttestation.readingsText([["lat": 1.0, "lng": 2.0, "accuracy_m": 3.0, "captured_at": "t", "mock": true]]),
+                       "1.000000,2.000000,3.0,t,1")
+    }
+
+    /// FS1: the readings go rounded, so the server's formatting of what it
+    /// parses gives back the same R; R comes from the readings as sent.
+    func test_readingsAreSentRounded_andRIsBuiltFromWhatIsSent() throws {
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        let sent = CheckInCapture.reading(LocationReading(latitude: 6.60123449, longitude: -3.35151151, accuracyM: 12.46, timestamp: t, simulated: false, simulationKnown: true))
+        XCTAssertEqual(sent["lat"] as? Double, 6.601234)
+        XCTAssertEqual(sent["lng"] as? Double, -3.351512)
+        XCTAssertEqual(sent["accuracy_m"] as? Double, 12.5)
+        XCTAssertEqual(CheckInCapture.rounded(-0.0000001, places: 6).sign, .plus, "never -0")
+        let body = try JSONSerialization.jsonObject(with: JSONSerialization.data(withJSONObject: sent)) as? [String: Any]
+        XCTAssertEqual(CheckInAttestation.readingsText([try XCTUnwrap(body)]), "6.601234,-3.351512,12.5,2027-01-15T08:00:00.000Z,0",
+                       "the text after a JSON round trip is the same")
+    }
+
+    func test_RIsTheSameInAnyLocale() {
+        // String(format:) without a locale is the C locale today; the POSIX
+        // locale is pinned so a comma-decimal locale can never leak in.
+        let r = [["lat": 6.5, "lng": 3.25, "accuracy_m": 1234.5, "captured_at": "t"] as [String: Any]]
+        XCTAssertEqual(CheckInAttestation.readingsText(r), "6.500000,3.250000,1234.5,t,")
+        XCTAssertEqual(CheckInAttestation.fixed(1234567.25, places: 1), "1234567.2", "no grouping")
     }
 
     func test_theNonceShape_andANonceTooCloseToItsExpiryIsNotUsed() {
@@ -562,61 +608,105 @@ final class CheckInAttestationTests: XCTestCase {
         XCTAssertEqual(rereads, 1)
     }
 
+    /// FS6: a slow re-read of the run is inside the attestation's deadline,
+    /// so it cannot hold the check-in up.
+    func test_aSlowNonceRereadIsBoundedByTheDeadline() async {
+        let a = attestor(FakeService())
+        let nonce = self.nonce
+        let started = Date()
+        let out = await a.attach(to: inputs, nonce: {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            return nonce
+        }, scope: "s", timeout: 0.3) { _, _ in }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+        XCTAssertNil(out["attestation"])
+        XCTAssertEqual(out["session_id"] as? String, sessionId)
+    }
+
     func test_registersOncePerScope_thenAssertsOverH_andSendsTheContractsInput() async throws {
         let service = FakeService()
-        let attestor = CheckInAttestor(service: service, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage())
+        let attestor = attestor(service)
         let registrations = LockedBox<[String]>()
         registrations.set([])
         let register: CheckInAttestor.Register = { keyId, attestation in
             registrations.set((registrations.value ?? []) + ["\(keyId) \(attestation)"])
         }
-        let inputs = await attestor.attach(to: ["session_id": sessionId], nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "window:w1", register: register)
-        let attestation = try XCTUnwrap(inputs["attestation"] as? [String: Any])
+        let nonce = self.nonce
+        let out = await attestor.attach(to: inputs, nonce: { nonce }, scope: "window:w1", register: register)
+        let attestation = try XCTUnwrap(out["attestation"] as? [String: Any])
         XCTAssertEqual(Set(attestation.keys), ["kind", "nonce", "token", "key_id"])
         XCTAssertEqual(attestation["kind"] as? String, "app_attest")
         XCTAssertEqual(attestation["nonce"] as? String, nonce)
         XCTAssertEqual(attestation["key_id"] as? String, "a2V5LWlkLTAwMDE=")
         XCTAssertEqual(attestation["token"] as? String, Data("assertion-object".utf8).base64EncodedString())
-        XCTAssertEqual(service.assertionHashes, [CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId)])
+        XCTAssertEqual(service.assertionHashes, [CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: "")])
+        XCTAssertEqual(hex(service.assertionHashes[0]), "efc1c857176c7f5c2a69cf13a7a8cb777d18ceb799ad17f2aff2d5945ba43be7", "H over the burst id and session id as sent, R empty")
         XCTAssertEqual(service.attestHashes, [CheckInAttestation.registrationClientDataHash(keyId: "a2V5LWlkLTAwMDE=")])
         XCTAssertEqual(registrations.value, ["a2V5LWlkLTAwMDE= \(Data("attestation-object".utf8).base64EncodedString())"])
 
-        _ = await attestor.attach(to: [:], nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "window:w1", register: register)
+        _ = await attestor.attach(to: inputs, nonce: { nonce }, scope: "window:w1", register: register)
         XCTAssertEqual(registrations.value?.count, 1, "registered once per scope")
-        _ = await attestor.attach(to: [:], nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "window:w2", register: register)
+        _ = await attestor.attach(to: inputs, nonce: { nonce }, scope: "window:w2", register: register)
         XCTAssertEqual(registrations.value?.count, 2, "another window may be another organisation")
         XCTAssertEqual(service.attestHashes.count, 1, "Apple attests the key once; the attestation is reused")
         XCTAssertEqual(service.keys, 1)
     }
 
+    func test_theAssertionCoversTheReadingsSent() async throws {
+        let service = FakeService()
+        let nonce = self.nonce
+        let withReading: [String: Any] = ["session_id": sessionId, "burst": ["burst_id": burstId, "readings": [
+            ["lat": 6.601234, "lng": 3.351511, "accuracy_m": 12.5, "captured_at": "2026-12-01T19:00:01.000Z", "mock": false],
+        ]]]
+        _ = await attestor(service).attach(to: withReading, nonce: { nonce }, scope: "s") { _, _ in }
+        XCTAssertEqual(service.assertionHashes, [CheckInAttestation.clientDataHash(
+            nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: "6.601234,3.351511,12.5,2026-12-01T19:00:01.000Z,0")])
+    }
+
     func test_neverBlocks_withoutSupportANonceOrAnAssertion() async {
         let unsupported = FakeService()
         unsupported.isSupported = false
-        let a = CheckInAttestor(service: unsupported, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage())
-        let base: [String: Any] = ["session_id": sessionId]
-        let r1 = await a.attach(to: base, nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in }
+        let nonce = self.nonce
+        let r1 = await attestor(unsupported).attach(to: inputs, nonce: { nonce }, scope: "s") { _, _ in }
         XCTAssertNil(r1["attestation"], "a simulator or an unsupported device sends the check-in without one")
         XCTAssertEqual(unsupported.keys, 0)
 
         let service = FakeService()
-        let b = CheckInAttestor(service: service, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage())
-        let r2 = await b.attach(to: base, nonce: nil, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in }
+        let b = attestor(service)
+        let r2 = await b.attach(to: inputs, nonce: { nil }, scope: "s") { _, _ in }
         XCTAssertNil(r2["attestation"], "no nonce, no attestation")
         service.assertionError = URLError(.timedOut)
-        let r3 = await b.attach(to: base, nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in throw URLError(.notConnectedToInternet) }
+        let r3 = await b.attach(to: inputs, nonce: { nonce }, scope: "s") { _, _ in throw URLError(.notConnectedToInternet) }
         XCTAssertNil(r3["attestation"])
         XCTAssertEqual(r3["session_id"] as? String, sessionId, "the check-in itself is unchanged")
     }
 
-    func test_aKeyTheServerRefusesIsReplacedNextTime() async {
+    /// FS5: after a reinstall the stored key is invalid; the key is replaced
+    /// and the same check-in is attested with the new one.
+    func test_aKeyGoneAfterAReinstallIsReplacedAndTheCheckInStillAttested() async {
         let service = FakeService()
-        let attestor = CheckInAttestor(service: service, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage())
-        let refused = await attestor.attestation(nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in
+        service.invalidKeyAssertions = 1
+        let made = await attestor(service).attestation(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: "", scope: "s") { _, _ in }
+        XCTAssertEqual(made?["key_id"] as? String, "a2V5LWlkLTAwMDI=", "retried once with a new key")
+        XCTAssertEqual(service.keys, 2)
+        XCTAssertEqual(service.attestHashes.count, 2, "the new key is registered")
+    }
+
+    func test_aKeyTheServerRefusesIsReplacedAndRetriedOnce() async {
+        let service = FakeService()
+        let refusals = LockedBox<Int>()
+        refusals.set(0)
+        let made = await attestor(service).attestation(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: "", scope: "s") { _, _ in
+            refusals.set((refusals.value ?? 0) + 1)
+            if refusals.value == 1 { throw FlowError(code: .unknown, message: "bad", serverCode: "attestation_invalid") }
+        }
+        XCTAssertEqual(made?["key_id"] as? String, "a2V5LWlkLTAwMDI=", "a new key, registered afresh, same check-in")
+        let never = FakeService()
+        let none = await attestor(never).attestation(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: "", scope: "s") { _, _ in
             throw FlowError(code: .unknown, message: "bad", serverCode: "attestation_invalid")
         }
-        XCTAssertNil(refused)
-        let next = await attestor.attestation(nonce: nonce, burstId: burstId, sessionId: sessionId, scope: "s") { _, _ in }
-        XCTAssertEqual(next?["key_id"] as? String, "a2V5LWlkLTAwMDI=", "a new key, registered afresh")
+        XCTAssertNil(none, "only once: a second refusal sends the check-in without")
+        XCTAssertEqual(never.keys, 2)
     }
 
     func test_theRegistrationRoutesAndTheOutOfRunNonce() async throws {
@@ -654,3 +744,67 @@ final class CheckInAttestationTests: XCTestCase {
         }
     }
 }
+
+/// FS2: a refused try never ends the run, and the consent grant is answered
+/// before the step that needs it is sent.
+@MainActor
+final class CheckInRefusalTests: XCTestCase {
+    private enum Failure: Error { case offline }
+
+    func test_theRefusalsOfOneTryAreKnown_andNothingElse() {
+        for code in ["consent_required", "session_invalid", "session_used", "window_ended"] {
+            XCTAssertNotNil(CheckInRefusal.notice(for: FlowError(code: .unknown, message: "", serverCode: code)), code)
+        }
+        for code in ["invalid_input", "bad_burst", "forbidden", "rate_limited"] {
+            XCTAssertNil(CheckInRefusal.notice(for: FlowError(code: .unknown, message: "", serverCode: code)), code)
+        }
+        XCTAssertNil(CheckInRefusal.notice(for: FlowError(code: .tokenExpired, message: "")))
+    }
+
+    func test_a403ConsentRequiredIsNotABadToken() {
+        XCTAssertNotEqual(FlowsClient.translate(status: 403, code: "consent_required", message: "").code, .tokenInvalid)
+        XCTAssertEqual(FlowsClient.translate(status: 403, code: "consent_required", message: "").serverCode, "consent_required")
+        XCTAssertEqual(FlowsClient.translate(status: 403, code: nil, message: "").code, .tokenInvalid, "other 403s are unchanged")
+    }
+
+    func test_theGrantIsAwaitedBeforeTheStepIsSent() async {
+        var recorded = 0
+        let gate = ConsentGate { _ in
+            try await Task.sleep(nanoseconds: 200_000_000)
+            recorded += 1
+        }
+        gate.start(AddressConsent.checkIn)
+        XCTAssertEqual(recorded, 0)
+        let ok = await gate.ensure(AddressConsent.checkIn)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(recorded, 1, "answered before ensure returns, and not sent twice")
+        _ = await gate.ensure(AddressConsent.checkIn)
+        XCTAssertEqual(recorded, 1)
+    }
+
+    func test_aFailedGrantIsRetriedOnce_thenReported() async {
+        var calls = 0
+        let flaky = ConsentGate { _ in calls += 1; if calls == 1 { throw Failure.offline } }
+        flaky.start(AddressConsent.doorCapture)
+        let retried = await flaky.ensure(AddressConsent.doorCapture)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(calls, 2)
+
+        var downCalls = 0
+        let down = ConsentGate { _ in downCalls += 1; throw Failure.offline }
+        down.start(AddressConsent.checkIn)
+        let failed = await down.ensure(AddressConsent.checkIn)
+        XCTAssertFalse(failed, "the caller shows an inline error")
+        XCTAssertEqual(downCalls, 2, "tried once more, no more")
+    }
+
+    func test_afterConsentRequiredTheGrantIsRecordedAgain() async {
+        var calls = 0
+        let gate = ConsentGate { _ in calls += 1 }
+        _ = await gate.ensure(AddressConsent.checkIn)
+        gate.forget(AddressConsent.checkIn)
+        _ = await gate.ensure(AddressConsent.checkIn)
+        XCTAssertEqual(calls, 2)
+    }
+}
+

@@ -276,6 +276,18 @@ final class AddressModule {
         if let windowId = token.windowId { await AddressReminderScheduler(center: center).cancel(windowId: windowId) }
     }
 
+    /// Whether an error means the token itself is done: a 401, a token_*
+    /// code, or the window has ended. A refusal of one try (403
+    /// consent_required, session_invalid, session_used, rate_limited) or a
+    /// bare 403 keeps the token. Server codes are matched first.
+    nonisolated static func endsToken(_ e: FlowError) -> Bool {
+        if let code = e.serverCode {
+            if code.hasPrefix("token_") || code == "invalid_token" || code == CheckInRefusal.windowEnded { return true }
+            if CheckInRefusal.outOfRunMessage(for: e) != nil { return false }
+        }
+        return e.code == .tokenExpired
+    }
+
     /// Expired tokens go, and their reminders with them.
     func pruneExpired() async {
         let scheduler = AddressReminderScheduler(center: center)
@@ -354,7 +366,9 @@ final class AddressModule {
                 return
             }
             let client = self.client(for: token)
-            Task { try? await client.grant(token: token, purpose: AddressConsent.checkIn) }
+            // The grant is awaited (retried once) before the check-in is sent.
+            let consent = ConsentGate { purpose in try await client.grant(token: token, purpose: purpose) }
+            consent.start(AddressConsent.checkIn)
             let burstId = CheckInCapture.newBurstId()
             checkInCollector?.cancel()
             let collector = LocationBurstCollector()
@@ -388,10 +402,14 @@ final class AddressModule {
                 collector.cancel()
                 model.checkInFinished(message: "Please try again later.")
                 return
-            } catch let e as FlowError where e.code == .tokenExpired || e.code == .tokenInvalid {
+            } catch let e as FlowError where Self.endsToken(e) {
                 collector.cancel()
                 await self.forget(token)
                 model.checkInFinished(message: AddressProgressModel.endedMessage)
+                return
+            } catch let e as FlowError where CheckInRefusal.outOfRunMessage(for: e) != nil {
+                collector.cancel()
+                model.checkInFinished(message: CheckInRefusal.outOfRunMessage(for: e) ?? "")
                 return
             } catch {
                 collector.cancel()
@@ -417,20 +435,28 @@ final class AddressModule {
                         // selfie, with the nonce bound to this session. An
                         // expired nonce cannot be replaced (a new one would be
                         // bound to a new session): the check-in goes without.
+                        let nonce = CheckInAttestation.usableNonce(started.attestationNonce, expiresAt: started.attestationNonceExpiresAt, now: Date())
                         inputs = await self.attestor.attach(
                             to: inputs,
-                            nonce: CheckInAttestation.usableNonce(started.attestationNonce, expiresAt: started.attestationNonceExpiresAt, now: Date()),
-                            burstId: burstId, sessionId: decision.sessionId,
+                            nonce: { nonce },
                             scope: "window:\(token.windowId ?? "")",
                             register: { keyId, attestation in try await client.registerAppAttestKey(token: token, keyId: keyId, attestation: attestation) }
                         )
+                        guard await consent.ensure(AddressConsent.checkIn) else {
+                            model.checkInFinished(message: "We couldn't save your consent. Check your connection and try again.")
+                            return
+                        }
                         do {
                             let answer = try await client.submitCheckIn(token: token, inputs: inputs)
                             model.checkInFinished(message: answer.message)
                             await model.load()
-                        } catch let e as FlowError where e.code == .tokenExpired || e.code == .tokenInvalid {
+                        } catch let e as FlowError where Self.endsToken(e) {
                             await self.forget(token)
                             model.checkInFinished(message: AddressProgressModel.endedMessage)
+                        } catch let e as FlowError where CheckInRefusal.outOfRunMessage(for: e) != nil {
+                            // Refused for this try only (consent, the face
+                            // session): the token stays, the person tries again.
+                            model.checkInFinished(message: CheckInRefusal.outOfRunMessage(for: e) ?? "")
                         } catch {
                             model.checkInFinished(message: "Your check-in did not go through. Check your connection and try again.")
                         }
@@ -609,7 +635,7 @@ final class AddressProgressModel: ObservableObject {
             for prompt in taken.prompts { await module.markOpened(AddressPrompt(notificationId: prompt.notificationId, action: nil, windowId: token.windowId, claimId: nil, exchangeCode: nil), token: token) }
             await refreshReminders()
             await module.reschedule(for: p, token: taken.token)
-        } catch let e as FlowError where e.code == .tokenExpired || e.code == .tokenInvalid {
+        } catch let e as FlowError where AddressModule.endsToken(e) {
             // Refused: this token goes, and its reminders with it (I5).
             await module.forget(token)
             self.token = nil

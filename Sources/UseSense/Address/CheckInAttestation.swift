@@ -53,9 +53,39 @@ enum CheckInAttestation {
         return usableNonce(fresh.attestationNonce, expiresAt: fresh.attestationNonceExpiresAt, now: now)
     }
 
-    /// D, exactly as the contract writes it.
-    static func attestedData(nonce: String, burstId: String, sessionId: String) -> String {
-        "\(nonce)|\(burstId)|\(sessionId)"
+    private static let posix = Locale(identifier: "en_US_POSIX")
+
+    /// A number with exactly `places` decimals, "." and no grouping, the
+    /// same in every locale.
+    static func fixed(_ value: Double, places: Int) -> String {
+        String(format: "%.\(places)f", locale: posix, value == 0 ? 0 : value)
+    }
+
+    /// R: one line per reading as sent, in the order sent, joined with "\n":
+    /// "<lat 6dp>,<lng 6dp>,<accuracy_m 1dp or empty>,<captured_at as sent>,<mock 1|0|empty>".
+    static func readingsText(_ readings: [[String: Any]]) -> String {
+        readings.map { r in
+            func number(_ key: String) -> Double? { (r[key] as? NSNumber)?.doubleValue }
+            let lat = number("lat").map { fixed($0, places: 6) } ?? ""
+            let lng = number("lng").map { fixed($0, places: 6) } ?? ""
+            let accuracy = (r["accuracy_m"] is NSNull ? nil : number("accuracy_m")).map { fixed($0, places: 1) } ?? ""
+            let at = (r["captured_at"] as? String) ?? ""
+            let mock = (r["mock"] as? Bool).map { $0 ? "1" : "0" } ?? ""
+            return "\(lat),\(lng),\(accuracy),\(at),\(mock)"
+        }.joined(separator: "\n")
+    }
+
+    /// The readings a check-in's inputs send (`burst.readings`).
+    static func readings(in inputs: [String: Any]) -> [[String: Any]] {
+        ((inputs["burst"] as? [String: Any])?["readings"] as? [[String: Any]]) ?? []
+    }
+
+    static func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+
+    /// D, exactly as the contract writes it:
+    /// "<nonce>|<burst_id>|<session_id>|<hex(SHA-256(R))>".
+    static func attestedData(nonce: String, burstId: String, sessionId: String, readingsText: String) -> String {
+        "\(nonce)|\(burstId)|\(sessionId)|\(hex(sha256(readingsText)))"
     }
 
     static func sha256(_ text: String) -> Data {
@@ -67,8 +97,8 @@ enum CheckInAttestation {
     }
 
     /// H = SHA-256(D), the assertion's clientDataHash.
-    static func clientDataHash(nonce: String, burstId: String, sessionId: String) -> Data {
-        sha256(attestedData(nonce: nonce, burstId: burstId, sessionId: sessionId))
+    static func clientDataHash(nonce: String, burstId: String, sessionId: String, readingsText: String) -> Data {
+        sha256(attestedData(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: readingsText))
     }
 
     /// The registration's clientDataHash: SHA-256("usesense-address-key|" + key_id).
@@ -132,18 +162,43 @@ final class CheckInAttestor: @unchecked Sendable {
     /// new process registers again once per scope.
     private var registered: Set<String> = []
 
-    init(service: CheckInAppAttestService?, keyStorage: AddressSecretStorage, registrationStorage: AddressSecretStorage) {
+    init(
+        service: CheckInAppAttestService?,
+        keyStorage: AddressSecretStorage,
+        registrationStorage: AddressSecretStorage,
+        isInvalidKey: @escaping (Error) -> Bool = CheckInAttestor.isDCInvalidKey
+    ) {
         self.service = service
         self.keyStorage = keyStorage
         self.registrationStorage = registrationStorage
+        self.isInvalidKey = isInvalidKey
+    }
+
+    static func isDCInvalidKey(_ error: Error) -> Bool {
+        #if canImport(DeviceCheck)
+        return (error as? DCError)?.code == .invalidKey
+        #else
+        return false
+        #endif
     }
 
     /// The check-in's inputs with `attestation` added when one could be made
-    /// within `CheckInAttestation.timeoutSeconds`; unchanged otherwise.
-    func attach(to inputs: [String: Any], nonce: String?, burstId: String, sessionId: String, scope: String, register: @escaping Register) async -> [String: Any] {
-        guard nonce != nil else { return inputs }
-        let made = await Deadline.run(seconds: CheckInAttestation.timeoutSeconds) { [self] in
-            await self.attestation(nonce: nonce, burstId: burstId, sessionId: sessionId, scope: scope, register: register)
+    /// within `timeout`; unchanged otherwise. Everything that can wait runs
+    /// inside that one deadline, finding the nonce included (in a run it may
+    /// mean reading the run again).
+    func attach(
+        to inputs: [String: Any],
+        nonce: @escaping @Sendable () async -> String?,
+        scope: String,
+        timeout: TimeInterval = CheckInAttestation.timeoutSeconds,
+        register: @escaping Register
+    ) async -> [String: Any] {
+        let burstId = ((inputs["burst"] as? [String: Any])?["burst_id"] as? String) ?? ""
+        let sessionId = (inputs["session_id"] as? String) ?? ""
+        let text = CheckInAttestation.readingsText(CheckInAttestation.readings(in: inputs))
+        let made = await Deadline.run(seconds: timeout) { [self] in
+            guard let nonce = await nonce() else { return nil as [String: Any]? }
+            return await self.attestation(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: text, scope: scope, register: register)
         }
         guard let attestation = made ?? nil else { return inputs }
         var out = inputs
@@ -151,8 +206,35 @@ final class CheckInAttestor: @unchecked Sendable {
         return out
     }
 
-    func attestation(nonce: String?, burstId: String, sessionId: String, scope: String, register: Register) async -> [String: Any]? {
+    /// The attestation, or nil. A key Apple or the server no longer accepts
+    /// (after a reinstall or a restore, say) is replaced and the attestation
+    /// tried once more with the new key, so the first check-in after a
+    /// reinstall is still attested.
+    func attestation(nonce: String?, burstId: String, sessionId: String, readingsText: String, scope: String, register: Register) async -> [String: Any]? {
         guard let nonce, CheckInAttestation.isNonce(nonce), let service, service.isSupported else { return nil }
+        for round in 0..<2 {
+            switch await attempt(service, nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: readingsText, scope: scope, register: register) {
+            case .made(let input): return input
+            case .keyRefused where round == 0:
+                rotate()
+                continue
+            case .keyRefused:
+                rotate()
+                return nil
+            case .failed:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private enum Attempt {
+        case made([String: Any])
+        case keyRefused
+        case failed
+    }
+
+    private func attempt(_ service: CheckInAppAttestService, nonce: String, burstId: String, sessionId: String, readingsText: String, scope: String, register: Register) async -> Attempt {
         do {
             let keyId = try await key(service)
             let registration = try await registrationAttestation(service, keyId: keyId)
@@ -161,24 +243,23 @@ final class CheckInAttestor: @unchecked Sendable {
                     try await register(keyId, registration)
                     markRegistered(scope)
                 } catch let e as FlowError where e.serverCode == Self.attestationInvalidCode {
-                    // The key does not verify for this app: a new one next time.
-                    rotate()
-                    return nil
+                    // The key does not verify for this app.
+                    return .keyRefused
                 } catch {
                     // Not reached this time; the key may already be known.
                 }
             }
-            let hash = CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId)
+            let hash = CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: readingsText)
             let assertion = try await service.generateAssertion(keyId, clientDataHash: hash)
-            return CheckInAttestation.input(nonce: nonce, assertion: assertion, keyId: keyId)
+            return .made(CheckInAttestation.input(nonce: nonce, assertion: assertion, keyId: keyId))
         } catch {
-            #if canImport(DeviceCheck)
-            if (error as? DCError)?.code == .invalidKey { rotate() }
-            #endif
             USTrace.log("address check-in attestation not made: \(error)")
-            return nil
+            return isInvalidKey(error) ? .keyRefused : .failed
         }
     }
+
+    /// DCError.invalidKey: the key is gone (reinstall, restore, reset).
+    private let isInvalidKey: (Error) -> Bool
 
     /// Forgets the key and its registration: the next check-in makes and
     /// registers a new one.

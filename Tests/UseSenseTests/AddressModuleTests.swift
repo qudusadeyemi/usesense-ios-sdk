@@ -660,7 +660,7 @@ final class AddressWindowsTests: XCTestCase {
 
     /// A server: the exchange gives win_2's token; progress answers per
     /// window; a refused token answers 401 token_expired.
-    private func module(store: AddressTokenStore, center: RecordingCenter, refused: Set<String> = []) -> AddressModule {
+    private func module(store: AddressTokenStore, center: RecordingCenter, refused: Set<String> = [], consentRefused: Set<String> = []) -> AddressModule {
         let module = AddressModule()
         module.store = store
         module.center = center
@@ -677,6 +677,7 @@ final class AddressWindowsTests: XCTestCase {
                     return try reply(200, ["token": "obs_win_2", "token_type": "observation", "window_id": "win_2"])
                 }
                 if refused.contains(where: { auth.hasSuffix($0) }) { return try reply(401, ["error": "expired", "code": "token_expired"]) }
+                if consentRefused.contains(where: { auth.hasSuffix($0) }) { return try reply(403, ["error": "no consent", "code": "consent_required"]) }
                 if path.hasSuffix("/win_1/prompts") {
                     return try reply(200, ["prompts": [[
                         "notification_id": "ntf_7", "template": "NT-CHECKIN-SLOT", "title": "Address check", "body": "You can check in now.",
@@ -776,6 +777,34 @@ final class AddressWindowsTests: XCTestCase {
         XCTAssertNil(store.load(windowId: "win_1"))
         XCTAssertEqual(center.pending, ["ai.usesense.address.NT-CHECKIN-SLOT.win_2", "host.app.reminder"],
                        "only the refused window's reminders go")
+    }
+
+    /// FS3: a refusal of one try (403 consent_required) never forgets the
+    /// window's token; only a 401, a token_* code or window_ended does.
+    func test_aConsentRefusalKeepsTheToken() async {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(obs("win_1"))
+        let center = RecordingCenter(pending: ["ai.usesense.address.NT-FIRST-EVENING.win_1"])
+        let model = AddressProgressModel(module: module(store: store, center: center, consentRefused: ["obs_win_1"]))
+        await model.load()
+        XCTAssertNotNil(store.load(windowId: "win_1"), "the token stays")
+        XCTAssertEqual(center.pending, ["ai.usesense.address.NT-FIRST-EVENING.win_1"], "and its reminders")
+        XCTAssertNotEqual(model.message, AddressProgressModel.endedMessage)
+    }
+
+    func test_whichErrorsEndTheToken() {
+        func e(_ code: FlowError.Code, _ server: String?) -> FlowError { FlowError(code: code, message: "", serverCode: server) }
+        XCTAssertTrue(AddressModule.endsToken(e(.tokenExpired, nil)), "401")
+        XCTAssertTrue(AddressModule.endsToken(e(.tokenExpired, "invalid_token")))
+        XCTAssertTrue(AddressModule.endsToken(e(.tokenInvalid, "token_revoked")))
+        XCTAssertTrue(AddressModule.endsToken(e(.tokenInvalid, "window_ended")), "410 window_ended")
+        XCTAssertFalse(AddressModule.endsToken(e(.tokenInvalid, "consent_required")), "matched before tokenInvalid")
+        XCTAssertFalse(AddressModule.endsToken(e(.unknown, "consent_required")))
+        XCTAssertFalse(AddressModule.endsToken(e(.unknown, "session_invalid")))
+        XCTAssertFalse(AddressModule.endsToken(e(.unknown, "session_used")))
+        XCTAssertFalse(AddressModule.endsToken(e(.unknown, "rate_limited")))
+        XCTAssertFalse(AddressModule.endsToken(e(.tokenInvalid, "forbidden")), "a bare 403 keeps the token")
+        XCTAssertEqual(CheckInRefusal.outOfRunMessage(for: e(.unknown, "rate_limited")), "You've reached today's limit for check-ins. You can try again tomorrow.")
     }
 
     func test_anExpiredTokenTakesItsRemindersWithIt() async {

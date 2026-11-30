@@ -131,6 +131,10 @@ public final class FlowsClient: @unchecked Sendable {
         switch (status, code) {
         case (401, _), (_, "token_expired"):
             return FlowError(code: .tokenExpired, message: message, serverCode: code)
+        case (403, "consent_required"):
+            // A missing consent grant, not a bad token: the step may be tried
+            // again once the grant is recorded.
+            return FlowError(code: .unknown, message: message, serverCode: code)
         case (403, _), (_, "forbidden"):
             return FlowError(code: .tokenInvalid, message: message, serverCode: code)
         case (_, "invalid_input"):

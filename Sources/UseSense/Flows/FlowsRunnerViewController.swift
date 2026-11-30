@@ -198,6 +198,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// `proceed` to render it (the check-in shows its result in between).
     private func advance(
         inputs: [String: Any],
+        refusable: AddressConsent.Purpose? = nil,
         beforeRender: ((FlowRunView, @escaping () -> Void) -> Void)? = nil
     ) async {
         USTrace.log("flows advance inputs=\(inputs.keys.sorted())")
@@ -213,6 +214,13 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             } else {
                 render()
             }
+        } catch let e as FlowError where refusable != nil && CheckInRefusal.notice(for: e) != nil {
+            // A check-in or door try the server refused (consent_required,
+            // session_invalid, session_used, window_ended): nothing was
+            // recorded. Read the run again and stay on the step with a notice;
+            // a check-in takes a new face session.
+            if e.serverCode == CheckInRefusal.consentRequired, let purpose = refusable { consentGate.forget(purpose) }
+            await recoverFromRefusal(notice: CheckInRefusal.notice(for: e) ?? "")
         } catch let e as FlowError where e.code == .invalidInput {
             // Inline per-field errors; do not terminate the run.
             fieldErrors = e.details
@@ -221,6 +229,22 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             presentTerminalError(e)
         } catch {
             presentTerminalError(FlowError(code: .unknown, message: error.localizedDescription))
+        }
+    }
+
+    /// The notice for the check-in step after a refused try, shown once.
+    private var refusalNotice: String?
+
+    private func recoverFromRefusal(notice: String) async {
+        refusalNotice = notice
+        fieldErrors = ["refusal": notice]
+        UIAccessibility.post(notification: .announcement, argument: notice)
+        if let next = try? await client.get() { view_ = next }
+        hideSpinner()
+        if presentedViewController != nil, doorModel == nil {
+            dismiss(animated: false) { [weak self] in self?.render() }
+        } else {
+            render()
         }
     }
 
@@ -724,15 +748,15 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// the step: a failure is logged and the capture goes on, because the
     /// explanation was shown either way and the server keeps its own gate.
     private func recordConsent(_ purpose: AddressConsent.Purpose) {
-        let client = self.client
-        Task {
-            do {
-                try await client.recordAddressConsent(purpose)
-            } catch {
-                USTrace.log("flows address consent \(purpose.key) not recorded: \(error)")
-            }
-        }
+        consentGate.start(purpose)
     }
+
+    /// Grants in flight, awaited before a check-in or door advance.
+    private lazy var consentGate: ConsentGate = { [client] in
+        ConsentGate { purpose in try await client.recordAddressConsent(purpose) }
+    }()
+
+    static let consentNotSaved = "We couldn't save your consent. Check your connection and try again."
 
     // MARK: - Address surface (address_capture_v1)
 
@@ -800,6 +824,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             secondaryTitle: "Cancel",
             brandColor: USColors.primary,
             branding: brandingHeader,
+            note: takeRefusalNotice(),
             onPrimary: { [weak self] in self?.startCheckIn(spec: spec) },
             onSecondary: { [weak self] in
                 self?.dismiss(animated: false) { Task { await self?.cancelRun() } }
@@ -807,6 +832,11 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         ))
         host.modalPresentationStyle = .fullScreen
         present(host, animated: true)
+    }
+
+    private func takeRefusalNotice() -> String? {
+        defer { refusalNotice = nil; fieldErrors = [:] }
+        return refusalNotice
     }
 
     private func startCheckIn(spec: CheckInCaptureSpec) {
@@ -889,19 +919,30 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             // D1: an App Attest assertion over this burst and this selfie,
             // with the action's nonce, or the newest one if it expired while
             // the person was busy. Without one the check-in still goes.
+            // Finding the nonce (a re-read of the run if it expired) runs
+            // inside the attestation's deadline.
             let client = self.client
-            let nonce = await CheckInAttestation.runNonce(spec, now: Date()) {
-                guard let view = try? await client.get(), case .captureCheckIn(let fresh)? = view.pendingAction else { return nil }
-                return fresh
-            }
             let inputs = await CheckInAttestor.shared.attach(
                 to: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
-                nonce: nonce, burstId: burstId, sessionId: sessionId,
+                nonce: {
+                    await CheckInAttestation.runNonce(spec, now: Date()) {
+                        guard let view = try? await client.get(), case .captureCheckIn(let fresh)? = view.pendingAction else { return nil }
+                        return fresh
+                    }
+                },
                 scope: "window:\(spec.windowId ?? "run")",
                 register: { keyId, attestation in try await client.registerAppAttestKey(keyId: keyId, attestation: attestation) }
             )
+            // The grant's POST must be answered before the check-in is sent.
+            guard await self.consentGate.ensure(AddressConsent.checkIn) else {
+                self.hideSpinner()
+                self.refusalNotice = Self.consentNotSaved
+                self.presentCheckIn(spec: spec)
+                return
+            }
             await advance(
                 inputs: inputs,
+                refusable: AddressConsent.checkIn,
                 beforeRender: { [weak self] next, proceed in
                     guard let self, let result = next.checkIn else { return proceed() }
                     self.presentCheckInResult(result, then: proceed)
@@ -1104,10 +1145,17 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         model.error = nil
         let inputs = DoorPhotoCapture.buildInputs(model.photos, cameraError: model.photos.isEmpty ? model.cameraError : nil)
         Task {
+            // Photos need the grant recorded first (an answer with
+            // camera_error and no photos does not).
+            if !model.photos.isEmpty, !(await consentGate.ensure(AddressConsent.doorCapture)) {
+                model.error = Self.consentNotSaved
+                model.isBusy = false
+                return
+            }
             // The server may add `door: {...}` at the top level once its
             // vision service exists; until then there is none and the run
             // simply moves on.
-            await advance(inputs: inputs)
+            await advance(inputs: inputs, refusable: AddressConsent.doorCapture)
             if doorModel === model { model.isBusy = false }
         }
     }

@@ -120,6 +120,33 @@ struct CheckInResult: Equatable {
     }
 }
 
+/// The server's refusals of one check-in or door try (contract: nothing is
+/// recorded and the client may try again). They never end the run.
+enum CheckInRefusal {
+    static let consentRequired = "consent_required"
+    static let sessionInvalid = "session_invalid"
+    static let sessionUsed = "session_used"
+    static let windowEnded = "window_ended"
+
+    /// The notice shown on the step after a refusal in a run, or nil when
+    /// the error is not one of these refusals.
+    static func notice(for e: FlowError) -> String? {
+        switch e.serverCode {
+        case consentRequired: return "We couldn't confirm your consent. Please try again."
+        case sessionInvalid, sessionUsed: return "That selfie can't be used for this check-in. Please take it again."
+        case windowEnded: return "This address check has ended, so the check-in wasn't counted."
+        default: return nil
+        }
+    }
+
+    /// Out of a run (the progress screen): the same refusals, plus the daily
+    /// limit on check-in sessions.
+    static func outOfRunMessage(for e: FlowError) -> String? {
+        if e.serverCode == "rate_limited" { return "You've reached today's limit for check-ins. You can try again tomorrow." }
+        return notice(for: e)
+    }
+}
+
 public enum CheckInCapture {
     /// 8.4: a burst is up to 5 fixes over at most 20 seconds.
     public static let maxBurstMs = 20_000
@@ -161,11 +188,15 @@ public enum CheckInCapture {
     /// accuracy is unknown or negative. `mock` is true when iOS says the
     /// reading was simulated, false when iOS says it was not, and absent when
     /// iOS gave no source information (unknown).
+    ///
+    /// `lat` and `lng` go rounded to 6 decimals and `accuracy_m` to 1
+    /// (contract "Attestation"): the server formats the parsed values back
+    /// into the attested readings text, which must come out the same.
     static func reading(_ r: LocationReading) -> [String: Any] {
         var out: [String: Any] = [
-            "lat": r.latitude,
-            "lng": r.longitude,
-            "accuracy_m": (r.accuracyM.isFinite && r.accuracyM >= 0) ? r.accuracyM as Any : NSNull(),
+            "lat": rounded(r.latitude, places: 6),
+            "lng": rounded(r.longitude, places: 6),
+            "accuracy_m": (r.accuracyM.isFinite && r.accuracyM >= 0) ? rounded(r.accuracyM, places: 1) as Any : NSNull(),
             "captured_at": isoString(r.timestamp),
         ]
         if r.simulated {
@@ -174,6 +205,14 @@ public enum CheckInCapture {
             out["mock"] = false
         }
         return out
+    }
+
+    /// `value` rounded half away from zero to `places` decimals. A result of
+    /// zero is plain 0 (never -0), so it formats as "0.000000" everywhere.
+    static func rounded(_ value: Double, places: Int) -> Double {
+        let scale = pow(10, Double(places))
+        let r = (value * scale).rounded(.toNearestOrAwayFromZero) / scale
+        return r == 0 ? 0 : r
     }
 
     static func isoString(_ date: Date) -> String {
