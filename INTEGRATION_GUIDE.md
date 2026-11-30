@@ -230,7 +230,7 @@ results. See "Silent device check (Your KYC)" in the README (SDK 4.13.0+).
 6. **Handle all decision types**: Ensure your backend handles `approved`, `rejected`, and `manual_review`.
 7. **Set up billing alerts**: Configure the `billing.credits_low` webhook event to get notified when credits are running low.
 8. **Privacy manifest**: Ensure `PrivacyInfo.xcprivacy` is included in your app bundle for App Store submission.
-9. **Info.plist entries**: Confirm `NSCameraUsageDescription` (and `NSMicrophoneUsageDescription` if using audio) are present with user-facing strings.
+9. **Info.plist entries**: Confirm `NSCameraUsageDescription` (and `NSMicrophoneUsageDescription` if using audio) are present with user-facing strings. Add `NSLocationWhenInUseUsageDescription` if your Flows use a location step (see "Location steps" in the README).
 
 ### Environment Comparison
 

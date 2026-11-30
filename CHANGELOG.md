@@ -4,6 +4,62 @@ All notable changes to the UseSense iOS SDK will be documented in this file.
 
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Flows: location steps (the `location` capture kind).** When a Flow asks
+  where the person is now, the runner shows the step's form and takes one
+  location burst alongside it. It samples until the accuracy the step asked
+  for is reached or the server's wait budget (held to 1 to 60 seconds) runs
+  out, keeps its best readings, and sends the most accurate one with its real
+  accuracy. The wire shape is the frozen location capture contract,
+  unchanged. When in use only; no background location. The step never fails
+  the Flow: denied, restricted, Location Services off, an unanswered prompt,
+  approximate-only and no reading in time all submit and move on.
+- **A simulated position is never sent.** If iOS marks any reading as
+  simulated, the step goes up with the typed details only. A position is
+  always sent as not attested, and typed details can never carry a position
+  key.
+- **Photo of the building** on a location step that asks for one
+  (`requireFrontagePhoto`): asked for once on Continue, never a trap.
+- **Capability `location_v1`**, sent in `?caps=` and `client.capabilities`
+  beside `device_signals_v1`, only when the host app has
+  `NSLocationWhenInUseUsageDescription`.
+- **`FlowCopy.location`** (`title`, `subtitle`, `retry`, `frontageLabel`,
+  `frontageHint`, `frontageDone`, `frontageFailed`), the same keys as the web
+  SDK. `retry` is decoded and not used on iOS.
+- New public types for the step: `LocationCaptureSpec`, `LocationFix`,
+  `LocationCapture`, `LocationCaptureState`, `CaptureRung`, and
+  `PendingAction.captureLocation`. `FormModel` gains `title`, `subtitle`,
+  `statusLine`, `statusIsGood`, `secondaryAction` and `secondaryStatus`.
+
+### Changed
+- **Source-breaking for exhaustive switches: `PendingAction.captureLocation`.**
+  `PendingAction` is a public enum with a new case. Code that switches over it
+  without a `default` stops compiling. Fix: add `case .captureLocation:` (or a
+  `default:`) to the switch. Apps that only call `UseSenseFlows.run` are not
+  affected.
+- **Host apps: add `NSLocationWhenInUseUsageDescription`** to use location
+  steps. The SDK now links CoreLocation, and a build that references location
+  APIs without that key may be flagged by App Store Connect. See "Location
+  steps" in the README.
+- **Privacy manifest**: `PrivacyInfo.xcprivacy` now declares precise and
+  coarse location and photos (linked, not tracking, app functionality).
+
+### Fixed
+- **Privacy manifest: face data is declared under a value Apple recognises.**
+  It was declared as `NSPrivacyCollectedDataTypeFaceOrLikenessData`, which is
+  not one of Apple's data types, so a host app's privacy report left the face
+  capture undeclared. It is now `NSPrivacyCollectedDataTypeSensitiveInfo`,
+  Apple's type for biometric data, linked to the user, not used for tracking,
+  for app functionality. Apps that copy the SDK's entries into their App
+  Store privacy answers should list Sensitive Info.
+- **Flows: a form followed by another form, or by any other screen, could
+  leave a blank runner.** The runner kept the first form up, treated it as the
+  next step's, and then dismissed it. The second form's fields never appeared.
+  A form or location screen is now taken down before the next step is shown,
+  and kept only when the same step is shown again after a rejected input.
+
 ## [4.14.1] - 2026-11-21
 
 ### Fixed

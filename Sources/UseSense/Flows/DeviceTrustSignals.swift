@@ -9,10 +9,46 @@ import Foundation
 /// the capability the server settles the step from the network alone, which is
 /// what older SDKs get. Server contract: docs/sdk/device-trust-protocol.md in
 /// usesense-watchtower.
+/// Everything the Flows runner declares to the SDK Runner endpoints, in
+/// `?caps=` and in `client.capabilities`. The server decides what to send from
+/// these strings, never from a version table.
+enum FlowRunnerCapability {
+    /// The frozen `location` capture kind (location-capture-contract.md in
+    /// usesense-watchtower).
+    static let locationV1 = "location_v1"
+
+    /// The Info.plist key iOS needs before it will show the when-in-use
+    /// location prompt.
+    static let locationPurposeStringKey = "NSLocationWhenInUseUsageDescription"
+
+    /// `location_v1` is declared only when the host app carries the purpose
+    /// string. Without it iOS never shows the permission prompt, so this
+    /// install cannot take a position and must not be sent a location capture.
+    static func declared(hasLocationPurposeString: Bool) -> [String] {
+        var all = DeviceSignalsCapability.all
+        #if canImport(CoreLocation)
+        if hasLocationPurposeString { all.append(locationV1) }
+        #endif
+        return all
+    }
+
+    /// Whether `bundle` (the host app) has a non-blank location purpose string.
+    static func hasLocationPurposeString(in bundle: Bundle = .main) -> Bool {
+        let value = bundle.object(forInfoDictionaryKey: locationPurposeStringKey) as? String
+        return !(value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The capabilities of this install.
+    static var current: [String] {
+        declared(hasLocationPurposeString: hasLocationPurposeString())
+    }
+}
+
 enum DeviceSignalsCapability {
     static let deviceSignalsV1 = "device_signals_v1"
 
-    /// Capabilities the Flows runner declares to the SDK Runner endpoints.
+    /// The Device Trust capabilities. The full list the Flows runner declares
+    /// to the SDK Runner endpoints is `FlowRunnerCapability.current`.
     static let all: [String] = [deviceSignalsV1]
 
     /// Server codes after which the run should be re-read instead of failing:
