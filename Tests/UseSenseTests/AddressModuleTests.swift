@@ -210,6 +210,25 @@ final class AddressModuleClientTests: XCTestCase {
         XCTAssertEqual((body["burst"] as? [String: Any])?["readings"] as? [String], [], "an empty burst is still sent")
     }
 
+    func test_outOfRunInitSessionWithoutEnvironmentIsAnError_neverProduction() async {
+        let session: [String: Any] = ["session_id": "s", "session_token": "t", "nonce": "n", "policy": [:], "upload": [:]]
+        let c = client(body: session, captured: LockedBox())
+        do {
+            _ = try await c.checkInInitSession(token: token)
+            XCTFail("expected an error")
+        } catch let e as FlowError {
+            XCTAssertEqual(e.serverCode, AddressModuleClient.missingEnvironmentCode)
+        } catch { XCTFail("\(error)") }
+        var bad = session
+        bad["environment"] = "staging"
+        do {
+            _ = try await client(body: bad, captured: LockedBox()).checkInInitSession(token: token)
+            XCTFail("an unknown environment is no environment")
+        } catch let e as FlowError {
+            XCTAssertEqual(e.serverCode, AddressModuleClient.missingEnvironmentCode)
+        } catch { XCTFail("\(error)") }
+    }
+
     func test_outOfRunConsentGoesToTheWindowsConsents() async throws {
         let captured = LockedBox<URLRequest>()
         let c = client(status: 204, body: nil, captured: captured)

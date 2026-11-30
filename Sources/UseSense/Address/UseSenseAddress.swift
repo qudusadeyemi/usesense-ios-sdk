@@ -224,9 +224,13 @@ final class AddressModule {
                   collector.lastUpdate == nil || collector.lastUpdate?.state == .awaitingPermission {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
-            let started: (session: CreateSessionResponse, environment: String?)
+            let started: (session: CreateSessionResponse, environment: String)
             do {
                 started = try await client.checkInInitSession(token: token)
+            } catch let e as FlowError where e.serverCode == AddressModuleClient.missingEnvironmentCode {
+                collector.cancel()
+                model.checkInFinished(message: "Please try again later.")
+                return
             } catch {
                 collector.cancel()
                 model.checkInFinished(message: "We couldn't start the check-in. Check your connection and try again.")
@@ -266,7 +270,7 @@ final class AddressModule {
     static func captureViewController(
         session response: CreateSessionResponse,
         apiBaseURL: URL,
-        environment: String?,
+        environment: String,
         completion: @escaping (Result<RedactedDecisionObject, UseSenseError>) -> Void
     ) -> UIViewController {
         let config = UseSenseConfig(

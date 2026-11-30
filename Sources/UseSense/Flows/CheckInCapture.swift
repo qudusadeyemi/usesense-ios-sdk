@@ -124,8 +124,9 @@ public enum CheckInCapture {
     }
 
     /// One reading in the contract's shape. `accuracy_m` is null when the
-    /// accuracy is unknown or negative. `mock` is sent only when iOS says the
-    /// reading was simulated: absent means unknown, never "not mocked".
+    /// accuracy is unknown or negative. `mock` is true when iOS says the
+    /// reading was simulated, false when iOS says it was not, and absent when
+    /// iOS gave no source information (unknown).
     static func reading(_ r: LocationReading) -> [String: Any] {
         var out: [String: Any] = [
             "lat": r.latitude,
@@ -133,7 +134,11 @@ public enum CheckInCapture {
             "accuracy_m": (r.accuracyM.isFinite && r.accuracyM >= 0) ? r.accuracyM as Any : NSNull(),
             "captured_at": isoString(r.timestamp),
         ]
-        if r.simulated { out["mock"] = true }
+        if r.simulated {
+            out["mock"] = true
+        } else if r.simulationKnown {
+            out["mock"] = false
+        }
         return out
     }
 

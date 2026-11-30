@@ -252,11 +252,20 @@ final class AddressModuleClient: @unchecked Sendable {
 
     /// The check-in's face session. Same shape as the in-run init-session;
     /// `environment` when the server includes it, for the capture's routing.
-    func checkInInitSession(token: AddressToken) async throws -> (session: CreateSessionResponse, environment: String?) {
+    /// The server code given to a window init-session that names no
+    /// environment. The capture cannot be routed without one, so it is an
+    /// error, never a guess at production.
+    static let missingEnvironmentCode = "environment_missing"
+
+    func checkInInitSession(token: AddressToken) async throws -> (session: CreateSessionResponse, environment: String) {
         guard let windowId = token.windowId else { throw FlowError(code: .unknown, message: "No window") }
         let r = try request("POST", Self.windowPath(windowId, "/check-ins/init-session"), token: token.token, body: ["purpose": CheckInCapture.purpose])
         let json = try await send(r)
-        return (try FlowsClient.decodeInitSession(json), (json as? [String: Any])?["environment"] as? String)
+        guard let environment = (json as? [String: Any])?["environment"] as? String,
+              environment == "sandbox" || environment == "production" else {
+            throw FlowError(code: .providerUnavailable, message: "The check-in session named no environment", serverCode: Self.missingEnvironmentCode)
+        }
+        return (try FlowsClient.decodeInitSession(json), environment)
     }
 
     /// The check-in: exactly `{burst, session_id}`. The server answers

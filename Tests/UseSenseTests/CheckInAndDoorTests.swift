@@ -43,7 +43,7 @@ final class CheckInCaptureTests: XCTestCase {
         XCTAssertEqual(burst["burst_id"] as? String, "b1")
         let readings = try XCTUnwrap(burst["readings"] as? [[String: Any]])
         XCTAssertEqual(readings.count, 2)
-        XCTAssertEqual(Set(readings[0].keys), ["lat", "lng", "accuracy_m", "captured_at"], "no mock key unless iOS said simulated; never attested")
+        XCTAssertEqual(Set(readings[0].keys), ["lat", "lng", "accuracy_m", "captured_at"], "no mock key when iOS gave no source information; never attested")
         XCTAssertEqual(readings[0]["lat"] as? Double, 6.6401, "oldest first")
         XCTAssertEqual(readings[1]["accuracy_m"] as? Double, 8)
         let at = try XCTUnwrap(readings[0]["captured_at"] as? String)
@@ -56,6 +56,29 @@ final class CheckInCaptureTests: XCTestCase {
         let burst = CheckInCapture.burst(id: "b", readings: [reading(6.64, 3.37, simulated: true)], now: now)
         let readings = try XCTUnwrap(burst["readings"] as? [[String: Any]])
         XCTAssertEqual(readings.first?["mock"] as? Bool, true)
+    }
+
+    func test_mockIsFalseWhenIOSSaysNotSimulated_andAbsentWhenUnknown() {
+        let known = LocationReading(latitude: 6.64, longitude: 3.37, accuracyM: 10, timestamp: now, simulated: false, simulationKnown: true)
+        XCTAssertEqual(CheckInCapture.reading(known)["mock"] as? Bool, false)
+        let unknown = LocationReading(latitude: 6.64, longitude: 3.37, accuracyM: 10, timestamp: now, simulated: false, simulationKnown: false)
+        XCTAssertNil(CheckInCapture.reading(unknown)["mock"])
+        let simulated = LocationReading(latitude: 6.64, longitude: 3.37, accuracyM: 10, timestamp: now, simulated: true, simulationKnown: true)
+        XCTAssertEqual(CheckInCapture.reading(simulated)["mock"] as? Bool, true)
+    }
+
+    func test_aCoreLocationReadingWithSourceInformationIsKnown() {
+        func location(simulated: Bool) -> CLLocation {
+            CLLocation(
+                coordinate: .init(latitude: 6.64, longitude: 3.37), altitude: 0, horizontalAccuracy: 10, verticalAccuracy: 0,
+                course: 0, courseAccuracy: 0, speed: 0, speedAccuracy: 0, timestamp: now,
+                sourceInfo: CLLocationSourceInformation(softwareSimulationState: simulated, andExternalAccessoryState: false)
+            )
+        }
+        let real = LocationCapture.reading(from: location(simulated: false))
+        XCTAssertTrue(real.simulationKnown)
+        XCTAssertEqual(CheckInCapture.reading(real)["mock"] as? Bool, false)
+        XCTAssertEqual(CheckInCapture.reading(LocationCapture.reading(from: location(simulated: true)))["mock"] as? Bool, true)
     }
 
     func test_unknownAccuracyIsNull_andDoesNotDropTheReading() throws {
