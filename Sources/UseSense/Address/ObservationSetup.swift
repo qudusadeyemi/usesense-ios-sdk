@@ -223,6 +223,9 @@ final class ObservationSetupFlow {
                     answer.window.unannouncedSlotStart = slot
                     answer.window.unannouncedSlotHours = hours
                 }
+                // The slot is in Place time: the unannounced config's zone
+                // when the answer named none.
+                if answer.window.timeZone == nil { answer.window.timeZone = spec.unannouncedTimeZone }
                 adopt(answer, activity)
                 _ = await show(.done(route: answer.window.route))
                 return .awaitingObservation(route: answer.window.route)

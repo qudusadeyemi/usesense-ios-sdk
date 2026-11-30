@@ -62,12 +62,15 @@ public final class ObservationActionSpec: Sendable, Equatable {
     /// The step's check-in slots in Place time (`check_in_slots`), when the
     /// config names them; the unannounced slot is picked inside them.
     let checkInSlots: [DailyPeriod]
+    /// The Place's zone sent with the unannounced check-in, for the slot
+    /// picker and its reminders before the window has its own.
+    let unannouncedTimeZone: String?
     /// The Phase 1 checkInConfig, for when the route is or becomes check_in.
     let checkIn: CheckInCaptureSpec?
 
     init(stepId: String?, windowId: String?, toolId: String?, profile: String, routes: [String], backgroundReady: Bool,
          backgroundConsent: ConsentText, activityConsent: ConsentText, headlineKey: String?, bodyKey: String?, stopKey: String?,
-         unannouncedSlotHours: Int?, checkInSlots: [DailyPeriod] = [], checkIn: CheckInCaptureSpec?) {
+         unannouncedSlotHours: Int?, checkInSlots: [DailyPeriod] = [], unannouncedTimeZone: String? = nil, checkIn: CheckInCaptureSpec?) {
         self.stepId = stepId
         self.windowId = windowId
         self.toolId = toolId
@@ -81,6 +84,7 @@ public final class ObservationActionSpec: Sendable, Equatable {
         self.stopKey = stopKey
         self.unannouncedSlotHours = unannouncedSlotHours
         self.checkInSlots = checkInSlots
+        self.unannouncedTimeZone = unannouncedTimeZone
         self.checkIn = checkIn
     }
 
@@ -88,7 +92,8 @@ public final class ObservationActionSpec: Sendable, Equatable {
         a.stepId == b.stepId && a.windowId == b.windowId && a.toolId == b.toolId && a.profile == b.profile && a.routes == b.routes
             && a.backgroundReady == b.backgroundReady && a.backgroundConsent == b.backgroundConsent && a.activityConsent == b.activityConsent
             && a.headlineKey == b.headlineKey && a.bodyKey == b.bodyKey && a.stopKey == b.stopKey
-            && a.unannouncedSlotHours == b.unannouncedSlotHours && a.checkInSlots == b.checkInSlots && a.checkIn == b.checkIn
+            && a.unannouncedSlotHours == b.unannouncedSlotHours && a.checkInSlots == b.checkInSlots
+            && a.unannouncedTimeZone == b.unannouncedTimeZone && a.checkIn == b.checkIn
     }
 
     var allowsPassive: Bool { routes.contains("passive") && backgroundReady }
@@ -108,7 +113,11 @@ public final class ObservationActionSpec: Sendable, Equatable {
         }
         let explain = config["explain"] as? [String: Any] ?? [:]
         let routes = (config["routes"] as? [String])?.filter { $0 == "passive" || $0 == "check_in" } ?? ["passive", "check_in"]
-        let unannounced = (config["unannounced_check_in"] as? [String: Any]).flatMap { ($0["slot_hours"] as? NSNumber)?.intValue }
+        // Contract section 1: `unannounced_check_in: false | {slot_hours,
+        // check_in_slots, time_zone}`; a top-level check_in_slots is only a fallback.
+        let u = config["unannounced_check_in"] as? [String: Any]
+        let unannounced = u.flatMap { ($0["slot_hours"] as? NSNumber)?.intValue }
+        let slots = (u?["check_in_slots"] as? [Any] ?? config["check_in_slots"] as? [Any] ?? []).compactMap(DailyPeriod.decode)
         var checkIn: CheckInCaptureSpec?
         if let fallback = raw["fallback"] as? [String: Any], (fallback["capture"] as? String) == "check_in" {
             // The Phase 1 check_in action the server nests in the action.
@@ -133,7 +142,8 @@ public final class ObservationActionSpec: Sendable, Equatable {
             bodyKey: CheckInCapture.text(explain["body_key"]),
             stopKey: CheckInCapture.text(explain["stop_key"]),
             unannouncedSlotHours: unannounced.flatMap { $0 > 0 ? $0 : nil },
-            checkInSlots: (config["check_in_slots"] as? [Any] ?? []).compactMap(DailyPeriod.decode),
+            checkInSlots: slots,
+            unannouncedTimeZone: CheckInCapture.text(u?["time_zone"]).flatMap { TimeZone(identifier: $0) == nil ? nil : $0 },
             checkIn: checkIn
         )
     }
@@ -844,7 +854,8 @@ enum UnannouncedCheckIn {
         var out: [String] = []
         for slot in slots {
             guard let s = DailyPeriod.minutes(slot.start), let e = DailyPeriod.minutes(slot.end) else { continue }
-            let length = (e - s + 1440) % 1440
+            // An end at or before its start runs past midnight.
+            let length = e > s ? e - s : e - s + 1440
             var offset = (60 - s % 60) % 60
             while offset + hours * 60 <= length {
                 let m = (s + offset) % 1440

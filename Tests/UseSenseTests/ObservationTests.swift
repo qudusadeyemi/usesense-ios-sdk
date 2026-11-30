@@ -1277,6 +1277,36 @@ final class ObservationPlaceTimeTests: XCTestCase {
         XCTAssertEqual(UnannouncedCheckIn.choices(spec: spec, hours: 3), ["08:00", "09:00"])
     }
 
+    /// Contract section 1 (final): the slots and the zone come inside
+    /// `unannounced_check_in`, exactly as the server sends them.
+    func test_unannouncedConfig_serverShape() async throws {
+        func spec(_ profile: String, _ slots: [[String: String]]) -> ObservationActionSpec {
+            ObservationActionSpec.decode(["kind": "capture", "capture": "observation", "toolId": "residency_digital", "window_id": "w1",
+                                          "observationConfig": ["profile": profile, "background_ready": true, "routes": ["passive", "check_in"],
+                                                                "check_in_slots": [["start": "01:00", "end": "02:00"]],
+                                                                "unannounced_check_in": ["slot_hours": 3, "check_in_slots": slots, "time_zone": "Africa/Lagos"]],
+                                          "fallback": ["kind": "capture", "capture": "check_in", "toolId": "residency_digital", "window_id": "w1"]])
+        }
+        let home = spec("home", [["start": "18:00", "end": "23:00"], ["start": "05:00", "end": "08:00"]])
+        XCTAssertEqual(home.checkInSlots, [DailyPeriod(start: "18:00", end: "23:00"), DailyPeriod(start: "05:00", end: "08:00")], "the nested slots win")
+        XCTAssertEqual(home.unannouncedTimeZone, "Africa/Lagos")
+        XCTAssertEqual(UnannouncedCheckIn.choices(spec: home, hours: 3), ["18:00", "19:00", "20:00", "05:00"])
+        let shop = spec("shop", [["start": "08:00", "end": "18:00"]])
+        XCTAssertEqual(UnannouncedCheckIn.choices(spec: shop, hours: 3), ["08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00"])
+        XCTAssertEqual(UnannouncedCheckIn.starts(in: [DailyPeriod(start: "20:00", end: "20:00")], hours: 3).count, 22, "end at its start: a full day")
+        XCTAssertEqual(UnannouncedCheckIn.starts(in: [DailyPeriod(start: "22:00", end: "06:00")], hours: 3), ["22:00", "23:00", "00:00", "01:00", "02:00", "03:00"])
+        // The window takes the config's zone when the answer names none.
+        var adopted: ObservationSetupAnswer?
+        let flow = ObservationSetupFlow(spec: home, source: FakePermissionSource(),
+                                        present: { if case .slot(_, let starts) = $0 { return .slot(starts[1]) }; return .primary },
+                                        recordConsent: { _ in true },
+                                        callSetup: { _ in ["window_id": "w1", "observation_token": "obs", "route": "passive"] },
+                                        startMonitoring: { ObservationMonitoring() }, adopt: { a, _ in adopted = a }, device: [:], capabilities: [])
+        _ = await flow.run()
+        XCTAssertEqual(adopted?.window.timeZone, "Africa/Lagos")
+        XCTAssertEqual(adopted?.window.unannouncedSlotStart, "19:00")
+    }
+
     /// Setup shows the picker with those choices and sends the start.
     func test_setup_picksSlot_andSendsIt() async throws {
         let source = FakePermissionSource()
