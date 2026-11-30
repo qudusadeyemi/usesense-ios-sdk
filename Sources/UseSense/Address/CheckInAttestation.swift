@@ -199,10 +199,20 @@ final class CheckInAttestor: @unchecked Sendable {
     /// tried once more with the new key, so the first check-in after a
     /// reinstall is still attested.
     func attestation(nonce: String?, burstId: String, sessionId: String, readingsText: String, scope: String, register: Register) async -> [String: Any]? {
-        guard let nonce, CheckInAttestation.isNonce(nonce), let service, service.isSupported else { return nil }
+        guard let nonce, CheckInAttestation.isNonce(nonce) else { return nil }
+        let hash = CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: readingsText)
+        guard let (keyId, assertion) = await assertion(clientDataHash: hash, scope: scope, register: register) else { return nil }
+        return CheckInAttestation.input(nonce: nonce, assertion: assertion, keyId: keyId)
+    }
+
+    /// Phase 2 (contract section 6): an assertion with the same key over
+    /// any clientDataHash (a batch's SHA-256(B)), or nil. Never throws, never
+    /// blocks an upload.
+    func assertion(clientDataHash hash: Data, scope: String, register: Register) async -> (keyId: String, assertion: Data)? {
+        guard let service, service.isSupported else { return nil }
         for round in 0..<2 {
-            switch await attempt(service, nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: readingsText, scope: scope, register: register) {
-            case .made(let input): return input
+            switch await attempt(service, hash: hash, scope: scope, register: register) {
+            case .made(let keyId, let assertion): return (keyId, assertion)
             case .keyRefused where round == 0:
                 rotate()
                 continue
@@ -217,12 +227,12 @@ final class CheckInAttestor: @unchecked Sendable {
     }
 
     private enum Attempt {
-        case made([String: Any])
+        case made(String, Data)
         case keyRefused
         case failed
     }
 
-    private func attempt(_ service: AppAttestService, nonce: String, burstId: String, sessionId: String, readingsText: String, scope: String, register: Register) async -> Attempt {
+    private func attempt(_ service: AppAttestService, hash: Data, scope: String, register: Register) async -> Attempt {
         do {
             let (keyId, registration) = try await keyAndRegistration(service)
             // nil: a face capture attested the key, which registered it.
@@ -237,11 +247,14 @@ final class CheckInAttestor: @unchecked Sendable {
                     // Not reached this time; the key may already be known.
                 }
             }
-            let hash = CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: readingsText)
-            let assertion = try await service.generateAssertion(keyId, clientDataHash: hash)
-            return .made(CheckInAttestation.input(nonce: nonce, assertion: assertion, keyId: keyId))
+            // The counter rule: one assertion at a time on this key, made
+            // under the store's gate, so a check-in and a batch never race
+            // (the server needs each key's counter to increase).
+            let store = self.store
+            let assertion = try await store.serialized { try await service.generateAssertion(keyId, clientDataHash: hash) }
+            return .made(keyId, assertion)
         } catch {
-            USTrace.log("address check-in attestation not made: \(error)")
+            USTrace.log("address attestation not made: \(error)")
             return isInvalidKey(error) ? .keyRefused : .failed
         }
     }

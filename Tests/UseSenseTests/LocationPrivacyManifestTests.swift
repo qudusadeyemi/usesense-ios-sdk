@@ -33,6 +33,21 @@ final class LocationPrivacyManifestTests: XCTestCase {
         }
     }
 
+    /// Phase 2: motion activity (fitness) during background observation,
+    /// and the system boot time read for the heartbeat's boot_at.
+    func test_declaresFitness_andSystemBootTime_forObservation() throws {
+        let entry = try XCTUnwrap(
+            try collectedTypes().first { $0["NSPrivacyCollectedDataType"] as? String == "NSPrivacyCollectedDataTypeFitness" },
+            "NSPrivacyCollectedDataTypeFitness is not declared"
+        )
+        XCTAssertEqual(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool, true)
+        XCTAssertEqual(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool, false)
+        let url = try XCTUnwrap(Bundle.useSenseResources.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"))
+        let root = try XCTUnwrap(try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: Any])
+        let apis = try XCTUnwrap(root["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        XCTAssertNotNil(apis.first { $0["NSPrivacyAccessedAPIType"] as? String == "NSPrivacyAccessedAPICategorySystemBootTime" })
+    }
+
     func test_declaresPhotos_forTheFrontageAndDocumentPhotos() throws {
         let entry = try XCTUnwrap(
             try collectedTypes().first { $0["NSPrivacyCollectedDataType"] as? String == "NSPrivacyCollectedDataTypePhotosorVideos" },

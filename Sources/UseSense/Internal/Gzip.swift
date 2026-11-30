@@ -20,6 +20,15 @@ enum Gzip {
     private static let header: [UInt8] = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]
 
     static func compress(_ data: Data) -> Data? {
+        guard let out = frame(data) else { return nil }
+        // Only worth sending if it actually got smaller.
+        return out.count < data.count ? out : nil
+    }
+
+    /// Always gzip, whatever the size: for a route that requires
+    /// `Content-Encoding: gzip` (the address batches). Nil only when
+    /// compression itself fails.
+    static func frame(_ data: Data) -> Data? {
         guard !data.isEmpty else { return nil }
 
         guard let deflated = rawDeflate(data) else { return nil }
@@ -34,8 +43,7 @@ enum Gzip {
         withUnsafeBytes(of: &crc) { out.append(contentsOf: $0) }
         withUnsafeBytes(of: &size) { out.append(contentsOf: $0) }
 
-        // Only worth sending if it actually got smaller.
-        return out.count < data.count ? out : nil
+        return out
     }
 
     /// Raw DEFLATE stream (no zlib or gzip wrapper) via the Compression framework.

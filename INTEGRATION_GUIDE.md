@@ -218,6 +218,11 @@ results. See "Silent device check (Your KYC)" in the README (SDK 4.13.0+).
   - **Correction**: Users can request re-enrollment if their template is outdated.
 - The SDK includes a privacy manifest (`PrivacyInfo.xcprivacy`) declaring all data collection for App Store compliance.
 
+## Address checks over a few nights
+
+Human at Address can confirm an address in the background over a few nights. It needs Info.plist keys, a launch
+call and App Store privacy answers in your app: see [docs/address-observation](docs/address-observation/README.md).
+
 ## Going to Production
 
 ### Pre-Launch Checklist

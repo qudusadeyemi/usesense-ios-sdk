@@ -260,6 +260,9 @@ public enum PendingAction: Sendable, Equatable {
     /// Door capture by frontage photos (HaA spec 9.6). Sent only to a client
     /// that declared `door_photo_v1`.
     case captureDoorPhoto(spec: DoorPhotoCaptureSpec)
+    /// Background observation setup (HaA Phase 2 contract section 1). Sent
+    /// only to a client that declared `residency_observation_v1`.
+    case captureObservation(spec: ObservationActionSpec)
     /// Device Trust with no camera: post the device's signals with `nonce`.
     case captureDevice(toolId: String?, nonce: String?)
     case info(InfoAction)
@@ -326,9 +329,14 @@ public enum PendingAction: Sendable, Equatable {
                 return .captureCheckIn(spec: CheckInCaptureSpec.decode(raw))
             case "door":
                 return .captureDoorPhoto(spec: DoorPhotoCaptureSpec.decode(raw))
+            case "observation":
+                return .captureObservation(spec: ObservationActionSpec.decode(raw))
             default:
                 throw FlowError(code: .unsupportedAction, message: "Unknown capture variant: \(capture)")
             }
+        case "observation":
+            // The contract's shape: `{kind: "observation", step_id, window_id, observationConfig}`.
+            return .captureObservation(spec: ObservationActionSpec.decode(raw))
         case "info":
             return .info(try InfoAction.decode(raw))
         case "redirect_to_consent":
@@ -490,6 +498,11 @@ public struct FlowRunResult: Sendable, Equatable {
     public let flowRunId: String
     public let state: FlowRunState
     public let outcome: FlowOutcome?
+    /// True when the run handed back after background observation setup
+    /// (HaA SDK-39): state `pending`, the server's outcome
+    /// `awaiting_observation`. The check goes on over the next few nights;
+    /// `UseSenseAddress.status()` and `open(from:)` show its progress.
+    public var awaitingObservation: Bool = false
 }
 
 /// Options for `UseSenseFlows.run(...)`. flowRunId + sdkToken come from the

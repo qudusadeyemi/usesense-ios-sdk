@@ -1,0 +1,1128 @@
+//
+//  ObservationTests.swift
+//  UseSenseTests
+//
+//  Human at Address Phase 2 on iOS: haa-phase2-contract.md sections 1 to 10
+//  and spec 8.4 to 8.8, 8.10 to 8.12, driven with fakes for
+//  CLLocationManager, BGTaskScheduler, CMMotionActivityManager, the
+//  connected Wi-Fi network, the notification centre and URLSession.
+//
+
+import XCTest
+import Compression
+import CoreLocation
+import UserNotifications
+import CryptoKit
+@testable import UseSenseSDK
+
+// MARK: - Fakes
+
+final class FakeObsLocationManager: ObservationLocationManaging {
+    weak var delegate: CLLocationManagerDelegate?
+    var authorization: LocationAuthorization = .always
+    var isPrecise = true
+    var servicesEnabled = true
+    var regionMonitoringAvailable = true
+    var regions: [String: (lat: Double, lng: Double, radius: Double)] = [:]
+    var visits = false
+    var significantChange = false
+    var locationRequests = 0
+    var regionIdentifiers: Set<String> { Set(regions.keys) }
+    func requestWhenInUseAuthorization() {}
+    func requestAlwaysAuthorization() {}
+    func startMonitoringRegion(id: String, lat: Double, lng: Double, radiusM: Double) { regions[id] = (lat, lng, radiusM) }
+    func stopMonitoringRegion(id: String) { regions[id] = nil }
+    func startMonitoringVisits() { visits = true }
+    func stopMonitoringVisits() { visits = false }
+    func startMonitoringSignificantLocationChanges() { significantChange = true }
+    func stopMonitoringSignificantLocationChanges() { significantChange = false }
+    func requestLocation() { locationRequests += 1 }
+}
+
+final class FakeObsScheduler: ObservationTaskScheduling {
+    var handlers: [String: (ObservationBackgroundTask) -> Void] = [:]
+    var pending: [String: Date?] = [:]
+    func register(_ id: String, handler: @escaping (ObservationBackgroundTask) -> Void) -> Bool { handlers[id] = handler; return true }
+    func submit(_ id: String, earliest: Date?, requiresNetwork: Bool) -> Bool { pending[id] = earliest; return true }
+    func cancel(_ id: String) { pending[id] = nil }
+}
+
+final class FakeObsTask: ObservationBackgroundTask {
+    var expirationHandler: (() -> Void)?
+    var completed: Bool?
+    func setTaskCompleted(success: Bool) { completed = success }
+}
+
+final class FakeObsMotion: ObservationMotion {
+    var isAvailable = true
+    var authorization: PermissionState = .granted
+    var samplesToReturn: [ActivitySample] = []
+    var queries = 0
+    func requestAccess() async {}
+    func samples(from: Date, to: Date) async -> [ActivitySample] { queries += 1; return samplesToReturn }
+}
+
+final class FakeObsWifi: ObservationWifiReading {
+    var bssid: String?
+    func connectedBSSID() async -> String? { bssid }
+}
+
+final class FakeObsDevice: ObservationDevice {
+    var powerValue = ObservationPower(batteryPct: 80, charging: false, lowPowerMode: false, backgroundRefresh: "available")
+    var notificationState: PermissionState = .granted
+    var isActive = false
+    var uptime: TimeInterval = 3600
+    var begun = 0
+    var ended = 0
+    func power() -> ObservationPower { powerValue }
+    func notifications() async -> PermissionState { notificationState }
+    func requestNotifications() async { notificationState = .granted }
+    func beginBackgroundWork() -> UIBackgroundTaskIdentifier { begun += 1; return UIBackgroundTaskIdentifier(rawValue: begun) }
+    func endBackgroundWork(_ id: UIBackgroundTaskIdentifier) { ended += 1 }
+}
+
+final class FakeObsCenter: AddressNotificationCenter {
+    var status: UNAuthorizationStatus = .authorized
+    var requests: [String: UNNotificationRequest] = [:]
+    func authorization() async -> UNAuthorizationStatus { status }
+    func requestAuthorization() async -> Bool { true }
+    func pendingIdentifiers() async -> [String] { Array(requests.keys) }
+    func add(_ request: UNNotificationRequest) async throws { requests[request.identifier] = request }
+    func removePending(_ identifiers: [String]) { identifiers.forEach { requests[$0] = nil } }
+}
+
+final class FakeAttestService: AppAttestService {
+    var isSupported = true
+    var assertionHashes: [Data] = []
+    func generateKey() async throws -> String { "a2V5LWlkLTAwMDE=" }
+    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data { Data("attestation".utf8) }
+    func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
+        assertionHashes.append(clientDataHash)
+        return Data("assertion".utf8)
+    }
+}
+
+/// URLSession in a box: records every request, answers from a script.
+final class FakeObsHTTP: @unchecked Sendable {
+    var requests: [URLRequest] = []
+    var answers: [(Int, [String: Any])] = []
+    var fallback: (Int, [String: Any]) = (200, ["ack": NSNull(), "command": "continue", "health": "working", "route": "passive"])
+
+    lazy var client = ObservationClient { [unowned self] request in
+        self.requests.append(request)
+        let (status, body) = self.answers.isEmpty ? self.fallback : self.answers.removeFirst()
+        var answer = body
+        if status == 200, request.url?.path.hasSuffix("/batches") == true, answer["ack"] == nil || answer["ack"] is NSNull,
+           let batchId = request.value(forHTTPHeaderField: "Idempotency-Key") {
+            answer["ack"] = batchId
+        }
+        let data = try JSONSerialization.data(withJSONObject: answer)
+        return (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+
+    var batches: [URLRequest] { requests.filter { $0.url?.path == "/v1/address/ingest/batches" } }
+    var heartbeats: [URLRequest] { requests.filter { $0.url?.path == "/v1/address/ingest/heartbeats" } }
+}
+
+enum ObsTestSupport {
+    static func gunzip(_ data: Data) -> Data? {
+        guard data.count > 18, data[0] == 0x1f, data[1] == 0x8b else { return nil }
+        let deflated = data.subdata(in: 10..<(data.count - 8))
+        let size = data.suffix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        var out = Data(count: Int(UInt32(littleEndian: size)) + 16)
+        let n = out.withUnsafeMutableBytes { dst in
+            deflated.withUnsafeBytes { src in
+                compression_decode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, dst.count,
+                                          src.bindMemory(to: UInt8.self).baseAddress!, src.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        return n > 0 ? out.prefix(n) : nil
+    }
+
+    static func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
+
+    static func json(_ data: Data?) -> [String: Any] {
+        (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+    }
+
+    static func tempQueue(now: @escaping () -> Date = Date.init) -> ObservationQueue {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("obs-\(UUID().uuidString)").appendingPathComponent("queue.sqlite")
+        return ObservationQueue(url: url, sealer: ObservationSealer(keyStorage: InMemoryAddressSecretStorage()), now: now)!
+    }
+
+    static func fix(_ lat: Double = 6.601234, _ lng: Double = 3.351511, acc: Double = 12.5, at: Date, simulated: Bool = false) -> ObservationFix {
+        ObservationFix(lat: lat, lng: lng, accuracyM: acc, capturedAt: at, simulated: simulated, altitudeM: 41.2, speedMps: 0)
+    }
+}
+
+// MARK: - Wire shapes (contract sections 1 to 7)
+
+final class ObservationWireTests: XCTestCase {
+    private let utc: Calendar = { var c = Calendar(identifier: .gregorian); c.timeZone = TimeZone(identifier: "UTC")!; return c }()
+    private func at(_ s: String) -> Date { CheckInCapture.date(s)! }
+
+    /// Contract section 4's worked example, pinned. The server pins the same
+    /// two values. The example's BSSID is itself locally administered (0xAA
+    /// has the 0x02 bit set), so a phone never sends it: the hash is pinned
+    /// on the message, and the BSSID rule on its own.
+    func test_radioHash_workedExamplePinned() {
+        XCTAssertEqual(RadioHash.h("wifi|aa:bb:cc:dd:ee:ff", pepper: "sense-pepper-v1"), "b5b889873f779a283fe1f421246b5d45")
+        XCTAssertEqual(RadioHash.cell(rat: "lte", mcc: 621, mnc: 30, area: 12345, cid: 67890123, pepper: "sense-pepper-v1"),
+                       "26cf73e4c1a5d3ae53cfddf4bd75c470")
+        XCTAssertEqual(RadioHash.normalisedBSSID("0:1A:2B:3C:4D:5E"), "00:1a:2b:3c:4d:5e", "lowercase, colon separated, two digits")
+        XCTAssertEqual(RadioHash.wifi(bssid: "00:1A:2B:3C:4D:5E", pepper: "sense-pepper-v1"), RadioHash.h("wifi|00:1a:2b:3c:4d:5e", pepper: "sense-pepper-v1"))
+        XCTAssertNil(RadioHash.wifi(bssid: "AA:BB:CC:DD:EE:FF", pepper: "p"), "locally administered: skipped")
+        XCTAssertNil(RadioHash.wifi(bssid: "02:00:00:00:00:00", pepper: "p"), "randomised: skipped")
+        XCTAssertNil(RadioHash.wifi(bssid: "not-a-bssid", pepper: "p"))
+    }
+
+    /// SDK-21: every state, precision included; while-in-use and approximate
+    /// both count as not working.
+    func test_permissionMapping_approximateCountsAsNotWorking() {
+        XCTAssertTrue(PermissionMapping.location(.notDetermined) == (.notAsked, .notAsked))
+        XCTAssertTrue(PermissionMapping.location(.whenInUse) == (.granted, .whileInUse))
+        XCTAssertTrue(PermissionMapping.location(.always) == (.granted, .granted))
+        XCTAssertTrue(PermissionMapping.location(.denied) == (.denied, .denied))
+        XCTAssertTrue(PermissionMapping.location(.restricted) == (.restricted, .restricted))
+        XCTAssertEqual(PermissionMapping.motion(rawStatus: 3, available: true), .granted)
+        XCTAssertEqual(PermissionMapping.motion(rawStatus: 3, available: false), .unavailable)
+        XCTAssertEqual(PermissionMapping.notifications(rawStatus: 0), .notAsked)
+        XCTAssertEqual(PermissionMapping.notifications(rawStatus: 3), .granted)
+        let working = ObservationPermissions(location: .granted, precise: true, backgroundLocation: .granted, activity: .granted, notifications: .granted)
+        XCTAssertTrue(working.isWorking)
+        XCTAssertNil(working.notWorkingReason)
+        var approximate = working
+        approximate.precise = false
+        XCTAssertFalse(approximate.isWorking, "approximate precision counts as not working")
+        XCTAssertEqual(approximate.json["precision"] as? String, "approximate")
+        XCTAssertNotNil(approximate.notWorkingReason)
+        var inUse = working
+        inUse.backgroundLocation = .whileInUse
+        XCTAssertFalse(inUse.isWorking)
+        XCTAssertEqual(inUse.json["background_location"] as? String, "while_in_use")
+    }
+
+    /// Contract section 4: a mocked reading carries no position; a fix older
+    /// than 60 s at capture is discarded (SDK-13).
+    func test_reading_mockWithoutPosition_and60sRule() throws {
+        let now = at("2026-12-02T22:00:00Z")
+        let mock = try XCTUnwrap(ObservationWire.reading(ObsTestSupport.fix(at: now.addingTimeInterval(-5), simulated: true), capturedAt: now))
+        XCTAssertNil(mock["lat"])
+        XCTAssertNil(mock["lng"])
+        XCTAssertTrue(mock["accuracy_m"] is NSNull)
+        XCTAssertEqual(mock["mock"] as? Bool, true)
+        XCTAssertEqual(Set(mock.keys), ["captured_at", "accuracy_m", "mock"])
+        XCTAssertNil(ObservationWire.reading(ObsTestSupport.fix(at: now.addingTimeInterval(-61)), capturedAt: now), "older than 60 s: discarded")
+        XCTAssertNotNil(ObservationWire.reading(ObsTestSupport.fix(at: now.addingTimeInterval(-60)), capturedAt: now))
+        XCTAssertNil(ObservationWire.reading(ObsTestSupport.fix(acc: -1, at: now), capturedAt: now), "an invalid position is dropped")
+        let real = try XCTUnwrap(ObservationWire.reading(ObsTestSupport.fix(6.6012345, 3.3515114, acc: 12.46, at: now), capturedAt: now))
+        XCTAssertEqual(real["lat"] as? Double, 6.601235)
+        XCTAssertEqual(real["accuracy_m"] as? Double, 12.5)
+        XCTAssertEqual(real["mock"] as? Bool, false)
+        XCTAssertEqual(real["provider"] as? String, "core_location")
+        XCTAssertEqual(real["captured_at"] as? String, "2026-12-02T22:00:00.000Z")
+    }
+
+    /// SDK-15: a CLVisit goes into the burst's `visit` field; a burst with
+    /// nothing left is dropped, one with only a visit is kept.
+    func test_visitIntoBurst_andEmptyBurstDropped() throws {
+        let now = at("2026-12-02T22:00:00Z")
+        let visit = ObservationVisit(arrival: at("2026-12-02T19:00:00Z"), departure: .distantFuture, lat: 6.6, lng: 3.35, accuracyM: 50)
+        let b = try XCTUnwrap(ObservationWire.burst(trigger: "visit", fixes: [], visit: visit, capturedAt: now))
+        let v = try XCTUnwrap(b["visit"] as? [String: Any])
+        XCTAssertEqual(v["arrival"] as? String, "2026-12-02T19:00:00.000Z")
+        XCTAssertTrue(v["departure"] is NSNull, "CLVisit's distant future means not departed yet")
+        XCTAssertEqual(v["accuracy_m"] as? Double, 50)
+        XCTAssertEqual(b["trigger"] as? String, "visit")
+        XCTAssertNil(ObservationWire.burst(trigger: "periodic", fixes: [ObsTestSupport.fix(at: now.addingTimeInterval(-300))], capturedAt: now),
+                     "no reading left, no visit, radio or activity: dropped")
+        let many = (0..<8).map { ObsTestSupport.fix(at: now.addingTimeInterval(Double(-$0))) }
+        XCTAssertEqual(ObservationWire.readingCount(ObservationWire.burst(trigger: "periodic", fixes: many, capturedAt: now)!), 5, "up to 5 per burst")
+    }
+
+    /// SDK-19: region and visit events at any hour inside the collection
+    /// period; significant changes and periodic wakes only in the daily
+    /// period plus the margin.
+    func test_collectionGating() {
+        var w = ObservationWindow(windowId: "w1", route: "passive")
+        w.collectFrom = at("2026-12-01T12:00:00Z")
+        w.collectUntil = at("2026-12-05T12:00:00Z")
+        w.dailyPeriod = DailyPeriod(start: "21:00", end: "06:00")
+        w.periodMarginMinutes = 60
+        XCTAssertFalse(w.allows(trigger: "significant_change", at: at("2026-12-02T14:00:00Z"), calendar: utc))
+        XCTAssertTrue(w.allows(trigger: "significant_change", at: at("2026-12-02T20:15:00Z"), calendar: utc), "an hour before")
+        XCTAssertTrue(w.allows(trigger: "periodic", at: at("2026-12-03T03:00:00Z"), calendar: utc))
+        XCTAssertTrue(w.allows(trigger: "periodic", at: at("2026-12-03T06:59:00Z"), calendar: utc), "an hour after")
+        XCTAssertFalse(w.allows(trigger: "periodic", at: at("2026-12-03T07:01:00Z"), calendar: utc))
+        XCTAssertTrue(w.allows(trigger: "geofence_enter", at: at("2026-12-02T14:00:00Z"), calendar: utc), "arrival at any hour")
+        XCTAssertTrue(w.allows(trigger: "visit", at: at("2026-12-02T14:00:00Z"), calendar: utc))
+        XCTAssertFalse(w.allows(trigger: "geofence_enter", at: at("2026-12-01T11:00:00Z"), calendar: utc), "before collect_from")
+        XCTAssertFalse(w.allows(trigger: "geofence_enter", at: at("2026-12-05T12:00:00Z"), calendar: utc), "from collect_until")
+        var stopped = w
+        stopped.stopped = true
+        XCTAssertFalse(stopped.allows(trigger: "geofence_enter", at: at("2026-12-02T22:00:00Z"), calendar: utc))
+        var checkIn = w
+        checkIn.route = "check_in"
+        XCTAssertFalse(checkIn.allows(trigger: "geofence_enter", at: at("2026-12-02T22:00:00Z"), calendar: utc))
+    }
+
+    /// Section 7: every field present is applied; stop, then route.
+    func test_envelope_everyCommand() throws {
+        var w = ObservationWindow(windowId: "w1", route: "passive")
+        w.geofence = ObservationGeofence(lat: 6.6, lng: 3.35, radiusM: 150, outerRadiusM: 500)
+        let retune = try XCTUnwrap(ObservationEnvelope.decode([
+            "ack": "b1", "command": "continue", "health": "degraded", "route": "passive",
+            "retune": ["cadence": ["still_seconds": 1200], "geofence": ["centre": ["lat": 6.61, "lng": 3.36], "radius_m": 150],
+                       "collect_until": "2026-12-09T12:00:00Z", "daily_period": ["start": "20:00", "end": "07:00"], "radio": ["wifi": true]],
+            "prompts": [["notification_id": "n1", "template": "T", "title": "Hi", "body": "Body", "actions": [], "expires_at": "2026-12-09T12:00:00Z", "time_zone": "Africa/Lagos"]],
+        ]))
+        let r1 = retune.apply(to: &w)
+        XCTAssertFalse(r1.stop)
+        XCTAssertTrue(r1.regionChanged)
+        XCTAssertEqual(w.geofence?.lat, 6.61)
+        XCTAssertEqual(w.stillSeconds, 1200)
+        XCTAssertEqual(w.collectUntil, at("2026-12-09T12:00:00Z"))
+        XCTAssertEqual(w.dailyPeriod, DailyPeriod(start: "20:00", end: "07:00"))
+        XCTAssertTrue(w.radioWifi)
+        XCTAssertEqual(w.health, "degraded")
+        XCTAssertEqual(retune.prompts.map(\.notificationId), ["n1"])
+
+        let stop = try XCTUnwrap(ObservationEnvelope.decode(["ack": NSNull(), "command": "stop", "stop_reason": "customer", "health": "working", "route": "passive"]))
+        var s = w
+        XCTAssertTrue(stop.apply(to: &s).stop)
+        XCTAssertEqual(s.stopReason, "customer")
+
+        let route = try XCTUnwrap(ObservationEnvelope.decode(["ack": "b2", "command": "continue", "health": "working", "route": "check_in"]))
+        var c = w
+        XCTAssertTrue(route.apply(to: &c).stop, "route check_in stops background collection")
+        XCTAssertEqual(c.route, "check_in")
+        XCTAssertFalse(c.isCollecting)
+
+        let prompt = try XCTUnwrap(ObservationEnvelope.decode(["command": "prompt", "prompts": [["notification_id": "n2", "title": "t", "body": "b"]], "route": "passive"]))
+        var p = w
+        XCTAssertFalse(prompt.apply(to: &p).stop)
+        XCTAssertEqual(prompt.prompts.count, 1)
+    }
+
+    /// Contract section 6: B and SHA-256(B) over the uncompressed body, and
+    /// the body as sent is the gzip of exactly those bytes.
+    func test_batchBody_gzip_andSignedText() throws {
+        let body = try ObservationBatch.body(batchId: "11111111-2222-4333-8444-555555555555", windowId: "w1", seq: 41, pepperVersion: 1,
+                                             bursts: [["burst_id": "b", "trigger": "periodic", "readings": []]], dropped: 3,
+                                             droppedSince: at("2026-12-02T00:00:00Z"), heartbeat: ["at": "x"])
+        let o = ObsTestSupport.json(body)
+        XCTAssertEqual(o["seq"] as? Int, 41)
+        XCTAssertEqual((o["sdk"] as? [String: Any])?["platform"] as? String, "ios")
+        XCTAssertEqual((o["sdk"] as? [String: Any])?["module"] as? String, "address-1")
+        XCTAssertEqual((o["dropped"] as? [String: Any])?["readings"] as? Int, 3)
+        XCTAssertEqual(o["pepper_version"] as? Int, 1)
+        let text = ObservationBatch.signedText(batchId: "11111111-2222-4333-8444-555555555555", windowId: "w1", seq: 41, body: body)
+        XCTAssertEqual(text, "usesense-batch-v1|11111111-2222-4333-8444-555555555555|w1|41|" + ObsTestSupport.hex(Data(SHA256.hash(data: body))))
+        XCTAssertEqual(ObservationBatch.clientDataHash(batchId: "11111111-2222-4333-8444-555555555555", windowId: "w1", seq: 41, body: body),
+                       Data(SHA256.hash(data: Data(text.utf8))))
+        let gz = try XCTUnwrap(Gzip.frame(body))
+        XCTAssertEqual(ObsTestSupport.gunzip(gz), body, "the server hashes the gunzipped bytes: the same bytes")
+        XCTAssertNotNil(Gzip.frame(Data("x".utf8)), "always gzip, even when it grows")
+        let header = try XCTUnwrap(ObservationBatch.attestationHeader(keyId: "k", assertion: Data("a".utf8)))
+        let decoded = ObsTestSupport.json(Data(base64Encoded: header))
+        XCTAssertEqual(decoded["kind"] as? String, "app_attest")
+        XCTAssertEqual(decoded["key_id"] as? String, "k")
+        XCTAssertEqual(decoded["assertion"] as? String, Data("a".utf8).base64EncodedString())
+    }
+
+    /// The window survives a relaunch exactly (stored as a plain JSON object).
+    func test_windowStorage_roundTrips() {
+        var w = ObservationWindow(windowId: "w1", profile: "shop", route: "passive")
+        w.collectFrom = at("2026-12-01T00:00:00Z"); w.collectUntil = at("2026-12-08T00:00:00Z"); w.lastUploadAt = at("2026-12-02T00:00:00Z")
+        w.dailyPeriod = DailyPeriod(start: "21:00", end: "06:00"); w.geofence = ObservationGeofence(lat: 6.6, lng: 3.35, radiusM: 150, outerRadiusM: nil)
+        w.pepper = "p"; w.radioWifi = true; w.activityConsented = true; w.haltedToken = "obs_x"; w.batchReadingLimit = 7; w.failures = 2
+        let store = ObservationStateStore(storage: InMemoryAddressSecretStorage())
+        store.save(ObservationState(windows: [w], monitoring: ObservationMonitoring(region: true, visit: true, significantChange: false)))
+        let loaded = store.load()
+        XCTAssertEqual(loaded.monitoring, ObservationMonitoring(region: true, visit: true, significantChange: false))
+        XCTAssertEqual(loaded.windows.count, 1)
+        XCTAssertEqual(loaded.windows.first.map { NSDictionary(dictionary: $0.stored) }, NSDictionary(dictionary: w.stored))
+    }
+
+    func test_backoff_1MinuteTo1Hour() {
+        XCTAssertEqual(ObservationBackoff.delay(failures: 1), 60)
+        XCTAssertEqual(ObservationBackoff.delay(failures: 2), 120)
+        XCTAssertEqual(ObservationBackoff.delay(failures: 6), 1920)
+        XCTAssertEqual(ObservationBackoff.delay(failures: 7), 3600)
+        XCTAssertEqual(ObservationBackoff.delay(failures: 40), 3600)
+    }
+
+    /// Contract section 1, both shapes the server may send.
+    func test_observationAction_decodes() throws {
+        let raw: [String: Any] = [
+            "kind": "observation", "step_id": "s1", "window_id": "w1",
+            "observationConfig": [
+                "profile": "home", "routes": ["passive", "check_in"], "background_ready": true,
+                "consent_texts": ["background_location": ["text_version": "address.background_location.v1", "screen_id": "address.setup.background_location"]],
+                "unannounced_check_in": ["slot_hours": 3],
+                "check_in": ["attestation_nonce": "an_x"],
+            ],
+        ]
+        guard case .captureObservation(let spec) = try PendingAction.decode(raw) else { return XCTFail("not observation") }
+        XCTAssertEqual(spec.windowId, "w1")
+        XCTAssertTrue(spec.allowsPassive)
+        XCTAssertEqual(spec.backgroundConsent.textVersion, "address.background_location.v1", "the server's text version, never our own")
+        XCTAssertEqual(spec.backgroundConsent.screenId, "address.setup.background_location")
+        XCTAssertEqual(spec.activityConsent, ObservationActionSpec.defaultActivityConsent)
+        XCTAssertEqual(spec.unannouncedSlotHours, 3)
+        XCTAssertNotNil(spec.checkIn)
+        guard case .captureObservation(let capture) = try PendingAction.decode(["kind": "capture", "capture": "observation", "toolId": "residency_digital",
+                                                                                "fallback": ["kind": "capture", "capture": "check_in", "toolId": "residency_digital", "window_id": "w9"]]) else {
+            return XCTFail("capture shape")
+        }
+        XCTAssertFalse(capture.allowsPassive, "background_ready absent: check-ins only")
+        XCTAssertEqual(capture.checkIn?.windowId, "w9", "the nested Phase 1 check_in fallback")
+    }
+
+    /// SDK-5: observation is announced only when it can work here.
+    func test_capabilities_announcedOnlyWhenObservationCanWork() {
+        var host = FlowRunnerCapability.Host(hasLocationPurposeString: true, hasCameraPurposeString: true, hasFrontCamera: true, hasRearCamera: true)
+        XCTAssertFalse(FlowRunnerCapability.declared(host: host).contains("residency_observation_v1"))
+        host.canObserve = true
+        XCTAssertEqual(FlowRunnerCapability.declared(host: host).filter { $0.hasSuffix("_v1") && ["residency_observation_v1", "visit_v1", "activity_v1", "radio_wifi_v1"].contains($0) },
+                       ["residency_observation_v1", "visit_v1"])
+        host.hasMotion = true
+        host.wifiEntitled = true
+        let caps = FlowRunnerCapability.declared(host: host)
+        XCTAssertTrue(caps.contains("activity_v1"))
+        XCTAssertTrue(caps.contains("radio_wifi_v1"))
+        XCTAssertFalse(caps.contains("radio_cell_v1"), "iOS reads no cells")
+        XCTAssertFalse(caps.contains("pressure_v1"), "pressure is foreground only")
+    }
+
+    func test_activity_attachedAtUploadTime() {
+        let samples = [ActivitySample(start: at("2026-12-02T20:00:00Z"), type: "walking", confidence: 60),
+                       ActivitySample(start: at("2026-12-02T21:00:00Z"), type: "still", confidence: 90)]
+        let bursts: [[String: Any]] = [["burst_id": "a", "readings": [["captured_at": "2026-12-02T21:30:00.000Z"]]],
+                                       ["burst_id": "b", "readings": [["captured_at": "2026-12-02T19:30:00.000Z"]]]]
+        let out = ActivityMapping.attach(samples, to: bursts)
+        XCTAssertEqual((out[0]["activity"] as? [String: Any])?["type"] as? String, "still")
+        XCTAssertNil(out[1]["activity"], "nothing known before the first sample")
+        XCTAssertEqual(ActivityMapping.type(automotive: true, cycling: false, running: false, walking: true, stationary: false), "in_vehicle")
+        XCTAssertEqual(ActivityMapping.type(automotive: false, cycling: false, running: false, walking: false, stationary: true), "still")
+    }
+}
+
+// MARK: - The queue (section 10)
+
+final class ObservationQueueTests: XCTestCase {
+    private func burst(_ n: Int, at: Date) -> [String: Any] {
+        ["burst_id": UUID().uuidString.lowercased(), "trigger": "periodic",
+         "readings": (0..<n).map { _ in ["lat": 6.601234, "lng": 3.351511, "accuracy_m": 10.0, "captured_at": CheckInCapture.isoString(at), "mock": false] }]
+    }
+
+    private func build(_ w: String) -> (String, Int, [[String: Any]], Int, Date?) throws -> Data {
+        { id, seq, bursts, dropped, since in
+            try ObservationBatch.body(batchId: id, windowId: w, seq: seq, pepperVersion: 1, bursts: bursts, dropped: dropped, droppedSince: since, heartbeat: [:])
+        }
+    }
+
+    /// SDK-27: 5,000 readings, the oldest dropped first and counted.
+    func test_readingCap_dropsOldestAndCounts() {
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let q = ObsTestSupport.tempQueue(now: { now })
+        for i in 0..<1001 {
+            q.add(burst: burst(5, at: now.addingTimeInterval(Double(i))), windowId: "w1")
+        }
+        XCTAssertEqual(q.depth(windowId: "w1"), 5000)
+        XCTAssertEqual(q.dropped(windowId: "w1").readings, 5, "one burst (5 readings) over the cap")
+        let first = q.pendingBursts(windowId: "w1").first.map { ObservationWire.burstTime($0.burst) }
+        XCTAssertEqual(first ?? nil, now.addingTimeInterval(1), "the oldest went")
+        now = now.addingTimeInterval(8 * 24 * 3600)
+        q.add(burst: burst(1, at: now), windowId: "w1")
+        XCTAssertEqual(q.depth(windowId: "w1"), 1, "older than 7 days: dropped")
+        XCTAssertEqual(q.dropped(windowId: "w1").readings, 5005)
+    }
+
+    /// Batches: seq from 1, +1 per new batch; a frozen batch is retried with
+    /// the same id and bytes; ack deletes; 400 discards and counts.
+    func test_batches_seqRetryAckAndDiscard() throws {
+        let now = Date()
+        let q = ObsTestSupport.tempQueue(now: { now })
+        q.add(burst: burst(3, at: now), windowId: "w1")
+        let b1 = try XCTUnwrap(q.freezeBatch(windowId: "w1", maxReadings: 200, build: build("w1"), fits: { _ in true }))
+        XCTAssertEqual(b1.seq, 1)
+        XCTAssertEqual(q.frozenBatch(windowId: "w1"), b1, "a retry reuses the batch: same id, seq and bytes")
+        XCTAssertTrue(q.pendingBursts(windowId: "w1").isEmpty)
+        q.acknowledge(batchId: b1.batchId)
+        XCTAssertNil(q.frozenBatch(windowId: "w1"))
+        q.add(burst: burst(2, at: now), windowId: "w1")
+        let b2 = try XCTUnwrap(q.freezeBatch(windowId: "w1", maxReadings: 200, build: build("w1"), fits: { _ in true }))
+        XCTAssertEqual(b2.seq, 2)
+        q.discard(b2)
+        XCTAssertEqual(q.dropped(windowId: "w1").readings, 2, "400: reported in the next batch's dropped")
+        let b3 = try XCTUnwrap(q.freezeBatch(windowId: "w1", maxReadings: 200, build: build("w1"), fits: { _ in true }))
+        XCTAssertEqual(((ObsTestSupport.json(b3.body)["dropped"]) as? [String: Any])?["readings"] as? Int, 2)
+        XCTAssertEqual(q.dropped(windowId: "w1").readings, 0, "the batch carries the count now")
+    }
+
+    /// Limits: 200 readings per batch; too big compressed means fewer bursts;
+    /// 413 gives the bursts back.
+    func test_batches_limitsAndUnfreeze() throws {
+        let now = Date()
+        let q = ObsTestSupport.tempQueue(now: { now })
+        for _ in 0..<50 { q.add(burst: burst(5, at: now), windowId: "w1") }
+        let b = try XCTUnwrap(q.freezeBatch(windowId: "w1", maxReadings: 200, build: build("w1"), fits: { _ in true }))
+        XCTAssertEqual(b.readings, 200)
+        q.unfreeze(b)
+        XCTAssertNil(q.frozenBatch(windowId: "w1"))
+        XCTAssertEqual(q.depth(windowId: "w1"), 250, "413: every reading waits again")
+        let small = try XCTUnwrap(q.freezeBatch(windowId: "w1", maxReadings: 200, build: build("w1"), fits: { $0.count < 4000 }))
+        XCTAssertLessThan(small.body.count, 4000)
+        XCTAssertGreaterThan(small.readings, 0)
+    }
+
+    /// Values are sealed: no coordinate is readable in the file.
+    func test_valuesEncryptedAtRest() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("obs-\(UUID().uuidString)")
+        let url = dir.appendingPathComponent("queue.sqlite")
+        let key = InMemoryAddressSecretStorage()
+        var q: ObservationQueue? = ObservationQueue(url: url, sealer: ObservationSealer(keyStorage: key))
+        q?.add(burst: burst(1, at: Date()), windowId: "w1")
+        q = nil
+        let raw = try Data(contentsOf: url)
+        XCTAssertNil(raw.range(of: Data("6.601234".utf8)))
+        XCTAssertNil(raw.range(of: Data("captured_at".utf8)))
+        let reopened = ObservationQueue(url: url, sealer: ObservationSealer(keyStorage: key))
+        XCTAssertEqual(reopened?.pendingBursts(windowId: "w1").count, 1, "the Keychain key opens it again")
+        let otherKey = ObservationQueue(url: url, sealer: ObservationSealer(keyStorage: InMemoryAddressSecretStorage()))
+        XCTAssertEqual(otherKey?.pendingBursts(windowId: "w1").count, 0, "without the key nothing is readable")
+    }
+
+    func test_deleteWindow_removesOnlyThatWindow() {
+        let q = ObsTestSupport.tempQueue()
+        q.add(burst: burst(2, at: Date()), windowId: "w1")
+        q.add(burst: burst(2, at: Date()), windowId: "w2")
+        q.deleteWindow("w1")
+        XCTAssertEqual(q.depth(windowId: "w1"), 0)
+        XCTAssertEqual(q.depth(windowId: "w2"), 2)
+    }
+}
+
+// MARK: - Setup (8.6, SDK-21, SDK-22)
+
+@MainActor
+final class FakePermissionSource: ObservationPermissionSource {
+    var authorization: LocationAuthorization = .notDetermined
+    var isPrecise = true
+    var motionAvailable = true
+    var motion: PermissionState = .notAsked
+    var notificationsState: PermissionState = .notAsked
+    var powerValue = ObservationPower(batteryPct: 50, charging: false, lowPowerMode: false, backgroundRefresh: "available")
+    /// What the person answers to each system prompt.
+    var grantsWhenInUse = true
+    var grantsAlways = true
+    var grantsPrecise = true
+    var log: (String) -> Void = { _ in }
+    func notifications() async -> PermissionState { notificationsState }
+    func power() -> ObservationPower { powerValue }
+    func requestWhenInUse() async { log("system:when_in_use"); if grantsWhenInUse { authorization = .whenInUse; isPrecise = grantsPrecise } else { authorization = .denied } }
+    func requestAlways() async { log("system:always"); if grantsAlways { authorization = .always } }
+    func requestMotion() async { log("system:motion"); motion = .granted }
+    func requestNotifications() async { log("system:notifications"); notificationsState = .granted }
+}
+
+@MainActor
+final class ObservationSetupTests: XCTestCase {
+    private var events: [String] = []
+    private var bodies: [[String: Any]] = []
+    private var adopted: (ObservationSetupAnswer, Bool)?
+
+    private func spec(ready: Bool = true, routes: [String] = ["passive", "check_in"], unannounced: Bool = false) -> ObservationActionSpec {
+        var config: [String: Any] = ["profile": "home", "routes": routes, "background_ready": ready]
+        if unannounced { config["unannounced_check_in"] = ["slot_hours": 3] }
+        return ObservationActionSpec.decode(["kind": "observation", "window_id": "w1", "observationConfig": config])
+    }
+
+    private func answer(route: String) -> [String: Any] {
+        ["window_id": "w1", "observation_token": "obs_abc", "token_expires_at": "2026-12-10T00:00:00Z", "route": route, "state": "observing",
+         "collect_from": "2026-12-01T00:00:00Z", "collect_until": "2026-12-08T00:00:00Z", "ends_at": "2026-12-08T00:00:00Z",
+         "daily_period": ["start": "21:00", "end": "06:00"], "geofence": ["centre": ["lat": 6.6, "lng": 3.35], "radius_m": 150, "outer_radius_m": 500],
+         "cadence": ["moving_seconds": 300, "still_seconds": 900, "heartbeat_seconds": 21600, "period_margin_minutes": 60],
+         "pepper": "sense-pepper-v1", "pepper_version": 1, "radio": ["wifi": false, "cell": false], "notifications": [],
+         "upload": ["max_readings": 200, "max_compressed_bytes": 65536, "min_interval_seconds": 10]]
+    }
+
+    private func flow(_ source: FakePermissionSource, spec: ObservationActionSpec, consentOK: Bool = true,
+                      choices: @escaping (ObservationSetupFlow.Screen) -> ObservationSetupFlow.Choice = { _ in .primary },
+                      setup: @escaping ([String: Any]) throws -> Any?) -> ObservationSetupFlow {
+        source.log = { [unowned self] in self.events.append($0) }
+        return ObservationSetupFlow(
+            spec: spec, source: source,
+            present: { [unowned self] screen in self.events.append("show:\(ObservationSetupFlow.name(screen))"); return choices(screen) },
+            recordConsent: { [unowned self] p in self.events.append("record:\(p.key)"); return consentOK },
+            callSetup: { [unowned self] body in self.bodies.append(body); return try setup(body) },
+            startMonitoring: { ObservationMonitoring(region: true, visit: true, significantChange: true) },
+            adopt: { [unowned self] a, activity in self.adopted = (a, activity) },
+            device: ["platform": "ios"], capabilities: ObservationCapability.announced(motionAvailable: true, wifiEntitled: false)
+        )
+    }
+
+    /// Every stage in order, our screen before each system prompt (PR-3),
+    /// each consent recorded before its prompt, then the setup call with
+    /// what is registered (the iOS setup test).
+    func test_setupStages_inOrder_consentBeforeEachPrompt() async throws {
+        let source = FakePermissionSource()
+        let f = flow(source, spec: spec()) { _ in self.answer(route: "passive") }
+        let outcome = await f.run()
+        XCTAssertEqual(outcome, .awaitingObservation(route: "passive"))
+        let order = f.log.filter { !$0.hasPrefix("monitoring") }
+        XCTAssertEqual(order, [
+            "screen:explain", "consent:address.background_location",
+            "screen:when_in_use", "prompt:when_in_use",
+            "screen:always", "prompt:always",
+            "screen:motion", "consent:address.physical_activity", "prompt:motion",
+            "screen:notifications", "prompt:notifications",
+            "setup", "screen:done",
+        ])
+        let body = try XCTUnwrap(bodies.first)
+        XCTAssertEqual(body["window_id"] as? String, "w1")
+        XCTAssertEqual((body["permissions"] as? [String: Any])?["background_location"] as? String, "granted")
+        XCTAssertEqual((body["permissions"] as? [String: Any])?["precision"] as? String, "precise")
+        XCTAssertEqual((body["monitoring"] as? [String: Any])?["visit"] as? Bool, true)
+        XCTAssertNil(body["setup_test"], "iOS omits setup_test")
+        XCTAssertEqual(body["capabilities"] as? [String], ["residency_observation_v1", "visit_v1", "activity_v1"])
+        XCTAssertEqual((body["consents"] as? [Any])?.count, 0, "recorded through the consents route already: not sent twice")
+        XCTAssertEqual(adopted?.0.window.route, "passive")
+        XCTAssertEqual(adopted?.1, true, "activity allowed")
+        XCTAssertEqual(adopted?.0.window.geofence?.radiusM, 150)
+        XCTAssertLessThan(events.firstIndex(of: "record:address.background_location")!, events.firstIndex(of: "system:when_in_use")!)
+        XCTAssertLessThan(events.firstIndex(of: "record:address.physical_activity")!, events.firstIndex(of: "system:motion")!)
+    }
+
+    /// SDK-22: Always refused, no loop: asked once, no motion screen, the
+    /// setup call says while_in_use and the route becomes check_in.
+    func test_alwaysRefused_noLoop_routeCheckIn() async throws {
+        let source = FakePermissionSource()
+        source.grantsAlways = false
+        let f = flow(source, spec: spec()) { _ in self.answer(route: "check_in") }
+        let outcome = await f.run()
+        XCTAssertEqual(outcome, .awaitingObservation(route: "check_in"))
+        XCTAssertEqual(f.log.filter { $0 == "screen:always" }.count, 1, "asked once")
+        XCTAssertFalse(f.log.contains("screen:motion"), "motion only where it would be used")
+        let body = try XCTUnwrap(bodies.first)
+        XCTAssertEqual((body["permissions"] as? [String: Any])?["background_location"] as? String, "while_in_use")
+        XCTAssertEqual((body["monitoring"] as? [String: Any])?["visit"] as? Bool, false, "nothing registered without Always")
+        XCTAssertEqual(adopted?.0.window.route, "check_in")
+        XCTAssertTrue(f.log.contains("screen:done"))
+        XCTAssertEqual(ObservationSetupCopy.page(.done(route: "check_in"), profile: "home").message,
+                       "We'll ask you to check in at home on three days instead. Each check-in takes about 10 seconds.")
+    }
+
+    /// SDK-21: approximate is explained, and reported as approximate.
+    func test_approximate_isExplainedAndReported() async throws {
+        let source = FakePermissionSource()
+        source.grantsPrecise = false
+        let f = flow(source, spec: spec()) { _ in self.answer(route: "check_in") }
+        _ = await f.run()
+        XCTAssertTrue(f.log.contains("screen:precision"))
+        XCTAssertEqual((bodies.first?["permissions"] as? [String: Any])?["precision"] as? String, "approximate")
+    }
+
+    /// The person declines our explanation: no location prompt at all, and
+    /// setup still completes (check-ins).
+    func test_declinedExplanation_noPrompts() async throws {
+        let source = FakePermissionSource()
+        let f = flow(source, spec: spec(), choices: { $0 == .explain ? .secondary : .primary }) { _ in self.answer(route: "check_in") }
+        _ = await f.run()
+        XCTAssertFalse(events.contains("system:when_in_use"))
+        XCTAssertFalse(events.contains("record:address.background_location"), "no consent recorded")
+        XCTAssertEqual(f.log.first, "screen:explain")
+    }
+
+    /// PR-19: an app that is not background_ready is never asked for location.
+    func test_notBackgroundReady_skipsLocation() async throws {
+        let source = FakePermissionSource()
+        let f = flow(source, spec: spec(ready: false)) { _ in self.answer(route: "check_in") }
+        _ = await f.run()
+        XCTAssertFalse(f.log.contains("screen:explain"))
+        XCTAssertFalse(events.contains("system:when_in_use"))
+    }
+
+    /// A grant the consents route did not take goes with the setup call.
+    func test_unrecordedConsent_goesWithSetup() async throws {
+        let source = FakePermissionSource()
+        let f = flow(source, spec: spec(), consentOK: false) { _ in self.answer(route: "passive") }
+        _ = await f.run()
+        let consents = try XCTUnwrap(bodies.first?["consents"] as? [[String: Any]])
+        XCTAssertEqual(consents.map { $0["purpose"] as? String }, ["address.background_location", "address.physical_activity"])
+        XCTAssertEqual(consents.first?["action"] as? String, "granted")
+        XCTAssertEqual(consents.first?["text_version"] as? String, ObservationActionSpec.defaultBackgroundConsent.textVersion, "no consent_texts sent: the fallback")
+        XCTAssertNotNil(consents.first?["screen_id"])
+    }
+
+    /// Step 6 and SDK-24: Low Power Mode or Background App Refresh off is
+    /// explained, and "I can't change this" goes on.
+    func test_keepWorking_explainedAndSkippable() async throws {
+        let source = FakePermissionSource()
+        source.powerValue = ObservationPower(batteryPct: 20, charging: false, lowPowerMode: true, backgroundRefresh: "denied")
+        let f = flow(source, spec: spec(), choices: { if case .keepWorking = $0 { return .secondary }; return .primary }) { _ in self.answer(route: "passive") }
+        let outcome = await f.run()
+        XCTAssertTrue(f.log.contains("screen:keep_working"))
+        XCTAssertEqual(outcome, .awaitingObservation(route: "passive"))
+        let page = ObservationSetupCopy.page(.keepWorking(source.powerValue), profile: "home")
+        XCTAssertEqual(page.bullets.count, 2)
+        XCTAssertEqual(page.secondary, "I can't change this")
+    }
+
+    func test_windowEnded_andUnannouncedSlot() async throws {
+        let source = FakePermissionSource()
+        let f = flow(source, spec: spec(unannounced: true), choices: { if case .slot = $0 { return .slot("18:00") }; return .primary }) { _ in
+            throw FlowError(code: .tokenInvalid, message: "ended", serverCode: "window_ended")
+        }
+        let outcome = await f.run()
+        XCTAssertEqual(outcome, .ended)
+        XCTAssertEqual(bodies.first?["unannounced_slot_start"] as? String, "18:00")
+    }
+}
+
+// MARK: - The runtime: collection, upload, stop, relaunch
+
+@MainActor
+final class ObservationRuntimeTests: XCTestCase {
+    var manager: FakeObsLocationManager!
+    var scheduler: FakeObsScheduler!
+    var motion: FakeObsMotion!
+    var wifi: FakeObsWifi!
+    var device: FakeObsDevice!
+    var center: FakeObsCenter!
+    var http: FakeObsHTTP!
+    var stateStorage: InMemoryAddressSecretStorage!
+    var tokens: AddressTokenStore!
+    var queue: ObservationQueue!
+    var service: FakeAttestService!
+    var now = CheckInCapture.date("2026-12-02T22:00:00Z")!
+
+    override func setUp() async throws {
+        manager = FakeObsLocationManager()
+        scheduler = FakeObsScheduler()
+        motion = FakeObsMotion()
+        wifi = FakeObsWifi()
+        device = FakeObsDevice()
+        center = FakeObsCenter()
+        http = FakeObsHTTP()
+        stateStorage = InMemoryAddressSecretStorage()
+        tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        queue = ObsTestSupport.tempQueue(now: { [unowned self] in self.now })
+        service = FakeAttestService()
+    }
+
+    private func runtime() -> ObservationRuntime {
+        let r = ObservationRuntime(
+            manager: manager, scheduler: scheduler, motion: motion, wifi: wifi, device: device, center: center, client: http.client,
+            stateStore: ObservationStateStore(storage: stateStorage), tokens: tokens, makeQueue: { [unowned self] in self.queue },
+            attestor: CheckInAttestor(service: service, store: CheckInAttestationTests.memoryStore())
+        )
+        r.now = { [unowned self] in self.now }
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        r.calendar = { _ in utc }
+        // Bursts end when a test ends them (or after a long time).
+        r.burstTimer = { _ in try? await Task.sleep(nanoseconds: 30_000_000_000) }
+        r.registerKey = { _, _, _ in }
+        r.pause = { [unowned self] s in self.now = self.now.addingTimeInterval(max(0, s)) }
+        return r
+    }
+
+    private func answer(route: String = "passive", wifi: Bool = false) -> ObservationSetupAnswer {
+        ObservationSetupAnswer.decode([
+            "window_id": "w1", "observation_token": "obs_abc", "token_expires_at": "2026-12-10T00:00:00Z", "route": route,
+            "collect_from": "2026-12-01T00:00:00Z", "collect_until": "2026-12-08T00:00:00Z",
+            "daily_period": ["start": "21:00", "end": "06:00"], "geofence": ["centre": ["lat": 6.6, "lng": 3.35], "radius_m": 150],
+            "cadence": ["still_seconds": 900, "period_margin_minutes": 60], "pepper": "sense-pepper-v1", "pepper_version": 1,
+            "radio": ["wifi": wifi, "cell": false],
+            "notifications": [["notification_id": "n1", "template": "NT-FIRST-EVENING", "title": "Address check", "body": "Tonight is night 1",
+                               "actions": [], "expires_at": "2026-12-03T22:00:00Z", "time_zone": "UTC"]],
+        ], fallbackWindowId: nil, profile: "home")!
+    }
+
+    private func settle() async {
+        for _ in 0..<30 { await Task.yield(); try? await Task.sleep(nanoseconds: 2_000_000) }
+    }
+
+    private var regionId: String { ObservationRuntime.regionPrefix + "w1" }
+
+    /// Runs one wake to the end: the burst's fixes, then its end.
+    private func runWake(_ r: ObservationRuntime, trigger: String, windowId: String? = nil, visit: ObservationVisit? = nil, fixes: [ObservationFix]) async {
+        let task = Task { await r.wake(trigger: trigger, windowId: windowId, visit: visit) }
+        await settle()
+        await r.locationsDelivered(fixes)
+        await r.finishBurst()
+        await task.value
+        await settle()
+    }
+
+    private func queuedBursts() -> [[String: Any]] {
+        http.batches.flatMap { req -> [[String: Any]] in
+            (ObsTestSupport.json(ObsTestSupport.gunzip(req.httpBody ?? Data()))["bursts"] as? [[String: Any]]) ?? []
+        } + queue.pendingBursts(windowId: "w1").map(\.burst)
+    }
+
+    /// 8.5: passive setup registers region (150 m, the server's centre),
+    /// visits, significant changes and the refresh task; prompts are shown.
+    func test_adoptPassive_registersEverything() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        XCTAssertEqual(manager.regions[regionId]?.radius, 150)
+        XCTAssertEqual(manager.regions[regionId]?.lat, 6.6)
+        XCTAssertTrue(manager.visits)
+        XCTAssertTrue(manager.significantChange)
+        XCTAssertNotNil(scheduler.pending[ObservationCapability.refreshTaskId] ?? nil)
+        XCTAssertEqual(tokens.load(windowId: "w1")?.token, "obs_abc")
+        XCTAssertNotNil(center.requests[ObservationRuntime.promptIdentifier(windowId: "w1", notificationId: "n1")], "setup's local prompts scheduled")
+    }
+
+    /// SDK-30 and section 9: no registration survives a stop.
+    func test_stop_noRegistrationSurvives() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        center.requests["ai.usesense.address.NT-FIRST-EVENING.w1"] = UNNotificationRequest(identifier: "ai.usesense.address.NT-FIRST-EVENING.w1", content: UNNotificationContent(), trigger: nil)
+        center.requests["host.app.own"] = UNNotificationRequest(identifier: "host.app.own", content: UNNotificationContent(), trigger: nil)
+        r.stopAll(reason: "customer")
+        await settle()
+        XCTAssertTrue(manager.regions.isEmpty, "no region")
+        XCTAssertFalse(manager.visits, "no visit monitoring")
+        XCTAssertFalse(manager.significantChange, "no significant-change monitoring")
+        XCTAssertTrue(scheduler.pending.isEmpty, "no background task")
+        XCTAssertEqual(Array(center.requests.keys), ["host.app.own"], "only the host's own notifications are left")
+        XCTAssertEqual(tokens.load(windowId: "w1")?.token, "obs_abc", "the token is kept")
+        XCTAssertEqual(r.window("w1")?.stopped, true)
+        XCTAssertEqual(r.state.monitoring, ObservationMonitoring())
+    }
+
+    /// The route check_in after setup: what setup started is stopped.
+    func test_adoptCheckIn_stopsWhatSetupStarted() async {
+        let r = runtime()
+        _ = r.startForSetup()
+        XCTAssertTrue(manager.visits)
+        r.adopt(answer(route: "check_in"), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        XCTAssertFalse(manager.visits)
+        XCTAssertFalse(manager.significantChange)
+        XCTAssertTrue(manager.regions.isEmpty)
+        XCTAssertEqual(r.status(windowId: "w1").route, "check_in")
+        XCTAssertEqual(tokens.load(windowId: "w1")?.token, "obs_abc", "the token stays for check-ins")
+    }
+
+    /// A relaunch (here, for a location event) re-registers every monitor
+    /// and the task handlers, and sends the launch heartbeat with the
+    /// burst's fix; the burst goes up as a gzip batch.
+    func test_relaunch_reregistersAndSendsLaunchHeartbeat() async throws {
+        let first = runtime()
+        first.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        // The process is gone; the system kept the region only.
+        manager.visits = false
+        manager.significantChange = false
+        scheduler.pending = [:]
+        let r = runtime()
+        r.configure(launchedForLocation: true)
+        XCTAssertEqual(Set(scheduler.handlers.keys), [ObservationCapability.refreshTaskId, ObservationCapability.uploadTaskId], "handlers registered at launch")
+        XCTAssertTrue(manager.visits)
+        XCTAssertTrue(manager.significantChange)
+        XCTAssertNotNil(manager.regions[regionId])
+        await runWake(r, trigger: "geofence_enter", windowId: "w1", fixes: [ObsTestSupport.fix(at: now.addingTimeInterval(-2))])
+        let hb = try XCTUnwrap(http.heartbeats.first)
+        let body = ObsTestSupport.json(hb.httpBody)
+        XCTAssertEqual(body["window_id"] as? String, "w1")
+        let heartbeat = try XCTUnwrap(body["heartbeat"] as? [String: Any])
+        XCTAssertEqual((heartbeat["fix"] as? [String: Any])?["lat"] as? Double, 6.601234, "the launch heartbeat carries one fix")
+        XCTAssertEqual(heartbeat["boot_at"] as? String, CheckInCapture.isoString(now.addingTimeInterval(-3600)), "boot_at from systemUptime")
+        XCTAssertEqual((heartbeat["monitoring"] as? [String: Any])?["region"] as? Bool, true)
+        XCTAssertNotNil(heartbeat["power"] as? [String: Any])
+        XCTAssertEqual(hb.value(forHTTPHeaderField: "Authorization"), "Bearer obs_abc")
+        let batch = try XCTUnwrap(http.batches.first)
+        XCTAssertEqual(batch.value(forHTTPHeaderField: "Content-Encoding"), "gzip")
+        let bursts = queuedBursts()
+        XCTAssertEqual(bursts.first?["trigger"] as? String, "geofence_enter")
+        // Never a timed heartbeat: one per launch only, however long after.
+        now = now.addingTimeInterval(3 * 3600)
+        await runWake(r, trigger: "geofence_exit", windowId: "w1", fixes: [ObsTestSupport.fix(at: now)])
+        XCTAssertEqual(http.heartbeats.count, 1)
+    }
+
+    /// SDK-15 in the runtime: a CLVisit becomes a `visit` burst.
+    func test_visitBecomesBurst() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        http.fallback = (500, [:])
+        let visit = ObservationVisit(arrival: now.addingTimeInterval(-3600), departure: nil, lat: 6.6, lng: 3.35, accuracyM: 40)
+        await runWake(r, trigger: "visit", visit: visit, fixes: [])
+        let b = queuedBursts().first
+        XCTAssertEqual(b?["trigger"] as? String, "visit")
+        XCTAssertEqual((b?["visit"] as? [String: Any])?["lat"] as? Double, 6.6)
+    }
+
+    /// A simulated fix travels with no position (contract section 4).
+    func test_mockFix_queuedWithoutPosition() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        http.fallback = (500, [:])
+        await runWake(r, trigger: "significant_change", fixes: [ObsTestSupport.fix(at: now, simulated: true)])
+        let reading = (queuedBursts().first?["readings"] as? [[String: Any]])?.first
+        XCTAssertEqual(reading?["mock"] as? Bool, true)
+        XCTAssertNil(reading?["lat"])
+        XCTAssertNil(reading?["lng"])
+    }
+
+    /// One requestLocation per wake, repeated up to 3 times, then the burst ends.
+    func test_burst_upToThreeRequests() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        http.fallback = (500, [:])
+        let task = Task { await r.wake(trigger: "periodic") }
+        await settle()
+        XCTAssertEqual(manager.locationRequests, 1)
+        await r.locationsDelivered([ObsTestSupport.fix(at: now)])
+        XCTAssertEqual(manager.locationRequests, 2)
+        await r.locationFailed()
+        XCTAssertEqual(manager.locationRequests, 3)
+        await r.locationsDelivered([ObsTestSupport.fix(at: now)])
+        await task.value
+        XCTAssertEqual(manager.locationRequests, 3, "never more than 3")
+        XCTAssertEqual(ObservationWire.readingCount(queuedBursts().first ?? [:]), 2)
+        XCTAssertEqual(device.begun, device.ended, "background time handed back")
+    }
+
+    /// SDK-19 in the runtime: outside the daily period a significant change
+    /// takes nothing; past collect_until the window stops on the next wake.
+    func test_collectionGating_inRuntime() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        now = CheckInCapture.date("2026-12-02T14:00:00Z")!
+        await r.wake(trigger: "significant_change", seed: [ObsTestSupport.fix(at: now)])
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0, "outside the daily period: nothing")
+        XCTAssertEqual(manager.locationRequests, 0)
+        now = CheckInCapture.date("2026-12-08T00:00:01Z")!
+        await r.wake(trigger: "geofence_enter", windowId: "w1")
+        await settle()
+        XCTAssertEqual(r.window("w1")?.stopped, true, "collect_until passed: stopped")
+        XCTAssertFalse(manager.visits)
+        XCTAssertTrue(manager.regions.isEmpty)
+    }
+
+    /// The batch's App Attest assertion is over SHA-256(B), B built from
+    /// the gunzipped bytes the server receives.
+    func test_batchAttestation_signsTheUncompressedBytesSent() async throws {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await runWake(r, trigger: "significant_change", fixes: [ObsTestSupport.fix(at: now)])
+        let batch = try XCTUnwrap(http.batches.first)
+        let body = try XCTUnwrap(ObsTestSupport.gunzip(try XCTUnwrap(batch.httpBody)))
+        let o = ObsTestSupport.json(body)
+        let header = ObsTestSupport.json(Data(base64Encoded: try XCTUnwrap(batch.value(forHTTPHeaderField: "X-UseSense-Batch-Attestation"))))
+        XCTAssertEqual(header["kind"] as? String, "app_attest")
+        let expected = ObservationBatch.clientDataHash(batchId: try XCTUnwrap(o["batch_id"] as? String), windowId: "w1", seq: try XCTUnwrap(o["seq"] as? Int), body: body)
+        XCTAssertEqual(service.assertionHashes.last, expected)
+        XCTAssertEqual(batch.value(forHTTPHeaderField: "Idempotency-Key"), o["batch_id"] as? String)
+        XCTAssertEqual(o["seq"] as? Int, 1)
+        XCTAssertNotNil(o["heartbeat"] as? [String: Any], "every batch carries a heartbeat")
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0, "acknowledged: deleted")
+    }
+
+    /// Activity is queried at upload time and attached, only with consent.
+    func test_activity_onlyWithConsent() async throws {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        motion.samplesToReturn = [ActivitySample(start: now.addingTimeInterval(-600), type: "still", confidence: 90)]
+        await runWake(r, trigger: "significant_change", fixes: [ObsTestSupport.fix(at: now)])
+        XCTAssertEqual(motion.queries, 0, "no address.physical_activity: never queried")
+        r.setActivityConsent(true, windowId: "w1")
+        now = now.addingTimeInterval(60)
+        await runWake(r, trigger: "significant_change", fixes: [ObsTestSupport.fix(at: now)])
+        XCTAssertEqual(motion.queries, 1)
+        let last = ObsTestSupport.json(ObsTestSupport.gunzip(try XCTUnwrap(http.batches.last?.httpBody)))
+        let activity = ((last["bursts"] as? [[String: Any]])?.first?["activity"]) as? [String: Any]
+        XCTAssertEqual(activity?["type"] as? String, "still")
+    }
+
+    /// Wi-Fi: the connected network only, hashed, only when asked and entitled.
+    func test_wifi_connectedOnlyWhenEntitled() async throws {
+        let r = runtime()
+        wifi.bssid = "00:1a:2b:3c:4d:5e"
+        r.adopt(answer(wifi: true), apiBaseURL: URL(string: "https://api.test")!)
+        http.fallback = (500, [:])
+        ObservationRuntime.wifiEntitled = false
+        await runWake(r, trigger: "significant_change", fixes: [ObsTestSupport.fix(at: now)])
+        XCTAssertNil(queuedBursts().last?["wifi"], "not entitled: no Wi-Fi")
+        ObservationRuntime.wifiEntitled = true
+        defer { ObservationRuntime.wifiEntitled = false }
+        now = now.addingTimeInterval(30)
+        await runWake(r, trigger: "significant_change", fixes: [ObsTestSupport.fix(at: now)])
+        let entry = (queuedBursts().last?["wifi"] as? [[String: Any]])?.first
+        XCTAssertEqual(entry?["h"] as? String, RadioHash.h("wifi|00:1a:2b:3c:4d:5e", pepper: "sense-pepper-v1"))
+        XCTAssertEqual(entry?["connected"] as? Bool, true)
+        XCTAssertNil(entry?["ssid"])
+    }
+
+    // MARK: Answers (sections 4 and 7)
+
+    private func queuedRuntime() async -> ObservationRuntime {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        queue.add(burst: ObservationWire.burst(trigger: "periodic", fixes: [ObsTestSupport.fix(at: now)], capturedAt: now)!, windowId: "w1")
+        return r
+    }
+
+    func test_410_clearsQueueAndStops() async {
+        let r = await queuedRuntime()
+        http.answers = [(410, ["error": "ended", "code": "window_ended"])]
+        await r.uploadAll()
+        await settle()
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0, "the window's queue is deleted")
+        XCTAssertEqual(r.window("w1")?.stopped, true)
+        XCTAssertTrue(manager.regions.isEmpty)
+        XCTAssertEqual(http.batches.count, 1, "nothing more is sent after 410")
+    }
+
+    func test_401_keepsQueue_untilNewToken() async {
+        let r = await queuedRuntime()
+        http.answers = [(401, ["error": "expired", "code": "token_expired"])]
+        await r.uploadAll()
+        XCTAssertEqual(queue.depth(windowId: "w1"), 1, "the queue is kept")
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 1, "no upload with the refused token")
+        tokens.save(AddressToken(token: "obs_new", tokenType: "observation", windowId: "w1", expiresAt: nil, firstSeenAt: now, apiBaseURL: "https://api.test"))
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 2)
+        XCTAssertEqual(http.batches.last?.value(forHTTPHeaderField: "Authorization"), "Bearer obs_new")
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+    }
+
+    func test_400_dropsBatch_andReportsIt() async throws {
+        let r = await queuedRuntime()
+        http.answers = [(400, ["error": "bad", "code": "invalid_request", "field": "bursts"])]
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 2, "the next batch goes at once")
+        let second = ObsTestSupport.json(ObsTestSupport.gunzip(try XCTUnwrap(http.batches.last?.httpBody)))
+        XCTAssertEqual((second["dropped"] as? [String: Any])?["readings"] as? Int, 1)
+        XCTAssertEqual(second["seq"] as? Int, 2)
+    }
+
+    func test_413_resendsSmaller_and429_waits_andFailureBacksOff() async throws {
+        let r = await queuedRuntime()
+        queue.add(burst: ObservationWire.burst(trigger: "periodic", fixes: [ObsTestSupport.fix(at: now)], capturedAt: now)!, windowId: "w1")
+        http.answers = [(413, ["code": "payload_too_large"])]
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 3, "413: the bursts go again in smaller batches")
+        let retried = ObsTestSupport.json(ObsTestSupport.gunzip(try XCTUnwrap(http.batches[1].httpBody)))
+        XCTAssertEqual((retried["bursts"] as? [Any])?.count, 1)
+
+        queue.add(burst: ObservationWire.burst(trigger: "periodic", fixes: [ObsTestSupport.fix(at: now)], capturedAt: now)!, windowId: "w1")
+        http.answers = [(429, ["code": "rate_limited", "retry_after": 120])]
+        await r.uploadAll()
+        XCTAssertEqual(r.window("w1")?.nextUploadAt, now.addingTimeInterval(120))
+        XCTAssertEqual(scheduler.pending[ObservationCapability.uploadTaskId] ?? nil, now.addingTimeInterval(120))
+        let before = http.batches.count
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, before, "waits out retry_after")
+
+        now = now.addingTimeInterval(121)
+        http.answers = [(503, [:])]
+        await r.uploadAll()
+        XCTAssertEqual(r.window("w1")?.nextUploadAt, now.addingTimeInterval(60), "first failure: 1 minute")
+        now = now.addingTimeInterval(61)
+        http.answers = [(503, [:])]
+        await r.uploadAll()
+        XCTAssertEqual(r.window("w1")?.nextUploadAt, now.addingTimeInterval(120), "then 2")
+        XCTAssertEqual(queue.depth(windowId: "w1"), 1, "nothing lost")
+    }
+
+    /// 409 idempotency_conflict: the same bursts go again under a fresh batch_id.
+    func test_409_resendsUnderFreshBatchId() async throws {
+        let r = await queuedRuntime()
+        http.answers = [(409, ["code": "idempotency_conflict"])]
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 2)
+        let ids = http.batches.map { $0.value(forHTTPHeaderField: "Idempotency-Key") }
+        XCTAssertNotEqual(ids[0], ids[1])
+        let second = ObsTestSupport.json(ObsTestSupport.gunzip(try XCTUnwrap(http.batches[1].httpBody)))
+        XCTAssertEqual((second["bursts"] as? [Any])?.count, 1)
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+    }
+
+    /// A heartbeat's 429 never holds the batches back.
+    func test_heartbeat429_doesNotDelayBatches() async {
+        let r = await queuedRuntime()
+        let token = tokens.load(windowId: "w1")!
+        await r.handle(.rateLimited(600), windowId: "w1", token: token, batch: nil)
+        await r.handle(.failed, windowId: "w1", token: token, batch: nil)
+        XCTAssertNil(r.window("w1")?.nextUploadAt)
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 1)
+    }
+
+    func test_envelope_stop_retune_prompt_route() async throws {
+        let r = await queuedRuntime()
+        http.answers = [(200, ["command": "retune", "health": "working", "route": "passive",
+                               "retune": ["geofence": ["centre": ["lat": 6.7, "lng": 3.4], "radius_m": 150]],
+                               "prompts": [["notification_id": "n9", "title": "t", "body": "b", "time_zone": "UTC"]]])]
+        await r.uploadAll()
+        await settle()
+        XCTAssertEqual(manager.regions[regionId]?.lat, 6.7, "the region moves to the new centre")
+        XCTAssertNotNil(center.requests[ObservationRuntime.promptIdentifier(windowId: "w1", notificationId: "n9")])
+        XCTAssertEqual(r.status(windowId: "w1").health, "working")
+
+        queue.add(burst: ObservationWire.burst(trigger: "periodic", fixes: [ObsTestSupport.fix(at: now)], capturedAt: now)!, windowId: "w1")
+        now = now.addingTimeInterval(11)
+        http.answers = [(200, ["command": "continue", "health": "working", "route": "check_in"])]
+        await r.uploadAll()
+        await settle()
+        XCTAssertFalse(manager.visits, "route check_in stops background collection")
+        XCTAssertTrue(manager.regions.isEmpty)
+        XCTAssertEqual(r.status(windowId: "w1").route, "check_in")
+        XCTAssertNotNil(tokens.load(windowId: "w1"), "the token stays")
+    }
+
+    func test_envelopeStop_thenQueueStillUploads() async throws {
+        let r = await queuedRuntime()
+        queue.add(burst: ObservationWire.burst(trigger: "periodic", fixes: [ObsTestSupport.fix(at: now)], capturedAt: now)!, windowId: "w1")
+        _ = queue.freezeBatch(windowId: "w1", maxReadings: 1, build: { id, seq, bursts, d, s in
+            try ObservationBatch.body(batchId: id, windowId: "w1", seq: seq, pepperVersion: 1, bursts: bursts, dropped: d, droppedSince: s, heartbeat: [:])
+        }, fits: { _ in true })
+        http.answers = [(200, ["command": "stop", "stop_reason": "customer", "health": "working", "route": "passive"])]
+        await r.uploadAll()
+        await settle()
+        XCTAssertEqual(r.window("w1")?.stopped, true)
+        XCTAssertFalse(manager.significantChange)
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0, "what was queued is still uploaded and deleted on ack")
+    }
+
+    /// A quiet-hours prompt waits for 07:00 Place time (NT-4); an expired one is not shown.
+    func test_prompts_quietHoursAndExpiry() async throws {
+        let r = runtime()
+        now = CheckInCapture.date("2026-12-02T23:00:00Z")!
+        await r.schedule(prompts: AddressLocalPrompt.decode(["prompts": [
+            ["notification_id": "a", "title": "t", "body": "b", "time_zone": "UTC", "expires_at": "2026-12-03T12:00:00Z"],
+            ["notification_id": "b", "title": "t", "body": "b", "time_zone": "UTC", "expires_at": "2026-12-03T06:00:00Z"],
+        ]]), windowId: "w1")
+        let a = try XCTUnwrap(center.requests[ObservationRuntime.promptIdentifier(windowId: "w1", notificationId: "a")])
+        XCTAssertEqual((a.trigger as? UNCalendarNotificationTrigger)?.dateComponents.hour, 7)
+        XCTAssertNil(center.requests[ObservationRuntime.promptIdentifier(windowId: "w1", notificationId: "b")], "expires before 07:00")
+        let link = try XCTUnwrap(AddressReminderPlanner.link(fromUserInfo: a.content.userInfo))
+        XCTAssertEqual(AddressPrompt.parseLocal(link)?.notificationId, "a", "a tap opens the progress screen")
+    }
+
+    /// The refresh task: a periodic wake, the next refresh asked, done.
+    func test_refreshTask_wakesAndReschedules() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        scheduler.pending = [:]
+        let task = FakeObsTask()
+        let run = Task { await r.runRefreshTask(task) }
+        await settle()
+        await r.locationsDelivered([ObsTestSupport.fix(at: now)])
+        await r.finishBurst()
+        await run.value
+        XCTAssertEqual(task.completed, true)
+        XCTAssertNotNil(scheduler.pending[ObservationCapability.refreshTaskId] ?? nil)
+    }
+}

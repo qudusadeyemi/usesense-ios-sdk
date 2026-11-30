@@ -262,7 +262,10 @@ actor AppAttestManager {
         let nonceData = Data(nonce.utf8)
         let clientDataHash = Data(SHA256.hash(data: nonceData))
 
-        let assertion = try await service.generateAssertion(keyId, clientDataHash: clientDataHash)
+        // One assertion at a time on the install's key (the face capture, a
+        // check-in and an address batch): the server needs the counter to rise.
+        let service = self.service
+        let assertion = try await store.serialized { try await service.generateAssertion(keyId, clientDataHash: clientDataHash) }
         return assertion.base64EncodedString()
     }
 
@@ -271,7 +274,8 @@ actor AppAttestManager {
     /// with the key the session's attestation registered.
     func generateAssertion(keyId: String, clientData: String) async throws -> String {
         let clientDataHash = Data(SHA256.hash(data: Data(clientData.utf8)))
-        let assertion = try await service.generateAssertion(keyId, clientDataHash: clientDataHash)
+        let service = self.service
+        let assertion = try await store.serialized { try await service.generateAssertion(keyId, clientDataHash: clientDataHash) }
         return assertion.base64EncodedString()
     }
 

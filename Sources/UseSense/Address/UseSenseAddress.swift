@@ -3,14 +3,15 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-/// The address module, first cut (HaA spec 8.3, 8.10, 8.11): the observation
-/// token in the Keychain, the progress screen, local reminders for the window,
-/// and the `<your scheme>://prompt` deep link. No background location in
-/// this release.
+/// The address module (HaA spec 8.3, 8.5, 8.10, 8.11): the observation
+/// token in the Keychain, background observation (region, visit and
+/// significant-change monitoring and two background tasks; never the
+/// `location` background mode), the progress screen, local reminders and
+/// prompts, and the `<your scheme>://prompt` deep link.
 ///
 /// ```swift
-/// // application(_:didFinishLaunchingWithOptions:)
-/// UseSenseAddress.configure(deepLinkScheme: "acmebank")
+/// // application(_:didFinishLaunchingWithOptions:), before returning
+/// UseSenseAddress.configure(launchOptions: launchOptions, deepLinkScheme: "acmebank")
 /// // scene(_:openURLContexts:) or application(_:open:options:)
 /// if UseSenseAddress.handle(url: url) { UseSenseAddress.open(from: root) }
 /// // userNotificationCenter(_:didReceive:withCompletionHandler:)
@@ -37,12 +38,47 @@ public enum UseSenseAddress {
         onMain { AddressModule.shared.apiBaseURL = apiBaseURL }
     }
 
+    /// Phase 2: call in `application(_:didFinishLaunchingWithOptions:)`,
+    /// on the main thread, before returning. Registers the background task
+    /// handlers (`ai.usesense.address.refresh`, `ai.usesense.address.upload`;
+    /// list both under `BGTaskSchedulerPermittedIdentifiers`), resumes
+    /// monitoring after a relaunch (including one for a location event),
+    /// and sends this launch's heartbeat. Without this call the SDK does
+    /// not offer background observation and the server uses check-ins.
+    ///
+    /// `accessWiFiInformation`: true only when your app holds the Access
+    /// Wi-Fi Information entitlement; then the connected network's BSSID is
+    /// hashed on the phone and sent (never its name).
+    public static func configure(
+        launchOptions: [UIApplication.LaunchOptionsKey: Any]?,
+        deepLinkScheme: String? = nil,
+        apiBaseURL: URL = URL(string: "https://api.usesense.ai")!,
+        accessWiFiInformation: Bool = false
+    ) {
+        if let deepLinkScheme { configure(deepLinkScheme: deepLinkScheme, apiBaseURL: apiBaseURL) }
+        ObservationRuntime.wifiEntitled = accessWiFiInformation
+        let forLocation = launchOptions?[.location] != nil
+        ObservationRuntime.isConfigured = true
+        let start = { MainActor.assumeIsolated { ObservationRuntime.shared.configure(launchedForLocation: forLocation) } }
+        if Thread.isMainThread { start() } else { DispatchQueue.main.sync(execute: start) }
+    }
+
     /// The address check this device holds, read from the Keychain with no
     /// network call. Nil when there is none, or its token has expired.
     public static func status() -> ObservationStatus? {
-        AddressModule.defaultStore.load().map {
-            ObservationStatus(windowId: $0.windowId, claimId: $0.claimId, expiresAt: $0.expiresAt)
+        guard let token = AddressModule.defaultStore.load() else { return nil }
+        var status = ObservationStatus(windowId: token.windowId, claimId: token.claimId, expiresAt: token.expiresAt)
+        let read = {
+            MainActor.assumeIsolated { () -> (String?, String?, Bool, String?) in
+                ObservationRuntime.isConfigured ? ObservationRuntime.shared.status(windowId: token.windowId) : (nil, nil, false, nil)
+            }
         }
+        let s = Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+        status.route = s.0
+        status.health = s.1
+        status.isCollecting = s.2
+        status.notWorkingReason = s.3
+        return status
     }
 
     /// Handles a `<your scheme>://prompt` link, the scheme being the one
@@ -73,9 +109,11 @@ public enum UseSenseAddress {
         onMain { AddressModule.shared.open(from: presenter, completion: completion) }
     }
 
-    /// The customer or the host stops the check: the server is told, and
-    /// the module's reminders are cancelled. The token is kept until the
-    /// server revokes it (SDK-30).
+    /// The customer or the host stops the check: the server is told; every
+    /// region, visit and significant-change monitor and background task is
+    /// unregistered and the module's notifications are cancelled; what is
+    /// queued is uploaded. The token is kept until the server revokes it
+    /// (SDK-30).
     public static func stop(completion: ((Result<Void, FlowError>) -> Void)? = nil) {
         onMain {
             Task { @MainActor in
@@ -113,6 +151,17 @@ public struct ObservationStatus: Sendable, Equatable {
     public let windowId: String?
     public let claimId: String?
     public let expiresAt: Date?
+    /// `passive` (background observation) or `check_in`; nil when this
+    /// phone did not set the window up.
+    public internal(set) var route: String? = nil
+    /// The server's last word on the window's health: `working`,
+    /// `degraded` or `not_working`.
+    public internal(set) var health: String? = nil
+    /// Background collection is running for the window on this phone.
+    public internal(set) var isCollecting: Bool = false
+    /// Why the background check cannot work on this phone (location set to
+    /// While Using, Precise Location off), in the person's words.
+    public internal(set) var notWorkingReason: String? = nil
 }
 
 // MARK: - The module
@@ -149,6 +198,9 @@ final class AddressModule {
     /// strings, a front camera): the same test as `check_in_v1`.
     /// D1: makes the check-in's App Attest assertion.
     var attestor: CheckInAttestor = .shared
+    /// Background observation, when the host configured it at launch.
+    var observationOverride: ObservationRuntime?
+    var observation: ObservationRuntime? { observationOverride ?? (ObservationRuntime.isConfigured ? ObservationRuntime.shared : nil) }
     var canCheckIn: () -> Bool = {
         FlowRunnerCapability.declared(host: FlowRunnerCapability.currentHost).contains(FlowRunnerCapability.checkInV1)
     }
@@ -306,6 +358,7 @@ final class AddressModule {
         checkInCollector = nil
         store.clear()
         resetBinding()
+        observation?.clear()
         await AddressReminderScheduler(center: center).cancelAll()
     }
 
@@ -496,6 +549,8 @@ final class AddressModule {
     func stop() async -> Result<Void, FlowError> {
         let scheduler = AddressReminderScheduler(center: center)
         await scheduler.cancelAll()
+        // SDK-30: every monitor and task goes now, reachable or not.
+        observation?.stopAll(reason: "customer")
         guard case .success(let token) = await currentToken() else { return .success(()) }
         do {
             try await client(for: token).stop(token: token)
@@ -708,6 +763,22 @@ final class AddressProgressModel: ObservableObject {
     static let collectedPurposes: [AddressConsent.Purpose] = [AddressConsent.claim, AddressConsent.checkIn, AddressConsent.doorCapture]
     @Published private(set) var withdrawn: Set<String> = []
 
+    /// Background observation on this phone for the shown window (Phase 2).
+    var observing: (collecting: Bool, notWorking: String?, activity: Bool) {
+        guard let id = token?.windowId, let runtime = module.observation, let w = runtime.window(id) else { return (false, nil, false) }
+        let s = runtime.status(windowId: id)
+        return (s.collecting, s.notWorking, w.activityConsented)
+    }
+
+    /// The purposes listed: background location (and activity, when it was
+    /// allowed) only while this phone observes.
+    var purposes: [AddressConsent.Purpose] {
+        let o = observing
+        guard o.collecting else { return Self.collectedPurposes }
+        return [AddressConsent.claim, AddressConsent.backgroundLocation] + (o.activity ? [AddressConsent.physicalActivity] : [])
+            + [AddressConsent.checkIn, AddressConsent.doorCapture]
+    }
+
     func showCollected() { showsCollected = true }
 
     func withdraw(_ purpose: AddressConsent.Purpose) async {
@@ -715,6 +786,15 @@ final class AddressProgressModel: ObservableObject {
         do {
             try await module.client(for: token).withdraw(token: token, purpose: purpose.key, textVersion: purpose.textVersion)
             withdrawn.insert(purpose.key)
+            // PR-6: background location withdrawn, collection stops here at
+            // once (the server moves the route to check-ins, RE-22).
+            if let id = token.windowId, let runtime = module.observation {
+                if purpose == AddressConsent.backgroundLocation {
+                    runtime.stopCollection(windowId: id, reason: "permission_withdrawn", upload: true)
+                } else if purpose == AddressConsent.physicalActivity {
+                    runtime.setActivityConsent(false, windowId: id)
+                }
+            }
             announce("\(AddressProgressCopy.purposeTitle(purpose.key)) stopped.")
         } catch {
             announce("That did not go through. Try again.")
@@ -816,9 +896,11 @@ struct AddressProgressScreen: View {
         .accessibilityElement(children: .combine)
         if !p.isEnded {
             let health = AddressProgressCopy.health(p.healthState)
+            let notWorking = model.observing.notWorking
             card {
-                Text(health.text).font(.usBody(15)).foregroundColor(USColors.foreground)
-                if health.needsFix {
+                // SDK-21: while-in-use or approximate counts as not working.
+                Text(notWorking ?? health.text).font(.usBody(15)).foregroundColor(USColors.foreground)
+                if health.needsFix || notWorking != nil {
                     USButton("Fix settings", variant: .secondary, size: .small, fullWidth: false) { model.openSettings() }
                 }
             }
@@ -878,7 +960,7 @@ struct AddressProgressScreen: View {
         card {
             Text("What's collected and how to stop").font(.usBody(15, .semibold)).foregroundColor(USColors.foreground)
                 .accessibilityAddTraits(.isHeader)
-            ForEach(AddressProgressModel.collectedPurposes, id: \.key) { purpose in
+            ForEach(model.purposes, id: \.key) { purpose in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(AddressProgressCopy.purposeTitle(purpose.key)).font(.usBody(14)).foregroundColor(USColors.foreground)
@@ -894,7 +976,9 @@ struct AddressProgressScreen: View {
                 }
                 .accessibilityElement(children: .contain)
             }
-                Text("On this phone: reminders only. Nothing is collected in the background.")
+                Text(model.observing.collecting
+                     ? "On this phone: your location now and then in the background, until the check ends, and reminders."
+                     : "On this phone: reminders only. Nothing is collected in the background.")
                     .font(.usBody(13)).foregroundColor(USColors.mutedForeground)
                 if model.reminders == .on {
                     USButton("Stop reminders", variant: .ghost, size: .small, fullWidth: false) { Task { await model.stopReminders() } }
