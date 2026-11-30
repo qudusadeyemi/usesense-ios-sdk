@@ -635,30 +635,12 @@ enum ObservationWire {
 
     /// The server drops a reading captured more than 5 minutes after it
     /// receives it, or more than 15 minutes before collect_from, so none is
-    /// sent: each is taken out (and counted by the caller in `dropped`), and
-    /// a burst left with no reading, visit or radio is not sent at all.
+    /// sent. The second cannot happen here: no wake collects before
+    /// collect_from and a fix older than 60 seconds is discarded (SDK-13).
+    /// The first is a fix stamped ahead of the phone's clock: taken out at
+    /// capture and counted in `dropped` (upload comes after capture, so
+    /// nothing kept can be ahead of the upload either).
     static let maxAheadS: TimeInterval = 5 * 60
-    static let maxBeforeCollectFromS: TimeInterval = 15 * 60
-
-    static func admissible(_ bursts: [[String: Any]], now: Date, collectFrom: Date?) -> (bursts: [[String: Any]], dropped: Int) {
-        let earliest = collectFrom?.addingTimeInterval(-maxBeforeCollectFromS)
-        let latest = now.addingTimeInterval(maxAheadS)
-        var dropped = 0
-        let kept: [[String: Any]] = bursts.compactMap { b in
-            let readings = b["readings"] as? [[String: Any]] ?? []
-            let ok = readings.filter { r in
-                guard let at = CheckInCapture.date(r["captured_at"]) else { return true }
-                return at <= latest && earliest.map { at >= $0 } ?? true
-            }
-            dropped += readings.count - ok.count
-            if ok.count == readings.count { return b }
-            if ok.isEmpty && b["visit"] == nil && (b["wifi"] as? [Any] ?? []).isEmpty { return nil }
-            var out = b
-            out["readings"] = ok
-            return out
-        }
-        return (kept, dropped)
-    }
 
     /// The time a burst is about: its first reading, else its visit, else now.
     static func burstTime(_ burst: [String: Any]) -> Date? {

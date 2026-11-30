@@ -504,37 +504,39 @@ final class AddressModule {
                         let nonce = CheckInAttestation.usableNonce(started.attestationNonce, expiresAt: started.attestationNonceExpiresAt, now: Date())
                         // The assertion and the request it signs under the
                         // attestor's gate, so batches never overtake it (counter order).
-                        await self.attestor.inOrder {
-                            inputs = await self.attestor.attach(
-                                to: inputs,
-                                nonce: { nonce },
-                                scope: "window:\(token.windowId ?? "")",
-                                register: { keyId, attestation in try await client.registerAppAttestKey(token: token, keyId: keyId, attestation: attestation) }
-                            )
-                            // SDK-35: an unannounced check-in submits only inside its 20 minutes.
-                            guard model.insideCountdown else {
-                                model.checkInFinished(message: AddressProgressModel.countdownOverMessage)
-                                return
-                            }
-                            guard await consent.ensure(AddressConsent.checkIn) else {
-                                model.checkInFinished(message: "We couldn't save your consent. Check your connection and try again.")
-                                return
-                            }
-                            do {
-                                let answer = try await client.submitCheckIn(token: token, inputs: inputs)
-                                model.checkInFinished(message: answer.message)
-                                await model.load()
-                            } catch let e as FlowError where Self.endsToken(e) {
-                                await self.forget(token)
-                                model.checkInFinished(message: AddressProgressModel.endedMessage)
-                            } catch let e as FlowError where CheckInRefusal.outOfRunMessage(for: e) != nil {
-                                // Refused for this try only (consent, the face
-                                // session): the token stays, the person tries again.
-                                model.checkInFinished(message: CheckInRefusal.outOfRunMessage(for: e) ?? "")
-                            } catch {
-                                model.checkInFinished(message: "Your check-in did not go through. Check your connection and try again.")
-                            }
+                        await self.attestor.beginSend()
+                        inputs = await self.attestor.attach(
+                            to: inputs,
+                            nonce: { nonce },
+                            scope: "window:\(token.windowId ?? "")",
+                            register: { keyId, attestation in try await client.registerAppAttestKey(token: token, keyId: keyId, attestation: attestation) }
+                        )
+                        // SDK-35: an unannounced check-in submits only inside its 20 minutes.
+                        guard model.insideCountdown else {
+                            model.checkInFinished(message: AddressProgressModel.countdownOverMessage)
+                            await self.attestor.endSend()
+                            return
                         }
+                        guard await consent.ensure(AddressConsent.checkIn) else {
+                            model.checkInFinished(message: "We couldn't save your consent. Check your connection and try again.")
+                            await self.attestor.endSend()
+                            return
+                        }
+                        do {
+                            let answer = try await client.submitCheckIn(token: token, inputs: inputs)
+                            model.checkInFinished(message: answer.message)
+                            await model.load()
+                        } catch let e as FlowError where Self.endsToken(e) {
+                            await self.forget(token)
+                            model.checkInFinished(message: AddressProgressModel.endedMessage)
+                        } catch let e as FlowError where CheckInRefusal.outOfRunMessage(for: e) != nil {
+                            // Refused for this try only (consent, the face
+                            // session): the token stays, the person tries again.
+                            model.checkInFinished(message: CheckInRefusal.outOfRunMessage(for: e) ?? "")
+                        } catch {
+                            model.checkInFinished(message: "Your check-in did not go through. Check your connection and try again.")
+                        }
+                        await self.attestor.endSend()
                     }
                 case .failure:
                     collector.cancel()
@@ -835,7 +837,7 @@ final class AddressProgressModel: ObservableObject {
             // once (the server moves the route to check-ins, RE-22).
             if let id = token.windowId, let runtime = module.observation {
                 if purpose == AddressConsent.backgroundLocation {
-                    runtime.stopCollectionSoon(windowId: id, reason: "permission_withdrawn", upload: true)
+                    runtime.stopCollection(windowId: id, reason: "permission_withdrawn", upload: true)
                 } else if purpose == AddressConsent.physicalActivity {
                     runtime.setActivityConsent(false, windowId: id)
                 }

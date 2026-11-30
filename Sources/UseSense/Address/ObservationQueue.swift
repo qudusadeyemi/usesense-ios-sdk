@@ -219,6 +219,11 @@ final class ObservationQueue {
         if current.since == nil { setMeta("dropped_since:\(windowId)", String(at.timeIntervalSince1970)) }
     }
 
+    /// Readings discarded before they were queued, reported in `dropped`.
+    func countDropped(_ readings: Int, windowId: String) {
+        locked { addDropped(windowId, readings, at: now()) }
+    }
+
     /// The last seq used for the window (0 before the first batch).
     func lastSeq(windowId: String) -> Int {
         locked { Int(meta("seq:\(windowId)") ?? "") ?? 0 }

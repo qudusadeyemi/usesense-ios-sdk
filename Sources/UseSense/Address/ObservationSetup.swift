@@ -83,6 +83,9 @@ final class ObservationSetupFlow {
     var adopt: (ObservationSetupAnswer, _ activityConsented: Bool) -> Void
     var device: [String: Any]
     var capabilities: [String]
+    /// Registers the install's App Attest key under the run token (contract
+    /// section 2), awaited before the setup call; never fails setup.
+    var registerKey: () async -> Void = {}
     /// Every step, in order, for the tests (screens, consents, prompts, setup).
     private(set) var log: [String] = []
 
@@ -204,6 +207,7 @@ final class ObservationSetupFlow {
     private func submit(slot: String?, monitoring: ObservationMonitoring, activity: Bool) async -> Outcome {
         // Every grant was recorded through the consents route before its
         // prompt, so none goes again with the setup call.
+        await registerKey()
         while true {
             let body = await setupBody(consents: [], slot: slot, monitoring: monitoring)
             log.append("setup")

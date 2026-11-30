@@ -18,15 +18,14 @@ enum IngestOutcome {
     case unauthorized
     /// 410 window_ended: stop and delete the window's queue.
     case windowEnded
-    /// 400 invalid_request: this batch can never succeed.
+    /// 400 invalid_request, or 409 idempotency_conflict (the batch_id was
+    /// used for another window): this batch can never succeed; dropped.
     case invalid
     /// 413 payload_too_large.
     case tooLarge
-    /// 429 rate_limited, with retry_after seconds.
+    /// 429 rate_limited, or 503 unavailable (nothing stored), with
+    /// retry_after seconds: the same batch goes again after it.
     case rateLimited(TimeInterval)
-    /// 409 idempotency_conflict: the batch_id was used for another window;
-    /// the batch goes again under a fresh id.
-    case conflict
     /// Anything else (network, 5xx): back off and try again.
     case failed
 
@@ -38,10 +37,12 @@ enum IngestOutcome {
         case 410: return .windowEnded
         case 400: return .invalid
         case 413: return .tooLarge
-        case 409 where (body?["code"] as? String) == "idempotency_conflict": return .conflict
-        case 429:
-            let seconds = (body?["retry_after"] as? NSNumber)?.doubleValue ?? retryAfterHeader.flatMap(Double.init) ?? 60
-            return .rateLimited(max(1, seconds))
+        case 409 where (body?["code"] as? String) == "idempotency_conflict": return .invalid
+        case 429, 503:
+            let seconds = (body?["retry_after"] as? NSNumber)?.doubleValue ?? retryAfterHeader.flatMap(Double.init)
+            // A 503 without retry_after is an ordinary failure (back off).
+            if status == 503 && seconds == nil { return .failed }
+            return .rateLimited(max(1, seconds ?? 60))
         default: return .failed
         }
     }

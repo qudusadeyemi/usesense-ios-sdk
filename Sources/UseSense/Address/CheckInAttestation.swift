@@ -260,17 +260,25 @@ final class CheckInAttestor: @unchecked Sendable {
     }
 
     /// The counter rule end to end: making an assertion and sending the
-    /// request it signs run under this one gate, for check-ins and batches
-    /// alike, so a request carrying a lower counter never reaches the server
-    /// after one carrying a higher counter.
+    /// request it signs run between beginSend and endSend, for check-ins and
+    /// batches alike, so a request carrying a lower counter never reaches
+    /// the server after one carrying a higher counter.
     private let sendGate = AsyncSerialGate()
 
-    func inOrder<T>(_ body: () async -> T) async -> T {
-        await sendGate.acquire()
-        let value = await body()
-        await sendGate.release()
-        return value
+    /// Contract section 2: the run's attested app. The install's one key is
+    /// registered under the run token before the observation setup call,
+    /// with the key's stored original attestation (the server accepts it
+    /// over any client data) or, when none is stored, a fresh one (kept as
+    /// the key's one attestation). Never throws: a failure only means setup
+    /// answers check_in.
+    func registerForRun(_ register: (String, String) async throws -> Void) async {
+        guard let service, service.isSupported, let (keyId, registration) = try? await keyAndRegistration(service),
+              let attestation = registration ?? store.attestation?.base64EncodedString() else { return }
+        try? await register(keyId, attestation)
     }
+
+    func beginSend() async { await sendGate.acquire() }
+    func endSend() async { await sendGate.release() }
 
     /// DCError.invalidKey: the key is gone (reinstall, restore, reset).
     private let isInvalidKey: (Error) -> Bool

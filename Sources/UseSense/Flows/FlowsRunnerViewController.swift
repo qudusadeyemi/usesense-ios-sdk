@@ -926,34 +926,35 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             let client = self.client
             // The assertion and the request it signs under the attestor's
             // gate, so a batch never overtakes it (counter order).
-            await CheckInAttestor.shared.inOrder {
-                let inputs = await CheckInAttestor.shared.attach(
-                    to: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
-                    nonce: {
-                        await CheckInAttestation.runNonce(spec, now: Date()) {
-                            guard let view = try? await client.get(), case .captureCheckIn(let fresh)? = view.pendingAction else { return nil }
-                            return fresh
-                        }
-                    },
-                    scope: "window:\(spec.windowId ?? "run")",
-                    register: { keyId, attestation in try await client.registerAppAttestKey(keyId: keyId, attestation: attestation) }
-                )
-                // The grant's POST must be answered before the check-in is sent.
-                guard await self.consentGate.ensure(AddressConsent.checkIn) else {
-                    self.hideSpinner()
-                    self.refusalNotice = Self.consentNotSaved
-                    self.presentCheckIn(spec: spec)
-                    return
-                }
-                await advance(
-                    inputs: inputs,
-                    refusable: AddressConsent.checkIn,
-                    beforeRender: { [weak self] next, proceed in
-                        guard let self, let result = next.checkIn else { return proceed() }
-                        self.presentCheckInResult(result, then: proceed)
+            await CheckInAttestor.shared.beginSend()
+            let inputs = await CheckInAttestor.shared.attach(
+                to: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
+                nonce: {
+                    await CheckInAttestation.runNonce(spec, now: Date()) {
+                        guard let view = try? await client.get(), case .captureCheckIn(let fresh)? = view.pendingAction else { return nil }
+                        return fresh
                     }
-                )
+                },
+                scope: "window:\(spec.windowId ?? "run")",
+                register: { keyId, attestation in try await client.registerAppAttestKey(keyId: keyId, attestation: attestation) }
+            )
+            // The grant's POST must be answered before the check-in is sent.
+            guard await self.consentGate.ensure(AddressConsent.checkIn) else {
+                self.hideSpinner()
+                self.refusalNotice = Self.consentNotSaved
+                self.presentCheckIn(spec: spec)
+                await CheckInAttestor.shared.endSend()
+                return
             }
+            await advance(
+                inputs: inputs,
+                refusable: AddressConsent.checkIn,
+                beforeRender: { [weak self] next, proceed in
+                    guard let self, let result = next.checkIn else { return proceed() }
+                    self.presentCheckInResult(result, then: proceed)
+                }
+            )
+            await CheckInAttestor.shared.endSend()
         }
     }
 
@@ -1020,6 +1021,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 motionAvailable: runtime.motion?.isAvailable ?? false, wifiEntitled: ObservationRuntime.wifiEntitled
             )
         )
+        // Section 2: the run's attested app, before the setup call.
+        flow.registerKey = { await CheckInAttestor.shared.registerForRun { try await client.registerAppAttestKey(keyId: $0, attestation: $1) } }
         hideSpinner()
         present(host, animated: true)
         Task { @MainActor in

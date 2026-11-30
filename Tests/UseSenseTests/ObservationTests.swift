@@ -93,8 +93,9 @@ final class FakeObsCenter: AddressNotificationCenter {
 final class FakeAttestService: AppAttestService {
     var isSupported = true
     var assertionHashes: [Data] = []
+    var attestHashes: [Data] = []
     func generateKey() async throws -> String { "a2V5LWlkLTAwMDE=" }
-    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data { Data("attestation".utf8) }
+    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data { attestHashes.append(clientDataHash); return Data("attestation".utf8) }
     func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
         assertionHashes.append(clientDataHash)
         return Data("assertion".utf8)
@@ -724,6 +725,19 @@ final class ObservationSetupTests: XCTestCase {
         XCTAssertEqual((bodies.first?["permissions"] as? [String: Any])?["background_location"] as? String, "not_asked")
     }
 
+    /// Section 2 (as revised): the install's App Attest key is registered
+    /// under the run token before the setup call, so the run has an attested
+    /// app; its failure does not stop setup.
+    func test_runKeyRegisteredBeforeTheSetupCall() async throws {
+        let source = FakePermissionSource()
+        let f = flow(source, spec: spec()) { _ in self.events.append("call:setup"); return self.answer(route: "passive") }
+        f.registerKey = { [unowned self] in self.events.append("register_key") }
+        _ = await f.run()
+        let register = try XCTUnwrap(events.firstIndex(of: "register_key"))
+        XCTAssertLessThan(register, try XCTUnwrap(events.firstIndex(of: "call:setup")))
+        XCTAssertEqual(events.filter { $0 == "register_key" }.count, 1)
+    }
+
     /// Step 6 and SDK-24: Low Power Mode or Background App Refresh off is
     /// explained, and "I can't change this" goes on.
     func test_keepWorking_explainedAndSkippable() async throws {
@@ -1121,16 +1135,36 @@ final class ObservationRuntimeTests: XCTestCase {
         XCTAssertEqual(queue.depth(windowId: "w1"), 1, "nothing lost")
     }
 
-    /// 409 idempotency_conflict: the same bursts go again under a fresh batch_id.
-    func test_409_resendsUnderFreshBatchId() async throws {
+    /// 409 idempotency_conflict (contract section 4, as revised): the batch
+    /// is dropped, its readings reported in the next `dropped`.
+    func test_409_dropsTheBatch_andReportsIt() async throws {
         let r = await queuedRuntime()
         http.answers = [(409, ["code": "idempotency_conflict"])]
         await r.uploadAll()
-        XCTAssertEqual(http.batches.count, 2)
-        let ids = http.batches.map { $0.value(forHTTPHeaderField: "Idempotency-Key") }
-        XCTAssertNotEqual(ids[0], ids[1])
+        XCTAssertEqual(http.batches.count, 2, "the drop count goes at once")
         let second = ObsTestSupport.json(ObsTestSupport.gunzip(try XCTUnwrap(http.batches[1].httpBody)))
-        XCTAssertEqual((second["bursts"] as? [Any])?.count, 1)
+        XCTAssertEqual((second["bursts"] as? [Any])?.count, 0, "the bursts are not sent again")
+        XCTAssertEqual((second["dropped"] as? [String: Any])?["readings"] as? Int, 1)
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+    }
+
+    /// 503 unavailable with retry_after: nothing stored; the same batch (same
+    /// batch_id) goes again after retry_after, and collection goes on.
+    func test_503_retriesTheSameBatchAfterRetryAfter() async throws {
+        let r = await queuedRuntime()
+        http.answers = [(503, ["error": "unavailable", "code": "unavailable", "retry_after": 30])]
+        await r.uploadAll()
+        XCTAssertEqual(r.window("w1")?.nextUploadAt, now.addingTimeInterval(30))
+        XCTAssertEqual(scheduler.pending[ObservationCapability.uploadTaskId] ?? nil, now.addingTimeInterval(30))
+        XCTAssertEqual(r.window("w1")?.isCollecting, true, "collection goes on")
+        XCTAssertTrue(manager.visits)
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 1, "waits out retry_after")
+        now = now.addingTimeInterval(31)
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 2)
+        let ids = http.batches.map { ObsTestSupport.json(ObsTestSupport.gunzip($0.httpBody ?? Data()))["batch_id"] as? String }
+        XCTAssertEqual(ids[0], ids[1], "the same batch_id")
         XCTAssertEqual(queue.depth(windowId: "w1"), 0)
     }
 
@@ -1314,11 +1348,11 @@ final class ObservationRuntimeTests: XCTestCase {
         var assertionsDuringCheckIn = -1
         let service = self.service!
         let checkIn = Task { () -> Void in
-            await self.attestor.inOrder {
-                _ = try? await service.generateAssertion("k", clientDataHash: Data([1]))
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                assertionsDuringCheckIn = service.assertionHashes.count
-            }
+            await self.attestor.beginSend()
+            _ = try? await service.generateAssertion("k", clientDataHash: Data([1]))
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            assertionsDuringCheckIn = service.assertionHashes.count
+            await self.attestor.endSend()
         }
         try await Task.sleep(nanoseconds: 20_000_000)
         await r.uploadAll()
@@ -1330,30 +1364,26 @@ final class ObservationRuntimeTests: XCTestCase {
 
     // MARK: Readings the server would drop (5 minutes after receipt, 15 before collect_from)
 
-    func test_readingsOutsideTheServerWindow_areDroppedAndCounted() async throws {
+    /// A fix stamped more than 5 minutes ahead is not sent and counts in
+    /// `dropped`; one within 5 minutes goes. Nothing is collected before
+    /// collect_from, so nothing can be 15 minutes before it.
+    func test_fixAheadOfTheClock_isDroppedAndCounted() async throws {
         let r = runtime()
         r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
         await settle()
-        let from = CheckInCapture.date("2026-12-01T00:00:00Z")!
-        func reading(_ d: Date) -> [String: Any] {
-            ["lat": 6.601234, "lng": 3.351511, "accuracy_m": 10.0, "captured_at": CheckInCapture.isoString(d), "mock": false]
-        }
-        queue.add(burst: ["burst_id": "b-early", "trigger": "periodic",
-                          "readings": [reading(from.addingTimeInterval(-16 * 60)), reading(from.addingTimeInterval(-14 * 60))]], windowId: "w1")
-        queue.add(burst: ["burst_id": "b-early-only", "trigger": "periodic", "readings": [reading(from.addingTimeInterval(-3600))]], windowId: "w1")
-        queue.add(burst: ["burst_id": "b-visit", "trigger": "visit", "readings": [reading(from.addingTimeInterval(-3600))],
-                          "visit": ["arrival": NSNull(), "departure": NSNull(), "lat": 6.6, "lng": 3.35, "accuracy_m": 40.0]], windowId: "w1")
-        queue.add(burst: ["burst_id": "b-now", "trigger": "periodic",
-                          "readings": [reading(now), reading(now.addingTimeInterval(4 * 60)), reading(now.addingTimeInterval(6 * 60))]], windowId: "w1")
-        await r.uploadAll()
+        await runWake(r, trigger: "significant_change",
+                      fixes: [ObsTestSupport.fix(at: now), ObsTestSupport.fix(at: now.addingTimeInterval(4 * 60)), ObsTestSupport.fix(at: now.addingTimeInterval(6 * 60))])
         let body = ObsTestSupport.json(ObsTestSupport.gunzip(try XCTUnwrap(http.batches.first?.httpBody)))
         let bursts = try XCTUnwrap(body["bursts"] as? [[String: Any]])
-        XCTAssertEqual(bursts.map { $0["burst_id"] as? String }, ["b-visit", "b-early", "b-now"], "a burst left with nothing is not sent")
-        XCTAssertEqual(bursts.map(ObservationWire.readingCount), [0, 1, 2])
-        XCTAssertNotNil(bursts[0]["visit"], "the visit still goes")
-        let dropped = try XCTUnwrap(body["dropped"] as? [String: Any])
-        XCTAssertEqual(dropped["readings"] as? Int, 4)
-        XCTAssertNotNil(dropped["since"] as? String)
+        XCTAssertEqual(bursts.map(ObservationWire.readingCount), [2])
+        XCTAssertEqual((body["dropped"] as? [String: Any])?["readings"] as? Int, 1)
+        XCTAssertNotNil((body["dropped"] as? [String: Any])?["since"] as? String)
+        // Before collect_from: no wake collects at all.
+        now = CheckInCapture.date("2026-11-30T23:50:00Z")!
+        let before = http.batches.count
+        await r.wake(trigger: "significant_change", seed: [ObsTestSupport.fix(at: now)])
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+        XCTAssertEqual(http.batches.count, before)
     }
 
     /// A quiet-hours prompt waits for 07:00 Place time (NT-4); an expired one is not shown.
@@ -1583,11 +1613,11 @@ final class ObservationPlaceTimeTests: XCTestCase {
         let trigger = try XCTUnwrap(center.requests[ids[0]]?.trigger as? UNCalendarNotificationTrigger)
         XCTAssertEqual(trigger.dateComponents.hour, 19)
         XCTAssertEqual(trigger.dateComponents.timeZone?.identifier, "Africa/Lagos")
-        await r.stopCollection(windowId: "w1", reason: "route_check_in", upload: false)
+        await r.stopCollection(windowId: "w1", reason: "route_check_in", upload: false).value
         await settle()
         XCTAssertEqual(center.requests.keys.filter { $0.hasPrefix(ObservationRuntime.slotPrefix) }.count, 2, "check-ins go on")
         r.stopAll(reason: "customer")
-        await r.stopCollection(windowId: "w1", reason: "customer", upload: false)
+        await r.stopCollection(windowId: "w1", reason: "customer", upload: false).value
         await settle()
         XCTAssertTrue(center.requests.keys.filter { $0.hasPrefix(ObservationRuntime.slotPrefix) }.isEmpty)
     }
@@ -1636,5 +1666,46 @@ final class ObservationPlaceTimeTests: XCTestCase {
         let plain = AddressProgressModel(module: AddressModule())
         plain.startCountdown(opened: AddressPrompt(notificationId: "x", action: "check_in", windowId: "w1", claimId: nil, exchangeCode: nil), taken: [], windowId: "w1")
         XCTAssertNil(plain.countdownDeadline, "an ordinary check-in has no countdown")
+    }
+}
+
+// MARK: - The run's attested app (contract section 2)
+
+final class RunAppAttestKeyTests: XCTestCase {
+    /// A face capture already attested the key: its stored original
+    /// attestation goes to the run route as is, no new attestKey.
+    func test_storedAttestation_isRegisteredUnderTheRun() async {
+        let service = FakeAttestService()
+        let store = CheckInAttestationTests.memoryStore()
+        store.setKeyId("a2V5LWlkLTAwMDE=")
+        store.setAttestation(Data("face-attestation".utf8))
+        var sent: [(String, String)] = []
+        await CheckInAttestor(service: service, store: store).registerForRun { sent.append(($0, $1)) }
+        XCTAssertEqual(sent.map(\.0), ["a2V5LWlkLTAwMDE="])
+        XCTAssertEqual(sent.first?.1, Data("face-attestation".utf8).base64EncodedString())
+        XCTAssertTrue(service.attestHashes.isEmpty, "no second attestation of the key")
+    }
+
+    /// None stored: the key is attested now (and kept), then registered.
+    func test_noStoredAttestation_attestsAndRegisters() async {
+        let service = FakeAttestService()
+        let store = CheckInAttestationTests.memoryStore()
+        var sent: [(String, String)] = []
+        await CheckInAttestor(service: service, store: store).registerForRun { sent.append(($0, $1)) }
+        XCTAssertEqual(service.attestHashes.count, 1)
+        XCTAssertEqual(sent.first?.1, Data("attestation".utf8).base64EncodedString())
+        XCTAssertNotNil(store.attestation, "kept as the key's one attestation")
+    }
+
+    /// The route failing, or no App Attest: setup simply goes on.
+    func test_failureOrUnsupported_returns() async {
+        let service = FakeAttestService()
+        await CheckInAttestor(service: service, store: CheckInAttestationTests.memoryStore()).registerForRun { _, _ in
+            throw FlowError(code: .networkUnavailable, message: "offline")
+        }
+        service.isSupported = false
+        var called = false
+        await CheckInAttestor(service: service, store: CheckInAttestationTests.memoryStore()).registerForRun { _, _ in called = true }
+        XCTAssertFalse(called)
     }
 }
