@@ -251,6 +251,15 @@ public enum PendingAction: Sendable, Equatable {
     /// declared `location_v1`.
     case captureLocation(spec: LocationCaptureSpec)
     case captureIdNumber(idTypes: [IdTypeSpec])
+    /// Address capture (HaA spec 7.1): typed entry with region pickers. Sent
+    /// only to a client that declared `address_capture_v1`.
+    case captureAddress(spec: AddressCaptureSpec)
+    /// A check-in (HaA spec 8.9): a location burst and a selfie. Sent only to
+    /// a client that declared `check_in_v1`.
+    case captureCheckIn(spec: CheckInCaptureSpec)
+    /// Door capture by frontage photos (HaA spec 9.6). Sent only to a client
+    /// that declared `door_photo_v1`.
+    case captureDoorPhoto(spec: DoorPhotoCaptureSpec)
     /// Device Trust with no camera: post the device's signals with `nonce`.
     case captureDevice(toolId: String?, nonce: String?)
     case info(InfoAction)
@@ -311,6 +320,12 @@ public enum PendingAction: Sendable, Equatable {
                 return .captureIdNumber(idTypes: rawTypes.compactMap(IdTypeSpec.decode))
             case "device":
                 return .captureDevice(toolId: raw["toolId"] as? String, nonce: raw["nonce"] as? String)
+            case "address":
+                return .captureAddress(spec: AddressCaptureSpec.decode(raw))
+            case "check_in":
+                return .captureCheckIn(spec: CheckInCaptureSpec.decode(raw))
+            case "door":
+                return .captureDoorPhoto(spec: DoorPhotoCaptureSpec.decode(raw))
             default:
                 throw FlowError(code: .unsupportedAction, message: "Unknown capture variant: \(capture)")
             }

@@ -142,6 +142,14 @@ final class LocationFixer: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    /// Every reading the burst holds (at most `LocationBurst.maxReadings`),
+    /// simulated ones included and marked. For payloads that carry readings
+    /// rather than the one reduced fix (the check-in, the door photo).
+    var heldReadings: [LocationReading] { burst.readings }
+
+    /// True once the burst has ended, whatever ended it.
+    var hasFinished: Bool { finished }
+
     /// Stops the burst without reporting anything further.
     func cancel() {
         finished = true

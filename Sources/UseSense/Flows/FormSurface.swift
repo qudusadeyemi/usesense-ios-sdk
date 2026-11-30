@@ -1,7 +1,7 @@
 import Foundation
 
-/// The runner shows form steps and location steps on one kind of surface (a
-/// presented `FormScreen`). This decides what a render does with the surface
+/// The runner shows form, location, address and door photo steps on one kind
+/// of surface (a presented screen that holds the customer's answers). This decides what a render does with the surface
 /// that is already up.
 ///
 /// The surface is reused only for a re-render of the same step, which is what
@@ -11,7 +11,7 @@ import Foundation
 /// already presenting, so a new surface presented over the old one would
 /// never appear, and the old one would be dismissed onto a blank runner.
 enum FormSurface {
-    enum Kind: Equatable { case form, location }
+    enum Kind: Equatable { case form, location, address, door }
 
     /// Identifies the step a surface was built for. The field keys are part
     /// of it so two different steps are still told apart when the server
@@ -45,6 +45,10 @@ enum FormSurface {
             return Key(kind: .form, stepId: stepId, fieldKeys: fields.map(\.key))
         case .captureLocation(let spec):
             return Key(kind: .location, stepId: stepId, fieldKeys: spec.descriptorFields.map(\.key))
+        case .captureAddress:
+            return Key(kind: .address, stepId: stepId, fieldKeys: [])
+        case .captureDoorPhoto:
+            return Key(kind: .door, stepId: stepId, fieldKeys: [])
         default:
             return nil
         }

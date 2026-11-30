@@ -1,0 +1,193 @@
+//
+//  DoorPhotoCapture.swift
+//  UseSense
+//
+//  The `door` capture kind, photo route (door_photo_v1, 9.6 and 9.7): one to
+//  three frontage photos, in-app camera only, each tied to a location burst
+//  taken within 10 seconds of the shutter (DR-15), sent as JPEG at 960 px on
+//  the long edge, quality 80, with no EXIF (DR-17).
+//
+//  Server state when this was written: no adapter sends `capture: "door"`,
+//  there is no door documentType and no door-captures route. The only image
+//  type the documents endpoint stores without extracting it is `frontage`
+//  (hosted-document-upload.ts), which is what these photos are, so they go up
+//  as that. The advance payload below is this client's proposal, isolated in
+//  `buildInputs`; see the report.
+//
+
+import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Everything a `door` capture step asks for. Decoding never throws.
+public struct DoorPhotoCaptureSpec: Sendable, Equatable {
+    public let toolId: String?
+    /// DR-15: at least one photo.
+    public let minPhotos: Int
+    /// DR-15: at most three.
+    public let maxPhotos: Int
+
+    public init(toolId: String? = nil, minPhotos: Int = 1, maxPhotos: Int = 3) {
+        let maxP = min(max(maxPhotos, 1), 3)
+        self.toolId = toolId
+        self.maxPhotos = maxP
+        self.minPhotos = min(max(minPhotos, 1), maxP)
+    }
+
+    static func decode(_ raw: [String: Any]) -> DoorPhotoCaptureSpec {
+        DoorPhotoCaptureSpec(
+            toolId: raw["toolId"] as? String,
+            minPhotos: (raw["minPhotos"] as? NSNumber)?.intValue ?? 1,
+            maxPhotos: (raw["maxPhotos"] as? NSNumber)?.intValue ?? 3
+        )
+    }
+}
+
+public enum DoorPhotoCapture {
+    /// The documentType the photos are uploaded as. The server has no door
+    /// type; `frontage` is its store-only type for a photo of the building
+    /// front, never read as an ID document.
+    static let documentType = "frontage"
+    /// DR-17.
+    static let maxEdge: CGFloat = 960
+    static let jpegQuality: CGFloat = 0.8
+    /// DR-15: the burst a photo is tied to is taken within this of the shutter.
+    static let burstWindowS: TimeInterval = 10
+    /// The burst that runs while the camera is open.
+    static let burstWaitMs = 20_000
+
+    /// DR-16: the in-camera framing guidance.
+    static let guidance = "Step back so the door and any signboard fit in the picture."
+
+    /// The accuracy line under the guidance in the camera.
+    static func accuracyText(_ update: LocationFixer.Update?) -> String {
+        guard let update else { return "Finding your location..." }
+        switch update.state {
+        case .ready:
+            if update.approximate { return "Approximate location only" }
+            if let a = update.fix?.accuracyM, a.isFinite { return "Location accurate to about \(Int(a.rounded())) m" }
+            return "Location found"
+        case .acquiring, .idle, .awaitingPermission: return "Finding your location..."
+        case .denied: return "Location is off. The photo will be sent without it."
+        case .unavailable, .unconfirmed: return "Location could not be confirmed. You can still take the photo."
+        }
+    }
+
+    /// When the shutter fired, from the camera's EXIF (`DateTimeOriginal`,
+    /// with its sub-seconds and offset when given), else `fallback`. The
+    /// camera's review step ("Use Photo") can come well after the shutter,
+    /// and the 10-second rule is about the shutter.
+    static func shutterTime(metadata: [String: Any]?, fallback: Date) -> Date {
+        guard let exif = metadata?["{Exif}"] as? [String: Any],
+              let original = exif["DateTimeOriginal"] as? String else { return fallback }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        var text = original
+        var format = "yyyy:MM:dd HH:mm:ss"
+        if let offset = exif["OffsetTimeOriginal"] as? String, !offset.isEmpty {
+            text += " " + offset
+            format += " xxx"
+        } else {
+            f.timeZone = .current
+        }
+        f.dateFormat = format
+        guard var date = f.date(from: text) else { return fallback }
+        if let sub = exif["SubsecTimeOriginal"] as? String, let value = Double("0." + sub) {
+            date = date.addingTimeInterval(value)
+        }
+        // A clock that disagrees by more than a minute is not trusted.
+        return abs(date.timeIntervalSince(fallback)) <= 60 ? date : fallback
+    }
+
+    /// The readings tied to a photo: those taken within 10 seconds of the
+    /// shutter, either side.
+    static func readings(_ all: [LocationReading], shutterAt: Date) -> [LocationReading] {
+        all.filter { abs($0.timestamp.timeIntervalSince(shutterAt)) <= burstWindowS }
+    }
+
+    /// One photo taken and uploaded.
+    struct Photo: Equatable {
+        let documentId: String
+        let capturedAt: Date
+        let burstId: String
+        let readings: [LocationReading]
+    }
+
+    /// The `inputs` of the door advance: the photos in the order taken, each
+    /// with its document id, shutter time and burst.
+    static func buildInputs(_ photos: [Photo], now: Date = Date()) -> [String: Any] {
+        [
+            "capability": "photo",
+            "photos": photos.map { p -> [String: Any] in
+                [
+                    "document_id": p.documentId,
+                    "captured_at": CheckInCapture.isoString(p.capturedAt),
+                    "burst": CheckInCapture.burst(id: p.burstId, readings: p.readings, now: now),
+                ]
+            },
+        ]
+    }
+
+    #if canImport(UIKit)
+    /// DR-17: 960 px on the long edge, quality 80. The image is redrawn into
+    /// a new bitmap, so no metadata from the camera (EXIF, GPS) survives:
+    /// the JPEG carries only what UIKit writes for a plain bitmap.
+    static func encode(_ image: UIImage) -> Data? {
+        let longest = max(image.size.width, image.size.height)
+        guard longest > 0 else { return nil }
+        let ratio = min(1, maxEdge / longest)
+        let target = CGSize(width: (image.size.width * ratio).rounded(), height: (image.size.height * ratio).rounded())
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let redrawn = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return redrawn.jpegData(compressionQuality: jpegQuality)
+    }
+
+    /// A small preview for the review list, held in memory only.
+    static func thumbnail(_ image: UIImage, maxEdge: CGFloat = 160) -> UIImage {
+        let longest = max(image.size.width, image.size.height)
+        guard longest > maxEdge, longest > 0 else { return image }
+        let ratio = maxEdge / longest
+        let target = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+    #endif
+}
+
+#if canImport(UIKit)
+/// Delegate for the door camera. Separate from the document and frontage
+/// pickers, so a door photo can never be taken for either. It reads the
+/// shutter time before the picker is dismissed.
+final class DoorPickerCoordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIAdaptivePresentationControllerDelegate {
+    /// The photo and when its shutter fired.
+    var onPick: ((UIImage, Date) -> Void)?
+    /// The camera is gone, whichever way it went.
+    var onEnd: (() -> Void)?
+
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        let image = info[.originalImage] as? UIImage
+        let shutterAt = DoorPhotoCapture.shutterTime(metadata: info[.mediaMetadata] as? [String: Any], fallback: Date())
+        picker.dismiss(animated: true) { [weak self] in
+            if let image { self?.onPick?(image, shutterAt) }
+            self?.onEnd?()
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true) { [weak self] in self?.onEnd?() }
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        onEnd?()
+    }
+}
+#endif

@@ -102,6 +102,29 @@ public final class FlowsClient: @unchecked Sendable {
         throw FlowsClient.translate(status: http.statusCode, code: code, message: message, details: details)
     }
 
+    /// As `send`, for a route that may answer 2xx with no body (204).
+    private func sendAllowingEmpty(_ request: URLRequest) async throws -> Any? {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await fetcher(request)
+        } catch {
+            throw FlowError(code: .networkUnavailable, message: error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw FlowError(code: .unknown, message: "Non-HTTP response")
+        }
+        if (200..<300).contains(http.statusCode) {
+            return data.isEmpty ? nil : try? JSONSerialization.jsonObject(with: data)
+        }
+        let envelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        throw FlowsClient.translate(
+            status: http.statusCode,
+            code: envelope?["code"] as? String,
+            message: (envelope?["error"] as? String) ?? "Request failed with status \(http.statusCode)"
+        )
+    }
+
     /// Map server HTTP/JSON error to the SDK's FlowError taxonomy. Kept as a
     /// static so tests can verify the translation independently of any I/O.
     static func translate(status: Int, code: String?, message: String, details: [String: String] = [:]) -> FlowError {
@@ -189,6 +212,42 @@ public final class FlowsClient: @unchecked Sendable {
         } catch {
             throw FlowError(code: .unknown, message: "Failed to decode init-session response: \(error.localizedDescription)")
         }
+    }
+
+    // MARK: - Address reference data and consent (HaA spec 16.2, 20.1)
+
+    /// The country profile, read under the run (AC-6). Cacheable for 24 hours
+    /// by the server's Cache-Control, which URLSession honours.
+    func addressProfile(country: String) async throws -> AddressProfile {
+        let code = country.uppercased().filter { $0.isLetter }
+        let request = try makeRequest(method: "GET", suffix: "/address/profiles/\(code)")
+        guard let profile = AddressProfile.decode(try await send(request)) else {
+            throw FlowError(code: .unknown, message: "Malformed address profile")
+        }
+        return profile
+    }
+
+    /// Regions under `parent` (nil: level 1), or a name and alias search with
+    /// `query`.
+    func addressRegions(country: String, parent: String?, query: String? = nil, limit: Int? = nil) async throws -> AddressRegionListing {
+        var items = [URLQueryItem(name: "country", value: country.uppercased())]
+        if let parent, !parent.isEmpty { items.append(URLQueryItem(name: "parent", value: parent)) }
+        if let query, !query.trimmingCharacters(in: .whitespaces).isEmpty {
+            items.append(URLQueryItem(name: "q", value: String(query.prefix(100))))
+        }
+        if let limit { items.append(URLQueryItem(name: "limit", value: String(limit))) }
+        let request = try makeRequest(method: "GET", suffix: "/address/regions", query: items)
+        guard let listing = AddressRegionListing.decode(try await send(request)) else {
+            throw FlowError(code: .unknown, message: "Malformed region list")
+        }
+        return listing
+    }
+
+    /// Records a consent grant made on our own explanation screen (PR-1,
+    /// PR-3). The route answers 204.
+    func recordAddressConsent(_ purpose: AddressConsent.Purpose) async throws {
+        let request = try makeRequest(method: "POST", suffix: "/address/consents", body: AddressConsent.body(purpose))
+        _ = try await sendAllowingEmpty(request)
     }
 
     public struct UploadDocumentResponse {
