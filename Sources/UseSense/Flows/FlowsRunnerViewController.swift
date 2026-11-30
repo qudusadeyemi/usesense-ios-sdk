@@ -507,12 +507,18 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         locationFix = nil
 
         let model = FormModel(fields: spec.descriptorFields, serverErrors: fieldErrors)
+        // `copy.location`, the same keys the web SDK reads. With no title set
+        // the form's own title shows, and with no subtitle none is shown.
+        let formTitle = FlowCopyResolver.text(\.form?.title, default: "A few details")
+        model.title = FlowCopyResolver.text(\.location?.title, default: formTitle)
+        let subtitle = FlowCopyResolver.text(\.location?.subtitle, default: "")
+        model.subtitle = subtitle.isEmpty ? nil : subtitle
         model.statusLine = LocationCapture.statusText(for: .acquiring)
         // Offered, never required. The continue button is not held by it.
         if spec.requireFrontagePhoto {
             model.secondaryAction = FormModel.SecondaryAction(
-                title: "Add a photo of the building",
-                hint: "Optional. Helps us recognise the place later."
+                title: FlowCopyResolver.text(\.location?.frontageLabel, default: "Add a photo of the building"),
+                hint: FlowCopyResolver.text(\.location?.frontageHint, default: "Optional. Helps us recognise the place later.")
             ) { [weak self] in self?.presentFrontagePicker() }
         }
         formModel = model
@@ -1094,15 +1100,15 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                     documentType: "frontage", captureMethod: "camera"
                 )
                 if response.status == "failed" {
-                    self.formModel?.statusLine = "That photo did not upload. You can continue without it."
+                    self.formModel?.statusLine = FlowCopyResolver.text(\.location?.frontageFailed, default: "That photo did not upload. You can continue without it.")
                     self.formModel?.statusIsGood = false
                     return
                 }
                 self.frontageDocumentId = response.documentId
-                self.formModel?.statusLine = "Photo added."
+                self.formModel?.statusLine = FlowCopyResolver.text(\.location?.frontageDone, default: "Photo added.")
                 self.formModel?.statusIsGood = true
             } catch {
-                self.formModel?.statusLine = "That photo did not upload. You can continue without it."
+                self.formModel?.statusLine = FlowCopyResolver.text(\.location?.frontageFailed, default: "That photo did not upload. You can continue without it.")
                 self.formModel?.statusIsGood = false
             }
         }

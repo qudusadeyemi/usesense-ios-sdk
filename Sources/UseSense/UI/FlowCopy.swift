@@ -22,6 +22,8 @@ public struct FlowCopy: Codable, Equatable, Sendable {
     public var loading: Loading?
     /// Face capture primer.
     public var face: Face?
+    /// Location capture surface (the `location` capture kind).
+    public var location: Location?
     /// Document capture surfaces.
     public var document: Document?
     /// Form surface.
@@ -89,6 +91,33 @@ public struct FlowCopy: Codable, Equatable, Sendable {
         public var start: String?
         public init(title: String? = nil, body: String? = nil, start: String? = nil) {
             self.title = title; self.body = body; self.start = start
+        }
+    }
+
+    /// Copy for the location capture surface. Same keys as the web SDK's
+    /// `copy.location`.
+    public struct Location: Codable, Equatable, Sendable {
+        /// Screen title. Built-in: the form title ("A few details").
+        public var title: String?
+        /// A line under the title. Nothing is shown when unset.
+        public var subtitle: String?
+        /// Label of the web SDK's retry control. The iOS surface has no retry
+        /// control, so this decodes but is unused.
+        public var retry: String?
+        /// The optional frontage photo action and its hint.
+        public var frontageLabel: String?
+        public var frontageHint: String?
+        /// Status line after the photo uploads, and when it does not.
+        public var frontageDone: String?
+        public var frontageFailed: String?
+        public init(
+            title: String? = nil, subtitle: String? = nil, retry: String? = nil,
+            frontageLabel: String? = nil, frontageHint: String? = nil,
+            frontageDone: String? = nil, frontageFailed: String? = nil
+        ) {
+            self.title = title; self.subtitle = subtitle; self.retry = retry
+            self.frontageLabel = frontageLabel; self.frontageHint = frontageHint
+            self.frontageDone = frontageDone; self.frontageFailed = frontageFailed
         }
     }
 
@@ -196,12 +225,14 @@ public struct FlowCopy: Codable, Equatable, Sendable {
         errors: Errors? = nil,
         privacy: Privacy? = nil,
         help: [String: String]? = nil,
-        capture: CaptureCopy? = nil
+        capture: CaptureCopy? = nil,
+        location: Location? = nil
     ) {
         self.welcome = welcome
         self.buttons = buttons
         self.loading = loading
         self.face = face
+        self.location = location
         self.document = document
         self.form = form
         self.idNumber = idNumber
@@ -297,7 +328,16 @@ public extension FlowCopy {
                 consentBody: pick(high.privacy?.consentBody, low.privacy?.consentBody)
             ),
             help: mergeHelp(high: high.help, low: low.help),
-            capture: CaptureCopy.merge(high: high.capture, low: low.capture)
+            capture: CaptureCopy.merge(high: high.capture, low: low.capture),
+            location: Location(
+                title: pick(high.location?.title, low.location?.title),
+                subtitle: pick(high.location?.subtitle, low.location?.subtitle),
+                retry: pick(high.location?.retry, low.location?.retry),
+                frontageLabel: pick(high.location?.frontageLabel, low.location?.frontageLabel),
+                frontageHint: pick(high.location?.frontageHint, low.location?.frontageHint),
+                frontageDone: pick(high.location?.frontageDone, low.location?.frontageDone),
+                frontageFailed: pick(high.location?.frontageFailed, low.location?.frontageFailed)
+            )
         )
     }
 

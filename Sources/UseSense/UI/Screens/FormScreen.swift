@@ -15,6 +15,10 @@ import Combine
     @Published public var booleans: [String: Bool] = [:]
     @Published public var errors: [String: String] = [:]
     @Published public var isBusy: Bool = false
+    /// Overrides the screen title ("A few details"). Used by location capture.
+    @Published public var title: String?
+    /// An optional line under the title. Used by location capture.
+    @Published public var subtitle: String?
     /// Optional status line rendered above the fields. Used by location
     /// capture to report position acquisition without blocking the form.
     @Published public var statusLine: String?
@@ -69,9 +73,15 @@ public struct FormScreen: View {
         USScreenScaffold(branding: branding) {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text(FlowCopyResolver.text(\.form?.title, default: "A few details"))
+                    Text(model.title ?? FlowCopyResolver.text(\.form?.title, default: "A few details"))
                         .font(.usDisplay(24, .bold))
                         .foregroundColor(USColors.foreground)
+                    if let subtitle = model.subtitle {
+                        Text(subtitle)
+                            .font(.usBody(15))
+                            .foregroundColor(USColors.mutedForeground)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if let status = model.statusLine {
                         HStack(spacing: 8) {
                             Text(model.statusIsGood ? "\u{2713}" : "\u{2022}")
