@@ -7,6 +7,31 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Flows: address steps (`address_capture_v1`).** Country, kind of place, a
+  region picker per level of the country profile (read under the run), typed
+  fields with live hints from the profile's sanity rules (never a block), shop
+  opening hours, and "Are you at this address now?" (default no), whose yes is
+  answered by the existing location step. Typed entry only: map search is not
+  built yet. Always announced.
+- **Flows: check-ins (`check_in_v1`).** Our explanation, a location burst, then
+  the existing selfie; the server decides the result. Announced only with the
+  location and camera purpose strings and a front camera.
+- **Flows: door photos (`door_photo_v1`).** One to three photos from the
+  in-app camera only, with framing guidance and the location accuracy, each
+  tied to readings within 10 seconds of the shutter; 960 px, quality 80, no
+  EXIF, nothing written to disk. Announced only with the camera purpose string
+  and a rear camera.
+- **Consent screens** before any system prompt on these steps, recording
+  `address.claim`, `address.check_in` and `address.door_capture`.
+- **`UseSenseAddress`, first cut**: `configure`, `status`, `handle(url:)`,
+  `handle(notificationResponse:)`, `open(from:)`, `stop`, and
+  `ObservationStatus`. The token is kept in the Keychain only; the progress
+  screen, "What's collected and how to stop", device-scheduled reminders
+  (first evening, check-in slot; never 21:00 to 07:00) and the
+  `usesense-address://prompt` link with its one-time code. No background
+  location.
+- New public types: `AddressCaptureSpec`, `CheckInCaptureSpec`,
+  `CheckInCapture`, `DoorPhotoCaptureSpec`, `DoorPhotoCapture`.
 - **Flows: location steps (the `location` capture kind).** When a Flow asks
   where the person is now, the runner shows the step's form and takes one
   location burst alongside it. It samples until the accuracy the step asked
@@ -34,6 +59,11 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   `statusLine`, `statusIsGood`, `secondaryAction` and `secondaryStatus`.
 
 ### Changed
+- **Source-breaking for exhaustive switches: `PendingAction.captureAddress`,
+  `.captureCheckIn` and `.captureDoorPhoto`.** Fix: add the three cases (or a
+  `default:`) to any switch over `PendingAction`.
+- **Privacy manifest** also declares `NSPrivacyCollectedDataTypePhysicalAddress`
+  (linked, not tracking, app functionality) for the address step.
 - **Source-breaking for exhaustive switches: `PendingAction.captureLocation`.**
   `PendingAction` is a public enum with a new case. Code that switches over it
   without a `default` stops compiling. Fix: add `case .captureLocation:` (or a

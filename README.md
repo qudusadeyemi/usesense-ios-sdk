@@ -14,8 +14,9 @@ Native iOS SDK for human presence verification. Verify real humans, detect deepf
 
 | Key | When it is needed |
 |---|---|
-| `NSCameraUsageDescription` | Always. Face and document capture, and the optional photo of the building on a location step. |
-| `NSLocationWhenInUseUsageDescription` | To use location steps in a Flow. See below before you leave it out. |
+| `NSCameraUsageDescription` | Always. Face and document capture, the optional photo of the building on a location step, check-ins and door photos. |
+| `NSLocationWhenInUseUsageDescription` | To use location steps and check-ins in a Flow. See below before you leave it out. |
+| URL type with scheme `usesense-address` | To open address check prompts from a notification or message (the address module). |
 
 See [Location steps](#location-steps) for what the location key does and what
 to write in it.
@@ -378,6 +379,54 @@ with the rear camera (or picked from the library when there is no camera), so
 **Privacy.** The SDK's `PrivacyInfo.xcprivacy` declares precise and coarse
 location and photos, linked to the user, not used for tracking, for app
 functionality.
+
+### Address, check-in and door photo steps
+
+Three more Flow steps for confirming an address. Each is announced to the
+server only when it can work in your app, so a Flow never sends this app a
+step it cannot show; the server sends its fallback instead.
+
+| Step | Capability | Announced when | What the person does |
+|---|---|---|---|
+| Address | `address_capture_v1` | Always | Picks the country, the kind of place, then each region from a list (for Nigeria, State then LGA), and types the address. Gentle hints under a field point out text that looks wrong; they never block. A shop adds its opening hours. "Are you at this address now?" (default no) hands over to a location step when the answer is yes. Map search is not available yet. |
+| Check-in | `check_in_v1` | `NSLocationWhenInUseUsageDescription`, `NSCameraUsageDescription` and a front camera | Our explanation, a short location reading, then the usual selfie. The server decides the result. |
+| Door photo | `door_photo_v1` | `NSCameraUsageDescription` and a rear camera | One to three photos of the building front, taken with the in-app camera (no gallery), with framing guidance and the location accuracy on screen. Photos are sent at 960 px with no EXIF; nothing is written to disk. |
+
+Before any system prompt these steps can raise, the SDK shows its own
+explanation screen and records the person's consent for that purpose.
+
+### Address module (first cut)
+
+`UseSenseAddress` keeps the address check's token in the Keychain, shows the
+progress screen, schedules reminders on the device, and opens prompts. It does
+not collect location in the background in this release.
+
+```swift
+// application(_:didFinishLaunchingWithOptions:)
+UseSenseAddress.configure()
+
+// When a URL opens your app:
+if UseSenseAddress.handle(url: url) { UseSenseAddress.open(from: rootViewController) }
+
+// UNUserNotificationCenterDelegate, userNotificationCenter(_:didReceive:withCompletionHandler:):
+if UseSenseAddress.handle(notificationResponse: response) { UseSenseAddress.open(from: rootViewController) }
+
+UseSenseAddress.status()   // window id, claim id and expiry, from the Keychain
+UseSenseAddress.stop()     // the person stops the check; reminders are cancelled
+```
+
+- Register the URL scheme `usesense-address` so prompt links open your app.
+  A link may carry a one-time code; the SDK swaps it for a token and never
+  puts the token in a URL or a log.
+- Reminders are asked for on the progress screen, after our own explanation.
+  The SDK schedules at most two a day and nothing between 9 pm and 7 am, and
+  only ever replaces or cancels its own pending notifications.
+- Set your app's `UNUserNotificationCenter` delegate as usual and pass the
+  response to `handle(notificationResponse:)`; it returns false for anything
+  that is not the SDK's.
+
+**Privacy.** The manifest also declares the physical address the address step
+collects (linked, not tracking, app functionality).
 If your Flows use a location step, add location to your app's App Store
 privacy answers.
 
