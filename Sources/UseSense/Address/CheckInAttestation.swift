@@ -259,6 +259,19 @@ final class CheckInAttestor: @unchecked Sendable {
         }
     }
 
+    /// The counter rule end to end: making an assertion and sending the
+    /// request it signs run under this one gate, for check-ins and batches
+    /// alike, so a request carrying a lower counter never reaches the server
+    /// after one carrying a higher counter.
+    private let sendGate = AsyncSerialGate()
+
+    func inOrder<T>(_ body: () async -> T) async -> T {
+        await sendGate.acquire()
+        let value = await body()
+        await sendGate.release()
+        return value
+    }
+
     /// DCError.invalidKey: the key is gone (reinstall, restore, reset).
     private let isInvalidKey: (Error) -> Bool
 

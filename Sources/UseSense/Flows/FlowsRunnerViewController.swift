@@ -924,32 +924,36 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             // Finding the nonce (a re-read of the run if it expired) runs
             // inside the attestation's deadline.
             let client = self.client
-            let inputs = await CheckInAttestor.shared.attach(
-                to: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
-                nonce: {
-                    await CheckInAttestation.runNonce(spec, now: Date()) {
-                        guard let view = try? await client.get(), case .captureCheckIn(let fresh)? = view.pendingAction else { return nil }
-                        return fresh
-                    }
-                },
-                scope: "window:\(spec.windowId ?? "run")",
-                register: { keyId, attestation in try await client.registerAppAttestKey(keyId: keyId, attestation: attestation) }
-            )
-            // The grant's POST must be answered before the check-in is sent.
-            guard await self.consentGate.ensure(AddressConsent.checkIn) else {
-                self.hideSpinner()
-                self.refusalNotice = Self.consentNotSaved
-                self.presentCheckIn(spec: spec)
-                return
-            }
-            await advance(
-                inputs: inputs,
-                refusable: AddressConsent.checkIn,
-                beforeRender: { [weak self] next, proceed in
-                    guard let self, let result = next.checkIn else { return proceed() }
-                    self.presentCheckInResult(result, then: proceed)
+            // The assertion and the request it signs under the attestor's
+            // gate, so a batch never overtakes it (counter order).
+            await CheckInAttestor.shared.inOrder {
+                let inputs = await CheckInAttestor.shared.attach(
+                    to: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
+                    nonce: {
+                        await CheckInAttestation.runNonce(spec, now: Date()) {
+                            guard let view = try? await client.get(), case .captureCheckIn(let fresh)? = view.pendingAction else { return nil }
+                            return fresh
+                        }
+                    },
+                    scope: "window:\(spec.windowId ?? "run")",
+                    register: { keyId, attestation in try await client.registerAppAttestKey(keyId: keyId, attestation: attestation) }
+                )
+                // The grant's POST must be answered before the check-in is sent.
+                guard await self.consentGate.ensure(AddressConsent.checkIn) else {
+                    self.hideSpinner()
+                    self.refusalNotice = Self.consentNotSaved
+                    self.presentCheckIn(spec: spec)
+                    return
                 }
-            )
+                await advance(
+                    inputs: inputs,
+                    refusable: AddressConsent.checkIn,
+                    beforeRender: { [weak self] next, proceed in
+                        guard let self, let result = next.checkIn else { return proceed() }
+                        self.presentCheckInResult(result, then: proceed)
+                    }
+                )
+            }
         }
     }
 

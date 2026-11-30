@@ -288,12 +288,17 @@ final class ObservationRuntime: NSObject {
         state.windows.removeAll { $0.windowId == w.windowId }
         state.windows.append(w)
         stateStore.save(state)
+        var reason: String?
         if w.isCollecting && manager.authorization == .always {
             reregister()
         } else {
-            stopCollection(windowId: w.windowId, reason: w.route == "check_in" ? "route_check_in" : "permission_withdrawn", upload: false)
+            reason = w.route == "check_in" ? "route_check_in" : "permission_withdrawn"
+            halt(windowId: w.windowId, reason: reason)
         }
         Task { @MainActor in
+            // The stop's cancellations finish before this answer's prompts
+            // are scheduled, so they never delete them.
+            if let reason { await afterStop(windowId: w.windowId, reason: reason, upload: true) }
             await schedule(prompts: answer.prompts, windowId: w.windowId)
             await scheduleSlotReminders(windowId: w.windowId)
         }
@@ -307,11 +312,26 @@ final class ObservationRuntime: NSObject {
     // MARK: Stopping (contract section 9, SDK-30)
 
     /// Unregisters this window's region; when no window still collects,
-    /// visit and significant-change monitoring and both background tasks
-    /// too; cancels the window's notifications. Then uploads what is queued
-    /// (not after 410) and deletes each batch only when acknowledged. The
-    /// token, queue and pepper stay.
-    func stopCollection(windowId: String, reason: String?, upload: Bool) {
+    /// visit and significant-change monitoring and the refresh task too
+    /// (the upload task stays while anything is queued); cancels the
+    /// window's notifications, except on route_check_in, where check-ins and
+    /// their reminders go on. Then uploads what is queued (not after 410)
+    /// and deletes each batch only when acknowledged. The token, queue and
+    /// pepper stay. Returns once the cancellations (and the upload) are done,
+    /// so scheduling that follows is never undone by them.
+    func stopCollection(windowId: String, reason: String?, upload: Bool) async {
+        halt(windowId: windowId, reason: reason)
+        await afterStop(windowId: windowId, reason: reason, upload: upload)
+    }
+
+    /// For callers that cannot wait and schedule nothing after.
+    func stopCollectionSoon(windowId: String, reason: String?, upload: Bool) {
+        halt(windowId: windowId, reason: reason)
+        Task { @MainActor in await self.afterStop(windowId: windowId, reason: reason, upload: upload) }
+    }
+
+    /// The synchronous part of a stop: every registration.
+    private func halt(windowId: String, reason: String?) {
         update(windowId) {
             $0.stopped = true
             if let reason { $0.stopReason = reason }
@@ -322,30 +342,40 @@ final class ObservationRuntime: NSObject {
             manager.stopMonitoringSignificantLocationChanges()
             for id in manager.regionIdentifiers { manager.stopMonitoringRegion(id: id) }
             scheduler?.cancel(ObservationCapability.refreshTaskId)
-            scheduler?.cancel(ObservationCapability.uploadTaskId)
+            if !hasQueuedWork { scheduler?.cancel(ObservationCapability.uploadTaskId) }
             state.monitoring = ObservationMonitoring()
             stateStore.save(state)
         }
-        let center = self.center
-        Task { @MainActor in
+    }
+
+    private func afterStop(windowId: String, reason: String?, upload: Bool) async {
+        // Check-ins, the unannounced one included, and their reminders and
+        // prompts go on after a route change to check_in; any other stop
+        // ends them too.
+        if reason != "route_check_in" {
             await AddressReminderScheduler(center: center).cancel(windowId: windowId)
-            await self.cancelPrompts(windowId: windowId)
-            // Check-ins, the unannounced one included, go on after a route
-            // change to check_in; any other stop ends them too.
-            if reason != "route_check_in" { await self.cancelSlotReminders(windowId: windowId) }
-            if upload { await self.uploadAll() }
+            await cancelPrompts(windowId: windowId)
+            await cancelSlotReminders(windowId: windowId)
         }
+        if upload { await uploadAll() }
+    }
+
+    /// Something waits to go up for some window (section 9: the upload task
+    /// runs after a stop while it does).
+    private var hasQueuedWork: Bool {
+        guard let queue else { return false }
+        return state.windows.contains { queue.depth(windowId: $0.windowId) > 0 || queue.dropped(windowId: $0.windowId).readings > 0 }
     }
 
     /// Stops every window (the host's or the person's Stop).
     func stopAll(reason: String) {
-        for w in state.windows where !w.stopped { stopCollection(windowId: w.windowId, reason: reason, upload: true) }
+        for w in state.windows where !w.stopped { stopCollectionSoon(windowId: w.windowId, reason: reason, upload: true) }
     }
 
     /// `UseSenseAddress.clear()`: stops everything and forgets the queue
     /// and every window.
     func clear() {
-        for w in state.windows { stopCollection(windowId: w.windowId, reason: "cleared", upload: false) }
+        for w in state.windows { stopCollectionSoon(windowId: w.windowId, reason: "cleared", upload: false) }
         queue?.deleteAll()
         state = ObservationState()
         stateStore.save(state)
@@ -354,7 +384,7 @@ final class ObservationRuntime: NSObject {
     /// Section 9 and PR-5: collection ends at collect_until, reachable or not.
     private func stopFinishedWindows() {
         for w in state.windows where w.isCollecting && w.isPastCollection(now()) {
-            stopCollection(windowId: w.windowId, reason: "window_ended", upload: true)
+            stopCollectionSoon(windowId: w.windowId, reason: "window_ended", upload: true)
         }
     }
 
@@ -569,8 +599,11 @@ final class ObservationRuntime: NSObject {
     private func send(_ batch: QueuedBatch, token: AddressToken, base: URL) async -> Bool {
         update(batch.windowId) { $0.lastUploadAt = self.now() }
         guard let gz = Gzip.frame(batch.body) else { return false }
-        let header = await attest(batch, token: token)
-        let outcome = await client.send(ObservationClient.batchRequest(base: base, token: token.token, batchId: batch.batchId, gzipped: gz, attestation: header))
+        // The assertion and its request under the attestor's gate (counter order).
+        let outcome = await attestor.inOrder {
+            let header = await attest(batch, token: token)
+            return await client.send(ObservationClient.batchRequest(base: base, token: token.token, batchId: batch.batchId, gzipped: gz, attestation: header))
+        }
         return await handle(outcome, windowId: batch.windowId, token: token, batch: batch)
     }
 
@@ -586,9 +619,13 @@ final class ObservationRuntime: NSObject {
         let heartbeat = heartbeat(for: w)
         let limit = min(w.maxReadings, w.batchReadingLimit ?? w.maxReadings)
         let maxCompressed = w.maxCompressedBytes
+        let t = now()
         return queue.freezeBatch(windowId: w.windowId, maxReadings: limit, build: { batchId, seq, bursts, dropped, since in
-            try ObservationBatch.body(batchId: batchId, windowId: w.windowId, seq: seq, pepperVersion: w.pepperVersion,
-                                      bursts: ActivityMapping.attach(samples, to: bursts), dropped: dropped, droppedSince: since, heartbeat: heartbeat)
+            // Readings the server would drop are not sent; they count in `dropped`.
+            let kept = ObservationWire.admissible(bursts, now: t, collectFrom: w.collectFrom)
+            return try ObservationBatch.body(batchId: batchId, windowId: w.windowId, seq: seq, pepperVersion: w.pepperVersion,
+                                             bursts: ActivityMapping.attach(samples, to: kept.bursts), dropped: dropped + kept.dropped,
+                                             droppedSince: kept.dropped > 0 ? since ?? t : since, heartbeat: heartbeat)
         }, fits: { body in
             body.count <= ObservationBatch.maxUncompressedBytes && (Gzip.frame(body)?.count ?? Int.max) <= maxCompressed
         })
@@ -638,7 +675,7 @@ final class ObservationRuntime: NSObject {
             return false
         case .windowEnded:
             queue?.deleteWindow(windowId)
-            stopCollection(windowId: windowId, reason: "window_ended", upload: false)
+            await stopCollection(windowId: windowId, reason: "window_ended", upload: false)
             return false
         case .invalid:
             if let batch { queue?.discard(batch) }
@@ -664,8 +701,9 @@ final class ObservationRuntime: NSObject {
         }
     }
 
+    /// Asked for while anything is queued, collecting or not (section 9).
     private func scheduleUpload(at: Date) {
-        guard !collecting.isEmpty else { return }
+        guard !collecting.isEmpty || hasQueuedWork else { return }
         scheduler?.submit(ObservationCapability.uploadTaskId, earliest: at, requiresNetwork: true)
     }
 
@@ -678,13 +716,17 @@ final class ObservationRuntime: NSObject {
         let result = envelope.apply(to: &w)
         if let i = state.windows.firstIndex(where: { $0.windowId == windowId }) { state.windows[i] = w }
         stateStore.save(state)
+        // After a stop or collect_until, what is queued still goes (section
+        // 9); inside an upload the running one sends it.
         if result.stop && !wasStopped {
-            stopCollection(windowId: windowId, reason: w.stopReason, upload: false)
+            await stopCollection(windowId: windowId, reason: w.stopReason, upload: true)
         } else if result.regionChanged && w.isCollecting, let g = w.geofence {
             manager.stopMonitoringRegion(id: Self.regionPrefix + windowId)
             manager.startMonitoringRegion(id: Self.regionPrefix + windowId, lat: g.lat, lng: g.lng, radiusM: g.radiusM)
         }
-        if w.isCollecting && w.isPastCollection(now()) { stopCollection(windowId: windowId, reason: "window_ended", upload: false) }
+        if let current = window(windowId), current.isCollecting, current.isPastCollection(now()) {
+            await stopCollection(windowId: windowId, reason: "window_ended", upload: true)
+        }
         if !envelope.prompts.isEmpty { await schedule(prompts: envelope.prompts, windowId: windowId) }
         if w.timeZone != zone && w.unannouncedSlotStart != nil { await scheduleSlotReminders(windowId: windowId) }
     }

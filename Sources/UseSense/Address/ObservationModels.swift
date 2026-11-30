@@ -531,7 +531,9 @@ final class ObservationEnvelope {
             if let v = DailyPeriod.decode(t["daily_period"]) { window.dailyPeriod = v }
             if let v = (t["radio"] as? [String: Any])?["wifi"] as? Bool { window.radioWifi = v }
             if let v = CheckInCapture.text(t["time_zone"]), TimeZone(identifier: v) != nil { window.timeZone = v }
-            if let v = DailyPeriod.decodeWeek(t["daily_periods"]) { window.dailyPeriods = v }
+            // Present and null: the shop's weekly hours are gone and the one
+            // daily_period decides again.
+            if t["daily_periods"] is NSNull { window.dailyPeriods = nil } else if let v = DailyPeriod.decodeWeek(t["daily_periods"]) { window.dailyPeriods = v }
         }
         var stop = command == "stop"
         if route == "check_in" {
@@ -630,6 +632,33 @@ enum ObservationWire {
     }
 
     static func readingCount(_ burst: [String: Any]) -> Int { (burst["readings"] as? [Any])?.count ?? 0 }
+
+    /// The server drops a reading captured more than 5 minutes after it
+    /// receives it, or more than 15 minutes before collect_from, so none is
+    /// sent: each is taken out (and counted by the caller in `dropped`), and
+    /// a burst left with no reading, visit or radio is not sent at all.
+    static let maxAheadS: TimeInterval = 5 * 60
+    static let maxBeforeCollectFromS: TimeInterval = 15 * 60
+
+    static func admissible(_ bursts: [[String: Any]], now: Date, collectFrom: Date?) -> (bursts: [[String: Any]], dropped: Int) {
+        let earliest = collectFrom?.addingTimeInterval(-maxBeforeCollectFromS)
+        let latest = now.addingTimeInterval(maxAheadS)
+        var dropped = 0
+        let kept: [[String: Any]] = bursts.compactMap { b in
+            let readings = b["readings"] as? [[String: Any]] ?? []
+            let ok = readings.filter { r in
+                guard let at = CheckInCapture.date(r["captured_at"]) else { return true }
+                return at <= latest && earliest.map { at >= $0 } ?? true
+            }
+            dropped += readings.count - ok.count
+            if ok.count == readings.count { return b }
+            if ok.isEmpty && b["visit"] == nil && (b["wifi"] as? [Any] ?? []).isEmpty { return nil }
+            var out = b
+            out["readings"] = ok
+            return out
+        }
+        return (kept, dropped)
+    }
 
     /// The time a burst is about: its first reading, else its visit, else now.
     static func burstTime(_ burst: [String: Any]) -> Date? {

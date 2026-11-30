@@ -133,23 +133,19 @@ final class ObservationSetupFlow {
         }
     }
 
-    static let consentWaitSeconds: TimeInterval = 3
-
     // The stages are split into small methods: one long async function
     // costs far more code than several short ones (SDK-1).
-    private var consents: [AddressConsent.Purpose] = []
-    private var recordings: [String: Task<Bool, Never>] = [:]
 
-    /// Recorded before the system prompt that follows (PR-3), waiting a few
-    /// seconds at most: one the route has not taken by the setup call goes
-    /// with it instead.
-    private func grant(_ p: AddressConsent.Purpose) async {
+    /// Recorded before the system prompt that follows (PR-3), and awaited
+    /// however long the route takes: tried twice, then an error screen
+    /// whose "Try again" tries again. Nothing is prompted until the route
+    /// answered; "Close" goes on without this purpose (no prompt for it).
+    private func grant(_ p: AddressConsent.Purpose) async -> Bool {
         log.append("consent:\(p.key)")
-        consents.append(p)
-        let record = recordConsent
-        let task = Task { await record(p) }
-        recordings[p.key] = task
-        _ = await Deadline.run(seconds: Self.consentWaitSeconds) { await task.value }
+        while true {
+            for _ in 0..<2 { if await recordConsent(p) { return true } }
+            guard await show(.failed(FlowsRunnerViewController.consentNotSaved)) == .primary else { return false }
+        }
     }
 
     /// Our screen, then the system prompt when the person goes on.
@@ -163,8 +159,7 @@ final class ObservationSetupFlow {
     private func locationStages() async -> Bool {
         // 1. Explain. Declining is not a refusal of the check: it goes on
         // with check-ins (SDK-22).
-        guard spec.allowsPassive, await show(.explain) == .primary else { return false }
-        await grant(backgroundPurpose)
+        guard spec.allowsPassive, await show(.explain) == .primary, await grant(backgroundPurpose) else { return false }
         // 2. While in use.
         if source.authorization == .notDetermined { await ask(.whenInUse, "when_in_use") { await source.requestWhenInUse() } }
         // 3. Always, only after while-in-use was granted. Asked once.
@@ -177,8 +172,8 @@ final class ObservationSetupFlow {
 
     /// Step 4: motion, optional, only where it would be used. True when allowed.
     private func motionStage() async -> Bool {
-        guard source.motionAvailable, source.motion != .denied, source.motion != .restricted, await show(.motion) == .primary else { return false }
-        await grant(activityPurpose)
+        guard source.motionAvailable, source.motion != .denied, source.motion != .restricted, await show(.motion) == .primary,
+              await grant(activityPurpose) else { return false }
         if source.motion == .notAsked {
             log.append("prompt:motion")
             await source.requestMotion()
@@ -207,12 +202,10 @@ final class ObservationSetupFlow {
     }
 
     private func submit(slot: String?, monitoring: ObservationMonitoring, activity: Bool) async -> Outcome {
-        // A grant the consents route took is not sent again; one it did not
-        // take goes with the setup call.
-        var unrecorded: [AddressConsent.Purpose] = []
-        for p in consents where await recordings[p.key]?.value != true { unrecorded.append(p) }
+        // Every grant was recorded through the consents route before its
+        // prompt, so none goes again with the setup call.
         while true {
-            let body = await setupBody(consents: unrecorded, slot: slot, monitoring: monitoring)
+            let body = await setupBody(consents: [], slot: slot, monitoring: monitoring)
             log.append("setup")
             do {
                 let json = try await callSetup(body)

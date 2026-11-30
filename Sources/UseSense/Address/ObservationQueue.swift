@@ -258,17 +258,21 @@ final class ObservationQueue {
 
     private func pendingUnlocked(_ windowId: String) -> [(id: Int, readings: Int, burst: [String: Any])] {
         var out: [(Int, Int, [String: Any])] = []
-        var unreadable: [Int] = []
+        var unreadable: [(Int, Int)] = []
         run("SELECT id, readings, body FROM bursts WHERE window_id = ? ORDER BY at, id", [.text(windowId)]) { s in
             let id = Int(sqlite3_column_int64(s, 0))
             if let data = self.sealer.open(Self.blob(s, 2)), let burst = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                 out.append((id, Int(sqlite3_column_int64(s, 1)), burst))
             } else {
-                unreadable.append(id)
+                unreadable.append((id, Int(sqlite3_column_int64(s, 1))))
             }
         }
-        // A value the key can no longer open (the key was reset) is gone.
-        for id in unreadable { run("DELETE FROM bursts WHERE id = ?", [.int(id)]) }
+        // A value the key can no longer open (the key was reset) is gone,
+        // and counted in `dropped`.
+        for (id, n) in unreadable {
+            run("DELETE FROM bursts WHERE id = ?", [.int(id)])
+            addDropped(windowId, n, at: now())
+        }
         return out
     }
 
@@ -283,7 +287,10 @@ final class ObservationQueue {
             }
             guard let found else { return nil }
             guard let body = sealer.open(found.3), let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                // Unreadable (the key was reset): gone, its readings counted
+                // in `dropped` (the drops it carried cannot be read back).
                 run("DELETE FROM batches WHERE batch_id = ?", [.text(found.0)])
+                addDropped(windowId, found.2, at: now())
                 return nil
             }
             let dropped = object["dropped"] as? [String: Any]

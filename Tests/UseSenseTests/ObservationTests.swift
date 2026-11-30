@@ -505,6 +505,23 @@ final class ObservationQueueTests: XCTestCase {
         XCTAssertEqual(otherKey?.pendingBursts(windowId: "w1").count, 0, "without the key nothing is readable")
     }
 
+    /// A frozen batch the key can no longer open is deleted and its readings
+    /// counted in the next batch's `dropped`.
+    func test_unreadableFrozenBatch_isCountedAsDropped() throws {
+        let now = Date()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("obs-\(UUID().uuidString)").appendingPathComponent("queue.sqlite")
+        var q: ObservationQueue? = ObservationQueue(url: url, sealer: ObservationSealer(keyStorage: InMemoryAddressSecretStorage()), now: { now })
+        q?.add(burst: burst(3, at: now), windowId: "w1")
+        _ = try XCTUnwrap(q?.freezeBatch(windowId: "w1", maxReadings: 200, build: build("w1"), fits: { _ in true }))
+        q = nil
+        let reopened = try XCTUnwrap(ObservationQueue(url: url, sealer: ObservationSealer(keyStorage: InMemoryAddressSecretStorage()), now: { now }))
+        XCTAssertNil(reopened.frozenBatch(windowId: "w1"))
+        XCTAssertEqual(reopened.depth(windowId: "w1"), 0, "deleted")
+        XCTAssertEqual(reopened.dropped(windowId: "w1").readings, 3, "and counted")
+        let next = try XCTUnwrap(reopened.freezeBatch(windowId: "w1", maxReadings: 200, build: build("w1"), fits: { _ in true }))
+        XCTAssertEqual(((ObsTestSupport.json(next.body)["dropped"]) as? [String: Any])?["readings"] as? Int, 3)
+    }
+
     func test_deleteWindow_removesOnlyThatWindow() {
         let q = ObsTestSupport.tempQueue()
         q.add(burst: burst(2, at: Date()), windowId: "w1")
@@ -655,16 +672,56 @@ final class ObservationSetupTests: XCTestCase {
         XCTAssertFalse(events.contains("system:when_in_use"))
     }
 
-    /// A grant the consents route did not take goes with the setup call.
-    func test_unrecordedConsent_goesWithSetup() async throws {
+    /// The consent is recorded before its prompt, however long the route
+    /// takes: never a system prompt before the recording is answered.
+    func test_slowConsent_isAwaitedBeforeThePrompt() async throws {
         let source = FakePermissionSource()
-        let f = flow(source, spec: spec(), consentOK: false) { _ in self.answer(route: "passive") }
+        let f = flow(source, spec: spec()) { _ in self.answer(route: "passive") }
+        f.recordConsent = { [unowned self] p in
+            if p.key == "address.background_location" { try? await Task.sleep(nanoseconds: 3_500_000_000) }
+            self.events.append("recorded:\(p.key)")
+            return true
+        }
         _ = await f.run()
-        let consents = try XCTUnwrap(bodies.first?["consents"] as? [[String: Any]])
-        XCTAssertEqual(consents.map { $0["purpose"] as? String }, ["address.background_location", "address.physical_activity"])
-        XCTAssertEqual(consents.first?["action"] as? String, "granted")
-        XCTAssertEqual(consents.first?["text_version"] as? String, ObservationActionSpec.defaultBackgroundConsent.textVersion, "no consent_texts sent: the fallback")
-        XCTAssertNotNil(consents.first?["screen_id"])
+        XCTAssertLessThan(try XCTUnwrap(events.firstIndex(of: "recorded:address.background_location")),
+                          try XCTUnwrap(events.firstIndex(of: "system:when_in_use")))
+        XCTAssertEqual((bodies.first?["consents"] as? [Any])?.count, 0, "recorded already: not sent again")
+    }
+
+    /// Like Android: a failed recording is tried once more, then an error
+    /// screen; "Try again" records it, and only then the prompt.
+    func test_failedConsent_retriedOnce_thenErrorScreen_thenTryAgain() async throws {
+        let source = FakePermissionSource()
+        var attempts = 0
+        let f = flow(source, spec: spec()) { _ in self.answer(route: "passive") }
+        f.recordConsent = { [unowned self] p in
+            self.events.append("record:\(p.key)")
+            if p.key == "address.background_location" { attempts += 1; return attempts >= 3 }
+            return true
+        }
+        let outcome = await f.run()
+        XCTAssertEqual(outcome, .awaitingObservation(route: "passive"))
+        XCTAssertEqual(Array(events.prefix(5)), [
+            "show:explain", "record:address.background_location", "record:address.background_location",
+            "show:failed", "record:address.background_location",
+        ])
+        XCTAssertEqual(events.dropFirst(5).first, "show:when_in_use", "the prompt only after it was recorded")
+    }
+
+    /// "Close" on that error screen: no location prompt at all, and setup
+    /// goes on with check-ins. Nothing unrecorded rides on the setup call.
+    func test_failedConsent_closed_noPrompt() async throws {
+        let source = FakePermissionSource()
+        let f = flow(source, spec: spec(), consentOK: false, choices: { if case .failed = $0 { return .secondary }; return .primary }) { _ in
+            self.answer(route: "check_in")
+        }
+        let outcome = await f.run()
+        XCTAssertEqual(outcome, .awaitingObservation(route: "check_in"))
+        XCTAssertFalse(events.contains("system:when_in_use"))
+        XCTAssertFalse(events.contains("system:always"))
+        XCTAssertEqual(events.filter { $0 == "record:address.background_location" }.count, 2, "tried twice")
+        XCTAssertEqual((bodies.first?["consents"] as? [Any])?.count, 0)
+        XCTAssertEqual((bodies.first?["permissions"] as? [String: Any])?["background_location"] as? String, "not_asked")
     }
 
     /// Step 6 and SDK-24: Low Power Mode or Background App Refresh off is
@@ -707,6 +764,7 @@ final class ObservationRuntimeTests: XCTestCase {
     var tokens: AddressTokenStore!
     var queue: ObservationQueue!
     var service: FakeAttestService!
+    var attestor: CheckInAttestor!
     var now = CheckInCapture.date("2026-12-02T22:00:00Z")!
 
     override func setUp() async throws {
@@ -721,13 +779,14 @@ final class ObservationRuntimeTests: XCTestCase {
         tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage())
         queue = ObsTestSupport.tempQueue(now: { [weak self] in self?.now ?? Date() })
         service = FakeAttestService()
+        attestor = CheckInAttestor(service: service, store: CheckInAttestationTests.memoryStore())
     }
 
     private func runtime() -> ObservationRuntime {
         let r = ObservationRuntime(
             manager: manager, scheduler: scheduler, motion: motion, wifi: wifi, device: device, center: center, client: http.client,
             stateStore: ObservationStateStore(storage: stateStorage), tokens: tokens, makeQueue: { [weak self] in self?.queue },
-            attestor: CheckInAttestor(service: service, store: CheckInAttestationTests.memoryStore())
+            attestor: attestor
         )
         r.now = { [weak self] in self?.now ?? Date() }
         var utc = Calendar(identifier: .gregorian)
@@ -1122,6 +1181,181 @@ final class ObservationRuntimeTests: XCTestCase {
         XCTAssertEqual(queue.depth(windowId: "w1"), 0, "what was queued is still uploaded and deleted on ack")
     }
 
+    // MARK: After a stop (section 9: upload what is queued, except after 410)
+
+    private func freezeOneByOne(_ n: Int) {
+        for _ in 0..<n {
+            queue.add(burst: ObservationWire.burst(trigger: "periodic", fixes: [ObsTestSupport.fix(at: now)], capturedAt: now)!, windowId: "w1")
+            _ = queue.freezeBatch(windowId: "w1", maxReadings: 1, build: { id, seq, bursts, d, s in
+                try ObservationBatch.body(batchId: id, windowId: "w1", seq: seq, pepperVersion: 1, bursts: bursts, dropped: d, droppedSince: s, heartbeat: [:])
+            }, fits: { _ in true })
+        }
+    }
+
+    /// More batches than one wake sends: the rest go from the upload task,
+    /// which is asked for and not cancelled while the queue holds work.
+    func test_stop_leftoverBatches_goFromTheUploadTask() async throws {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        freezeOneByOne(6)
+        http.answers = [(200, ["command": "stop", "stop_reason": "customer", "health": "working", "route": "passive"])]
+        await r.uploadAll()
+        await settle()
+        XCTAssertEqual(r.window("w1")?.stopped, true)
+        XCTAssertGreaterThan(queue.depth(windowId: "w1"), 0, "more than one wake's worth")
+        XCTAssertNotNil(scheduler.pending[ObservationCapability.uploadTaskId] ?? nil, "the upload task is asked for after the stop")
+        XCTAssertNil(scheduler.pending[ObservationCapability.refreshTaskId] ?? nil, "collection itself is stopped")
+        for _ in 0..<3 {
+            now = now.addingTimeInterval(60)
+            let task = FakeObsTask()
+            await r.runUploadTask(task)
+            XCTAssertEqual(task.completed, true)
+            if queue.depth(windowId: "w1") == 0 { break }
+        }
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0, "everything queued went up")
+        XCTAssertEqual(http.batches.count, 6)
+    }
+
+    /// The person's Stop while offline: the upload backs off and is retried
+    /// by the upload task, not dropped because nothing collects any more.
+    func test_stop_thenFailure_schedulesTheUploadTask() async {
+        let r = await queuedRuntime()
+        http.fallback = (503, [:])
+        r.stopAll(reason: "customer")
+        await settle()
+        XCTAssertEqual(http.batches.count, 1, "uploads what is queued at once")
+        XCTAssertEqual(scheduler.pending[ObservationCapability.uploadTaskId] ?? nil, now.addingTimeInterval(60), "then backs off through the upload task")
+        http.fallback = (200, ["command": "continue", "health": "working", "route": "passive"])
+        now = now.addingTimeInterval(61)
+        await r.runUploadTask(FakeObsTask())
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+    }
+
+    /// A `stop` on a heartbeat alone still uploads what is queued.
+    func test_heartbeatStop_uploadsTheQueue() async {
+        let r = await queuedRuntime()
+        http.answers = [(200, ["ack": NSNull(), "command": "stop", "stop_reason": "customer", "health": "working", "route": "passive"])]
+        await r.sendLaunchHeartbeats(fix: nil)
+        await settle()
+        XCTAssertEqual(r.window("w1")?.stopped, true)
+        XCTAssertEqual(http.batches.count, 1, "the queue goes up after the stop")
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+    }
+
+    /// A retune that moves collect_until into the past stops the window and
+    /// still uploads what is queued.
+    func test_collectUntilPassed_byRetune_uploadsTheQueue() async {
+        let r = await queuedRuntime()
+        http.answers = [(200, ["ack": NSNull(), "command": "retune", "health": "working", "route": "passive",
+                               "retune": ["collect_until": CheckInCapture.isoString(now.addingTimeInterval(-60))]])]
+        await r.sendLaunchHeartbeats(fix: nil)
+        await settle()
+        XCTAssertEqual(r.window("w1")?.stopped, true)
+        XCTAssertEqual(r.window("w1")?.stopReason, "window_ended")
+        XCTAssertEqual(http.batches.count, 1)
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+    }
+
+    // MARK: Check-ins go on after route check_in (M5)
+
+    private func pendingPrompt(_ id: String) -> UNNotificationRequest? {
+        center.requests[ObservationRuntime.promptIdentifier(windowId: "w1", notificationId: id)]
+    }
+
+    /// Setup answers check_in: the check-in reminders and prompts it plans
+    /// are kept, never deleted by the stop of what setup started.
+    func test_adoptCheckIn_keepsItsPrompts() async {
+        let r = runtime()
+        _ = r.startForSetup()
+        center.requests["ai.usesense.address.NT-CHECK-IN.w1"] = UNNotificationRequest(identifier: "ai.usesense.address.NT-CHECK-IN.w1", content: UNNotificationContent(), trigger: nil)
+        r.adopt(answer(route: "check_in"), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        XCTAssertFalse(manager.visits)
+        XCTAssertNotNil(pendingPrompt("n1"), "setup's prompt kept")
+        XCTAssertNotNil(center.requests["ai.usesense.address.NT-CHECK-IN.w1"], "the Phase 1 check-in reminder kept")
+    }
+
+    /// The envelope moves the route to check_in: reminders and prompts stay,
+    /// and the prompts in the same envelope are scheduled.
+    func test_routeCheckIn_keepsRemindersAndPrompts() async {
+        let r = await queuedRuntime()
+        XCTAssertNotNil(pendingPrompt("n1"))
+        center.requests["ai.usesense.address.NT-CHECK-IN.w1"] = UNNotificationRequest(identifier: "ai.usesense.address.NT-CHECK-IN.w1", content: UNNotificationContent(), trigger: nil)
+        http.answers = [(200, ["command": "prompt", "health": "working", "route": "check_in",
+                               "prompts": [["notification_id": "n9", "title": "t", "body": "b", "time_zone": "UTC"]]])]
+        await r.uploadAll()
+        await settle()
+        XCTAssertEqual(r.status(windowId: "w1").route, "check_in")
+        XCTAssertFalse(manager.visits)
+        XCTAssertNotNil(pendingPrompt("n1"))
+        XCTAssertNotNil(pendingPrompt("n9"))
+        XCTAssertNotNil(center.requests["ai.usesense.address.NT-CHECK-IN.w1"])
+    }
+
+    /// Any other stop cancels first and schedules after: a prompt sent with
+    /// the stop survives its own cancellation.
+    func test_stopWithPrompt_cancelsThenSchedules() async {
+        let r = await queuedRuntime()
+        http.answers = [(200, ["command": "stop", "stop_reason": "customer", "health": "working", "route": "passive",
+                               "prompts": [["notification_id": "n9", "title": "t", "body": "b", "time_zone": "UTC"]]])]
+        await r.uploadAll()
+        await settle()
+        XCTAssertNil(pendingPrompt("n1"), "the window's earlier prompts are cancelled")
+        XCTAssertNotNil(pendingPrompt("n9"), "the one sent with the stop is shown")
+    }
+
+    // MARK: App Attest counter order
+
+    /// The assertion and the request it signs go under one gate: a batch
+    /// makes no assertion while a check-in's request is still in flight.
+    func test_batchAssertion_waitsForACheckInInFlight() async throws {
+        let r = await queuedRuntime()
+        var assertionsDuringCheckIn = -1
+        let service = self.service!
+        let checkIn = Task { () -> Void in
+            await self.attestor.inOrder {
+                _ = try? await service.generateAssertion("k", clientDataHash: Data([1]))
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                assertionsDuringCheckIn = service.assertionHashes.count
+            }
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await r.uploadAll()
+        await checkIn.value
+        XCTAssertEqual(assertionsDuringCheckIn, 1, "no batch assertion while the check-in was in flight")
+        XCTAssertEqual(service.assertionHashes.count, 2)
+        XCTAssertEqual(http.batches.count, 1)
+    }
+
+    // MARK: Readings the server would drop (5 minutes after receipt, 15 before collect_from)
+
+    func test_readingsOutsideTheServerWindow_areDroppedAndCounted() async throws {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        let from = CheckInCapture.date("2026-12-01T00:00:00Z")!
+        func reading(_ d: Date) -> [String: Any] {
+            ["lat": 6.601234, "lng": 3.351511, "accuracy_m": 10.0, "captured_at": CheckInCapture.isoString(d), "mock": false]
+        }
+        queue.add(burst: ["burst_id": "b-early", "trigger": "periodic",
+                          "readings": [reading(from.addingTimeInterval(-16 * 60)), reading(from.addingTimeInterval(-14 * 60))]], windowId: "w1")
+        queue.add(burst: ["burst_id": "b-early-only", "trigger": "periodic", "readings": [reading(from.addingTimeInterval(-3600))]], windowId: "w1")
+        queue.add(burst: ["burst_id": "b-visit", "trigger": "visit", "readings": [reading(from.addingTimeInterval(-3600))],
+                          "visit": ["arrival": NSNull(), "departure": NSNull(), "lat": 6.6, "lng": 3.35, "accuracy_m": 40.0]], windowId: "w1")
+        queue.add(burst: ["burst_id": "b-now", "trigger": "periodic",
+                          "readings": [reading(now), reading(now.addingTimeInterval(4 * 60)), reading(now.addingTimeInterval(6 * 60))]], windowId: "w1")
+        await r.uploadAll()
+        let body = ObsTestSupport.json(ObsTestSupport.gunzip(try XCTUnwrap(http.batches.first?.httpBody)))
+        let bursts = try XCTUnwrap(body["bursts"] as? [[String: Any]])
+        XCTAssertEqual(bursts.map { $0["burst_id"] as? String }, ["b-visit", "b-early", "b-now"], "a burst left with nothing is not sent")
+        XCTAssertEqual(bursts.map(ObservationWire.readingCount), [0, 1, 2])
+        XCTAssertNotNil(bursts[0]["visit"], "the visit still goes")
+        let dropped = try XCTUnwrap(body["dropped"] as? [String: Any])
+        XCTAssertEqual(dropped["readings"] as? Int, 4)
+        XCTAssertNotNil(dropped["since"] as? String)
+    }
+
     /// A quiet-hours prompt waits for 07:00 Place time (NT-4); an expired one is not shown.
     func test_prompts_quietHoursAndExpiry() async throws {
         let r = runtime()
@@ -1265,6 +1499,15 @@ final class ObservationPlaceTimeTests: XCTestCase {
         var r = w
         _ = e.apply(to: &r)
         XCTAssertTrue(r.allows(trigger: "periodic", at: at("2026-12-01T09:00:00Z"), calendar: lagos), "retuned: Tuesday open")
+        // A retune that leaves daily_periods out keeps them; null clears them,
+        // and the one daily_period decides again.
+        _ = try XCTUnwrap(ObservationEnvelope.decode(["command": "retune", "route": "passive", "retune": ["cadence": ["still_seconds": 600]]])).apply(to: &r)
+        XCTAssertNotNil(r.dailyPeriods, "absent: kept")
+        _ = try XCTUnwrap(ObservationEnvelope.decode(["command": "retune", "route": "passive", "retune": ["daily_periods": NSNull()]])).apply(to: &r)
+        XCTAssertNil(r.dailyPeriods, "null: cleared")
+        XCTAssertNil(try XCTUnwrap(ObservationWindow(stored: r.stored)).dailyPeriods, "and stored cleared")
+        XCTAssertTrue(r.allows(trigger: "periodic", at: at("2026-12-01T09:00:00Z"), calendar: lagos), "Tuesday 10:00 inside daily_period 09:00 to 17:00")
+        XCTAssertFalse(r.allows(trigger: "periodic", at: at("2026-12-01T20:00:00Z"), calendar: lagos), "Tuesday 21:00: outside daily_period")
     }
 
     /// RE-24: the slot is picked inside the check-in slots, whole hours that fit.
@@ -1340,11 +1583,11 @@ final class ObservationPlaceTimeTests: XCTestCase {
         let trigger = try XCTUnwrap(center.requests[ids[0]]?.trigger as? UNCalendarNotificationTrigger)
         XCTAssertEqual(trigger.dateComponents.hour, 19)
         XCTAssertEqual(trigger.dateComponents.timeZone?.identifier, "Africa/Lagos")
-        r.stopCollection(windowId: "w1", reason: "route_check_in", upload: false)
+        await r.stopCollection(windowId: "w1", reason: "route_check_in", upload: false)
         await settle()
         XCTAssertEqual(center.requests.keys.filter { $0.hasPrefix(ObservationRuntime.slotPrefix) }.count, 2, "check-ins go on")
         r.stopAll(reason: "customer")
-        r.stopCollection(windowId: "w1", reason: "customer", upload: false)
+        await r.stopCollection(windowId: "w1", reason: "customer", upload: false)
         await settle()
         XCTAssertTrue(center.requests.keys.filter { $0.hasPrefix(ObservationRuntime.slotPrefix) }.isEmpty)
     }

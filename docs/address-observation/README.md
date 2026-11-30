@@ -60,7 +60,8 @@ A Flow run that reaches the observation step shows the setup screens, then retur
 ## 3. What the SDK does on the phone
 
 - Before every system prompt, its own screen explains what follows and records the person's consent
-  (`address.background_location`, and `address.physical_activity` for motion). Nothing is collected without them.
+  (`address.background_location`, and `address.physical_activity` for motion), and waits for Sense to answer
+  before the prompt (tried twice, then a "Try again" screen). Nothing is collected without them.
 - Wakes come only from region monitoring on the address (150 m), visit monitoring, significant-location-change
   monitoring and the two background tasks. Each wake takes a few location readings (at most 5, over at most
   20 seconds). Readings from a simulated location carry no position.
@@ -68,7 +69,8 @@ A Flow run that reaches the observation step shows the setup screens, then retur
   user authentication", excluded from backups), capped at 5,000 readings or 7 days, and are uploaded compressed.
 - A heartbeat goes on every launch or relaunch, never on a timer.
 - Collection ends by itself when the check ends, when Sense says stop, or when the person taps Stop. Every monitor
-  and task is then removed.
+  is then removed; what is already queued is still uploaded (the upload task stays until the queue is empty), unless
+  the check has ended on the server. When Sense moves the check to check-ins, check-in reminders stay.
 
 ## 4. App Store privacy answers
 
