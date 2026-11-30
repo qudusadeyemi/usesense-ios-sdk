@@ -33,6 +33,15 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   `usesense-address://prompt` link with its one-time code (ignored when the
   window's token is already held). A check-in can be taken from the progress
   screen when one is open. No background location.
+- **`UseSenseAddress.clear(completion:)`**: forgets every token, the
+  install's exchange binding and the module's reminders, for sign-out.
+  Nothing is sent to the server.
+- **One token per address check.** A link for another window is kept beside
+  the one shown and the progress screen asks before switching, naming both
+  by area, region and operator (`subject_address`, `operator_name` on the
+  progress response, shown when present). Reminders are cancelled with their
+  token when it is refused, expires or is cleared, and none is planned for
+  after the token expires.
 - New public types: `AddressCaptureSpec`, `CheckInCaptureSpec`,
   `CheckInCapture` (its `maxBurstMs`), `DoorPhotoCaptureSpec`.
 - **Flows: location steps (the `location` capture kind).** When a Flow asks

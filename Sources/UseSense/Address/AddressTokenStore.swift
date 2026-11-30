@@ -5,9 +5,11 @@
 //  The address module's observation token (SDK-8, API-11), kept in the
 //  Keychain and nowhere else: never in UserDefaults, a file or a log.
 //
-//  One token per device: the newest one stored replaces the last. It is
-//  readable after the first unlock (a later background launch must reach it)
-//  and never leaves this device in a backup.
+//  One token per window: a link for another window is stored beside the
+//  one held, never over it, and the progress screen switches to it only
+//  when the person says so. Readable after the first unlock (a later
+//  background launch must reach it) and never leaves this device in a
+//  backup.
 //
 
 import Foundation
@@ -33,6 +35,15 @@ struct AddressToken: Codable, Equatable {
     var firstSeenAt: Date
     /// The API the token belongs to.
     var apiBaseURL: String
+    /// Whose address this is, from the window's progress (R12): the claimed
+    /// address's short form and the operator's display name. Never the
+    /// street or a position. Nil until the progress has said.
+    var subjectArea: String? = nil
+    var subjectRegion: String? = nil
+    var operatorName: String? = nil
+
+    /// One entry per window; a claim's token, which has no window, by claim.
+    var key: String { windowId.map { "window:\($0)" } ?? "claim:\(claimId ?? token)" }
 
     /// An observation token is the window's token. A token stored without a
     /// type but with a window is one too.
@@ -118,6 +129,12 @@ enum AddressBinding {
         return id
     }
 
+    /// Forgets this install's id (`UseSenseAddress.clear()`): the next
+    /// exchange makes a new one.
+    static func reset(storage: AddressSecretStorage = KeychainAddressSecretStorage(account: account)) {
+        storage.delete()
+    }
+
     /// The contract: 8 to 128 safe characters.
     static func isValid(_ id: String) -> Bool {
         (8...128).contains(id.count) && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
@@ -133,9 +150,17 @@ final class InMemoryAddressSecretStorage: AddressSecretStorage {
     func delete() { data = nil }
 }
 
+/// What the Keychain item holds: every token this device has, and which
+/// one the progress screen shows.
+struct AddressTokenWallet: Codable, Equatable {
+    var tokens: [AddressToken] = []
+    var activeKey: String?
+}
+
 final class AddressTokenStore {
     private let storage: AddressSecretStorage
     private let now: () -> Date
+    private let lock = NSLock()
 
     init(storage: AddressSecretStorage, now: @escaping () -> Date = Date.init) {
         self.storage = storage
@@ -154,34 +179,135 @@ final class AddressTokenStore {
         return d
     }()
 
-    /// The token held, or nil. An expired token is deleted, not returned.
-    func load() -> AddressToken? {
-        guard let data = storage.read(), let token = try? Self.decoder.decode(AddressToken.self, from: data) else { return nil }
-        if token.isExpired(now: now()) {
-            storage.delete()
-            return nil
+    /// The wallet as stored. A single token stored by an earlier build is
+    /// read as a wallet holding it, active.
+    private func readWallet() -> AddressTokenWallet {
+        guard let data = storage.read() else { return AddressTokenWallet() }
+        if let wallet = try? Self.decoder.decode(AddressTokenWallet.self, from: data) { return wallet }
+        if let single = try? Self.decoder.decode(AddressToken.self, from: data) {
+            return AddressTokenWallet(tokens: [single], activeKey: single.key)
         }
-        return token
+        return AddressTokenWallet()
     }
 
-    /// Stores `token`. A token for the window already held keeps the day the
-    /// window was first seen. An address token never replaces a window's
-    /// observation token that is still valid: the window's token is the one
-    /// the progress screen, reminders and check-ins need.
+    private func writeWallet(_ wallet: AddressTokenWallet) {
+        if wallet.tokens.isEmpty {
+            storage.delete()
+        } else if let data = try? Self.encoder.encode(wallet) {
+            storage.write(data)
+        }
+    }
+
+    private func locked<T>(_ work: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return work()
+    }
+
+    /// Every token held that has not expired.
+    func all() -> [AddressToken] {
+        locked { readWallet().tokens.filter { !$0.isExpired(now: now()) } }
+    }
+
+    /// The token the progress screen shows: the active one, else (none
+    /// chosen, or it expired) the first window's token held, else any.
+    /// Reading never deletes: an expired token is only skipped here, and
+    /// `removeExpired` takes it out (so its reminders go with it).
+    func load() -> AddressToken? {
+        locked {
+            let wallet = readWallet()
+            let valid = wallet.tokens.filter { !$0.isExpired(now: now()) }
+            if let key = wallet.activeKey, let active = valid.first(where: { $0.key == key }) { return active }
+            return valid.first(where: \.isObservation) ?? valid.first
+        }
+    }
+
+    /// The window's token, if this device holds one that has not expired.
+    func load(windowId: String) -> AddressToken? {
+        all().first { $0.windowId == windowId }
+    }
+
+    /// Stores `token` beside the others. A token for a window already held
+    /// replaces that window's entry and keeps the day it was first seen and
+    /// whose address it is. It becomes the one shown only when nothing
+    /// valid is shown yet: a link for another window never takes over by
+    /// itself (the person confirms the switch), and a claim's address token
+    /// never takes over from a window's observation token.
     @discardableResult
     func save(_ token: AddressToken) -> AddressToken {
-        var next = token
-        if let held = load() {
-            if held.isObservation && !token.isObservation { return held }
-            if held.windowId != nil, held.windowId == token.windowId {
-                next.firstSeenAt = min(held.firstSeenAt, token.firstSeenAt)
+        locked {
+            var wallet = readWallet()
+            var next = token
+            if let i = wallet.tokens.firstIndex(where: { $0.key == token.key }) {
+                let held = wallet.tokens[i]
+                if !held.isExpired(now: now()) { next.firstSeenAt = min(held.firstSeenAt, token.firstSeenAt) }
+                next.subjectArea = token.subjectArea ?? held.subjectArea
+                next.subjectRegion = token.subjectRegion ?? held.subjectRegion
+                next.operatorName = token.operatorName ?? held.operatorName
+                wallet.tokens[i] = next
+            } else {
+                wallet.tokens.append(next)
             }
+            let activeValid = wallet.activeKey.flatMap { key in wallet.tokens.first { $0.key == key } }.map { !$0.isExpired(now: now()) } ?? false
+            if !activeValid { wallet.activeKey = next.key }
+            writeWallet(wallet)
+            return next
         }
-        if let data = try? Self.encoder.encode(next) { storage.write(data) }
-        return next
     }
 
+    /// Makes the window's token the one shown. False when none is held.
+    @discardableResult
+    func activate(windowId: String) -> Bool {
+        locked {
+            var wallet = readWallet()
+            guard let token = wallet.tokens.first(where: { $0.windowId == windowId && !$0.isExpired(now: now()) }) else { return false }
+            wallet.activeKey = token.key
+            writeWallet(wallet)
+            return true
+        }
+    }
+
+    /// Records whose address a window is (R12), from its progress.
+    func annotate(windowId: String, area: String?, region: String?, operatorName: String?) {
+        locked {
+            var wallet = readWallet()
+            guard let i = wallet.tokens.firstIndex(where: { $0.windowId == windowId }) else { return }
+            if let area { wallet.tokens[i].subjectArea = area }
+            if let region { wallet.tokens[i].subjectRegion = region }
+            if let operatorName { wallet.tokens[i].operatorName = operatorName }
+            writeWallet(wallet)
+        }
+    }
+
+    /// Removes one token (the server refused it, or the window ended).
+    @discardableResult
+    func remove(_ token: AddressToken) -> AddressToken? {
+        locked {
+            var wallet = readWallet()
+            guard let i = wallet.tokens.firstIndex(where: { $0.key == token.key }) else { return nil }
+            let removed = wallet.tokens.remove(at: i)
+            if wallet.activeKey == removed.key { wallet.activeKey = nil }
+            writeWallet(wallet)
+            return removed
+        }
+    }
+
+    /// Deletes every expired token and returns them, so the caller can
+    /// cancel what they left behind.
+    func removeExpired() -> [AddressToken] {
+        locked {
+            var wallet = readWallet()
+            let expired = wallet.tokens.filter { $0.isExpired(now: now()) }
+            guard !expired.isEmpty else { return [] }
+            wallet.tokens.removeAll { $0.isExpired(now: now()) }
+            if let key = wallet.activeKey, !wallet.tokens.contains(where: { $0.key == key }) { wallet.activeKey = nil }
+            writeWallet(wallet)
+            return expired
+        }
+    }
+
+    /// Removes every token.
     func clear() {
-        storage.delete()
+        locked { storage.delete() }
     }
 }

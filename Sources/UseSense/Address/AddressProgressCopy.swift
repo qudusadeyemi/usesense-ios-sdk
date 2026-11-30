@@ -16,6 +16,37 @@ enum AddressProgressCopy {
 
     static func placeWord(_ profile: String) -> String { profile == "shop" ? "shop" : "home" }
 
+    /// The claimed address in short form (R12): "Ikeja, Lagos". Never more
+    /// than the server sent: no street, no position.
+    static func place(area: String?, region: String?) -> String? {
+        let parts = [area, region].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+
+    /// "Address: Ikeja, Lagos" and "Requested by Acme Bank", as far as the
+    /// server said.
+    static func whose(area: String?, region: String?, operatorName: String?) -> [String] {
+        var lines: [String] = []
+        if let place = place(area: area, region: region) { lines.append("Address: \(place)") }
+        if let operatorName, !operatorName.isEmpty { lines.append("Requested by \(operatorName)") }
+        return lines
+    }
+
+    static func whose(_ p: AddressProgress) -> [String] {
+        whose(area: p.subjectArea, region: p.subjectRegion, operatorName: p.operatorName)
+    }
+
+    /// How a held check is named when the person is asked to switch.
+    static func label(_ t: AddressToken) -> String {
+        let place = place(area: t.subjectArea, region: t.subjectRegion)
+        switch (place, t.operatorName) {
+        case let (place?, name?): return "\(place), for \(name)"
+        case let (place?, nil): return place
+        case let (nil, name?): return "An address check for \(name)"
+        default: return "Another address check"
+        }
+    }
+
     /// "2 of 3 nights confirmed. Ends Sunday." or, once ended, the stop
     /// code's message.
     static func headline(_ p: AddressProgress, calendar: Calendar = .current, locale: Locale = Locale(identifier: "en_GB")) -> String {

@@ -413,7 +413,18 @@ if UseSenseAddress.handle(notificationResponse: response) { UseSenseAddress.open
 
 UseSenseAddress.status()   // window id, claim id and expiry, from the Keychain
 UseSenseAddress.stop()     // the person stops the check; reminders are cancelled
+
+// When the person signs out of your app:
+UseSenseAddress.clear()    // every token, the install's link binding, the SDK's reminders
 ```
+
+- Call `clear()` on sign-out, so the next person on this phone cannot open
+  the last one's address check. It only forgets what this device holds; call
+  `stop()` first if the check itself should end.
+- Each address check (window) keeps its own token. A link for a different
+  check than the one on screen is kept beside it, and the progress screen
+  asks before switching, naming both checks by area, region and the
+  business that asked when the server says them.
 
 - Register the URL scheme `usesense-address` so prompt links open your app.
   A link may carry a one-time code; the SDK swaps it for a token and never

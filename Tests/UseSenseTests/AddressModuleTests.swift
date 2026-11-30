@@ -52,12 +52,49 @@ final class AddressTokenStoreTests: XCTestCase {
         XCTAssertNil(storage.data)
     }
 
-    func test_anExpiredTokenIsDeleted_notReturned() {
+    func test_anExpiredTokenIsNotReturned_andRemoveExpiredDeletesIt() {
         let storage = InMemoryAddressSecretStorage()
         let store = AddressTokenStore(storage: storage, now: { self.now })
         store.save(token(expires: -1))
         XCTAssertNil(store.load())
+        XCTAssertEqual(store.removeExpired().map(\.windowId), ["win_1"], "handed back, so its reminders can go with it")
         XCTAssertNil(storage.data)
+    }
+
+    /// I3: one token per window. A second window's token is kept beside the
+    /// first, never over it, and becomes the one shown only when asked.
+    func test_eachWindowKeepsItsOwnToken_andTheShownOneChangesOnlyWhenAsked() {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage(), now: { self.now })
+        store.save(token(window: "win_1"))
+        store.save(AddressToken(token: "obs_two", tokenType: "observation", windowId: "win_2", claimId: nil, expiresAt: nil, firstSeenAt: now, apiBaseURL: "x"))
+        XCTAssertEqual(store.load()?.windowId, "win_1", "a link for another window does not replace the one shown")
+        XCTAssertEqual(store.load(windowId: "win_2")?.token, "obs_two")
+        XCTAssertEqual(store.all().count, 2)
+        XCTAssertTrue(store.activate(windowId: "win_2"))
+        XCTAssertEqual(store.load()?.windowId, "win_2")
+        XCTAssertEqual(store.load(windowId: "win_1")?.token, "obs_secret", "the other stays held")
+        XCTAssertFalse(store.activate(windowId: "win_9"))
+        store.remove(store.load(windowId: "win_2")!)
+        XCTAssertEqual(store.load()?.windowId, "win_1", "removing the shown one falls back to a held one")
+    }
+
+    func test_aSingleTokenFromAnEarlierBuildIsReadAsTheShownOne() throws {
+        let storage = InMemoryAddressSecretStorage()
+        let e = JSONEncoder()
+        e.dateEncodingStrategy = .iso8601
+        storage.write(try e.encode(token()))
+        let store = AddressTokenStore(storage: storage, now: { self.now })
+        XCTAssertEqual(store.load()?.token, "obs_secret")
+    }
+
+    func test_whoseAddressIsKeptWithTheWindowsToken() {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage(), now: { self.now })
+        store.save(token())
+        store.annotate(windowId: "win_1", area: "Ikeja", region: "Lagos", operatorName: "Acme Bank")
+        store.save(token(firstSeen: 60)) // the same window's token again
+        let held = store.load()
+        XCTAssertEqual(held?.subjectArea, "Ikeja")
+        XCTAssertEqual(held?.operatorName, "Acme Bank")
     }
 
     func test_theSameWindowKeepsItsFirstDay_anotherWindowStartsAgain() {
@@ -459,7 +496,7 @@ final class AddressModuleTests: XCTestCase {
         store.save(AddressToken(token: "adt_1", tokenType: "address", windowId: nil, claimId: "clm_1", expiresAt: nil, firstSeenAt: Date(), apiBaseURL: "x"))
         XCTAssertEqual(store.load()?.token, "obs_held")
         store.save(AddressToken(token: "obs_2", tokenType: "observation", windowId: "win_2", claimId: nil, expiresAt: nil, firstSeenAt: Date(), apiBaseURL: "x"))
-        XCTAssertEqual(store.load()?.token, "obs_2", "a newer window's token replaces it")
+        XCTAssertEqual(store.load()?.token, "obs_held", "a newer window's token is held beside it, not over it (I3)")
     }
 
     func test_aLinkWithoutACodeCallsNothing() async {
@@ -471,5 +508,207 @@ final class AddressModuleTests: XCTestCase {
         XCTAssertNil(module.exchange)
         _ = await module.currentToken()
         XCTAssertNil(calls.value)
+    }
+}
+
+/// The notification center as the module sees it, for the I3, I5 and I7
+/// tests: pending identifiers in memory.
+private final class RecordingCenter: AddressNotificationCenter {
+    var pending: [String]
+    init(pending: [String]) { self.pending = pending }
+    func authorization() async -> UNAuthorizationStatus { .authorized }
+    func requestAuthorization() async -> Bool { true }
+    func pendingIdentifiers() async -> [String] { pending }
+    func add(_ request: UNNotificationRequest) async throws { pending.append(request.identifier) }
+    func removePending(_ identifiers: [String]) { pending.removeAll { identifiers.contains($0) } }
+}
+
+/// Whose address a check is (R12), one token per window (I3), reminders
+/// that go with their token (I5) and `clear()` (I7).
+@MainActor
+final class AddressWindowsTests: XCTestCase {
+    private func obs(_ window: String, expires: Date? = nil) -> AddressToken {
+        AddressToken(token: "obs_\(window)", tokenType: "observation", windowId: window, claimId: nil, expiresAt: expires, firstSeenAt: Date(), apiBaseURL: "https://api.usesense.ai")
+    }
+
+    nonisolated private func progressBody(_ window: String, area: String?, region: String?, operatorName: String?) -> [String: Any] {
+        var j = AddressProgressTests.sample
+        j["window_id"] = window
+        var subject: [String: Any] = [:]
+        if let area { subject["area"] = area }
+        if let region { subject["region"] = region }
+        if !subject.isEmpty { j["subject_address"] = subject }
+        if let operatorName { j["operator_name"] = operatorName }
+        return j
+    }
+
+    /// A server: the exchange gives win_2's token; progress answers per
+    /// window; a refused token answers 401 token_expired.
+    private func module(store: AddressTokenStore, center: RecordingCenter, refused: Set<String> = []) -> AddressModule {
+        let module = AddressModule()
+        module.store = store
+        module.center = center
+        module.bindingId = { "install-1234" }
+        module.canCheckIn = { true }
+        module.makeClient = { base in
+            AddressModuleClient(baseURL: base) { request in
+                let path = request.url!.path
+                let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+                func reply(_ status: Int, _ body: Any) throws -> (Data, URLResponse) {
+                    (try JSONSerialization.data(withJSONObject: body), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+                }
+                if path == "/v1/address/tokens/exchange" {
+                    return try reply(200, ["token": "obs_win_2", "token_type": "observation", "window_id": "win_2"])
+                }
+                if refused.contains(where: { auth.hasSuffix($0) }) { return try reply(401, ["error": "expired", "code": "token_expired"]) }
+                if path.hasSuffix("/win_1/progress") { return try reply(200, self.progressBody("win_1", area: "Ikeja", region: "Lagos", operatorName: "Acme Bank")) }
+                if path.hasSuffix("/win_2/progress") { return try reply(200, self.progressBody("win_2", area: nil, region: "Abuja", operatorName: "Kudi Loans")) }
+                return try reply(404, ["error": "not found"])
+            }
+        }
+        return module
+    }
+
+    // MARK: R12
+
+    func test_theProgressSaysWhoseAddressItIs_whenTheServerSends() throws {
+        let p = try XCTUnwrap(AddressProgress.decode(progressBody("win_1", area: "Ikeja", region: "Lagos", operatorName: "Acme Bank")))
+        XCTAssertEqual(p.subjectArea, "Ikeja")
+        XCTAssertEqual(p.subjectRegion, "Lagos")
+        XCTAssertEqual(p.operatorName, "Acme Bank")
+        XCTAssertEqual(AddressProgressCopy.whose(p), ["Address: Ikeja, Lagos", "Requested by Acme Bank"])
+        XCTAssertEqual(AddressModule.checkInBullets(p).prefix(2), ["Address: Ikeja, Lagos", "Requested by Acme Bank"],
+                       "the check-in explanation leads with whose address it is")
+        let regionOnly = try XCTUnwrap(AddressProgress.decode(progressBody("win_1", area: nil, region: "Lagos", operatorName: nil)))
+        XCTAssertEqual(AddressProgressCopy.whose(regionOnly), ["Address: Lagos"])
+        let before = try XCTUnwrap(AddressProgress.decode(AddressProgressTests.sample))
+        XCTAssertNil(before.subjectArea)
+        XCTAssertNil(before.operatorName)
+        XCTAssertEqual(AddressProgressCopy.whose(before), [], "a server before R12 sends neither, and nothing is shown")
+        XCTAssertEqual(AddressModule.checkInBullets(before).count, 3)
+    }
+
+    // MARK: I3
+
+    func test_aLinkForAnotherWindowAsksBeforeSwitching_andNamesBothChecks() async throws {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(obs("win_1"))
+        let module = module(store: store, center: RecordingCenter(pending: []))
+        let model = AddressProgressModel(module: module)
+        await model.load()
+        XCTAssertEqual(model.progress?.windowId, "win_1")
+        XCTAssertEqual(store.load()?.operatorName, "Acme Bank", "whose address it is, kept with the token")
+
+        module.accept(AddressPrompt(notificationId: "n", action: "check_in", windowId: "win_2", claimId: nil, exchangeCode: "xc"))
+        model.prompt = module.pendingPrompt
+        await model.load()
+        let request = try XCTUnwrap(model.switchRequest, "the link for win_2 asks first")
+        XCTAssertEqual(request.current.windowId, "win_1")
+        XCTAssertEqual(request.incoming.windowId, "win_2")
+        XCTAssertEqual(AddressProgressCopy.label(request.current), "Ikeja, Lagos, for Acme Bank")
+        XCTAssertEqual(AddressProgressCopy.label(request.incoming), "Abuja, for Kudi Loans")
+        XCTAssertEqual(store.load()?.windowId, "win_1", "nothing replaced before the person says so")
+        XCTAssertNotNil(store.load(windowId: "win_2"), "the link's token is held too")
+
+        await model.keepCurrent()
+        XCTAssertNil(model.switchRequest)
+        XCTAssertEqual(model.progress?.windowId, "win_1")
+        XCTAssertEqual(store.load()?.windowId, "win_1")
+
+        // The same link again, and this time the person switches.
+        model.prompt = AddressPrompt(notificationId: "n", action: "check_in", windowId: "win_2", claimId: nil, exchangeCode: nil)
+        await model.load()
+        XCTAssertNotNil(model.switchRequest)
+        await model.confirmSwitch()
+        XCTAssertNil(model.switchRequest)
+        XCTAssertEqual(store.load()?.windowId, "win_2")
+        XCTAssertEqual(model.progress?.windowId, "win_2")
+        XCTAssertEqual(model.shownToken?.windowId, "win_2", "a check-in now goes to the shown window")
+        XCTAssertNotNil(store.load(windowId: "win_1"), "the first window's token is still held")
+    }
+
+    func test_aHeldWindowsLinkIsNotExchanged_evenWhenAnotherIsShown() {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(obs("win_1"))
+        store.save(obs("win_2"))
+        let module = module(store: store, center: RecordingCenter(pending: []))
+        module.accept(AddressPrompt(notificationId: "n", action: nil, windowId: "win_2", claimId: nil, exchangeCode: "xc"))
+        XCTAssertNil(module.exchange)
+    }
+
+    // MARK: I5
+
+    func test_aRefusedTokenTakesItsRemindersWithIt() async {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(obs("win_1"))
+        let center = RecordingCenter(pending: [
+            "ai.usesense.address.NT-FIRST-EVENING.win_1", "ai.usesense.address.NT-CHECKIN-SLOT.win_2", "host.app.reminder",
+        ])
+        let model = AddressProgressModel(module: module(store: store, center: center, refused: ["obs_win_1"]))
+        await model.load()
+        XCTAssertEqual(model.message, AddressProgressModel.endedMessage)
+        XCTAssertNil(store.load(windowId: "win_1"))
+        XCTAssertEqual(center.pending, ["ai.usesense.address.NT-CHECKIN-SLOT.win_2", "host.app.reminder"],
+                       "only the refused window's reminders go")
+    }
+
+    func test_anExpiredTokenTakesItsRemindersWithIt() async {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(obs("win_1", expires: Date().addingTimeInterval(-60)))
+        let center = RecordingCenter(pending: ["ai.usesense.address.NT-FIRST-EVENING.win_1", "host.app.reminder"])
+        let module = module(store: store, center: center)
+        await module.pruneExpired()
+        XCTAssertEqual(center.pending, ["host.app.reminder"])
+        XCTAssertTrue(store.all().isEmpty)
+    }
+
+    func test_noReminderIsPlannedForAfterTheTokenExpires() {
+        var j = AddressProgressTests.sample
+        j["units"] = ["confirmed": 0, "needed": 3]
+        j["next_action"] = ["kind": "check_in", "opens_at": "2026-12-01T19:00:00Z", "closes_at": "2026-12-01T20:30:00Z"]
+        let p = AddressProgress.decode(j)!
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let f = ISO8601DateFormatter()
+        let firstSeen = f.date(from: "2026-12-01T10:00:00Z")!
+        let now = f.date(from: "2026-12-01T12:00:00Z")!
+        XCTAssertEqual(AddressReminderPlanner.plan(progress: p, firstSeenAt: firstSeen, now: now, calendar: utc).count, 2)
+        let plan = AddressReminderPlanner.plan(progress: p, firstSeenAt: firstSeen, now: now, tokenExpiresAt: f.date(from: "2026-12-01T18:45:00Z")!, calendar: utc)
+        XCTAssertEqual(plan.map(\.template), ["NT-FIRST-EVENING"], "the 19:00 slot reminder would outlive the token")
+        XCTAssertEqual(AddressReminderPlanner.plan(progress: p, firstSeenAt: firstSeen, now: now, tokenExpiresAt: now, calendar: utc), [])
+    }
+
+    // MARK: I7
+
+    func test_clearForgetsTokensBindingAndReminders_andNothingElse() async {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(obs("win_1"))
+        store.save(obs("win_2"))
+        let center = RecordingCenter(pending: ["ai.usesense.address.NT-FIRST-EVENING.win_1", "host.app.reminder"])
+        let module = module(store: store, center: center)
+        var bindingResets = 0
+        module.resetBinding = { bindingResets += 1 }
+        module.accept(AddressPrompt(notificationId: "n", action: nil, windowId: "win_3", claimId: nil, exchangeCode: "xc"))
+        await module.clear()
+        XCTAssertTrue(store.all().isEmpty)
+        XCTAssertNil(store.load())
+        XCTAssertEqual(bindingResets, 1)
+        XCTAssertEqual(center.pending, ["host.app.reminder"], "the host app's own are untouched")
+        XCTAssertNil(module.exchange)
+        XCTAssertNil(module.pendingPrompt)
+    }
+
+    func test_theBindingIsNewAfterAReset() {
+        let storage = InMemoryAddressSecretStorage()
+        let first = AddressBinding.id(storage: storage)
+        XCTAssertEqual(AddressBinding.id(storage: storage), first)
+        AddressBinding.reset(storage: storage)
+        XCTAssertNotEqual(AddressBinding.id(storage: storage), first)
+    }
+
+    func test_clearIsPublic() {
+        // Compiles only while the host app can call it (on sign-out).
+        let clear: ((() -> Void)?) -> Void = UseSenseAddress.clear(completion:)
+        XCTAssertNotNil(clear)
     }
 }

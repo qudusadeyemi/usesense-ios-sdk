@@ -82,8 +82,12 @@ enum AddressReminderPlanner {
 
     /// What to schedule for this window now. Nothing for a window that has
     /// ended; nothing in the past; nothing in quiet hours.
-    static func plan(progress: AddressProgress, firstSeenAt: Date, now: Date, calendar: Calendar = .current) -> [PlannedReminder] {
+    ///
+    /// Nothing either at or after `tokenExpiresAt`: a reminder must not
+    /// outlive the token it would open the screen with.
+    static func plan(progress: AddressProgress, firstSeenAt: Date, now: Date, tokenExpiresAt: Date? = nil, calendar: Calendar = .current) -> [PlannedReminder] {
         guard !progress.isEnded else { return [] }
+        if let tokenExpiresAt, tokenExpiresAt <= now { return [] }
         var out: [PlannedReminder] = []
 
         // NT-FIRST-EVENING: 18:30 on the first day, while nothing is counted yet.
@@ -113,6 +117,7 @@ enum AddressReminderPlanner {
                 ))
             }
         }
+        if let tokenExpiresAt { out.removeAll { $0.fireAt >= tokenExpiresAt } }
         return out
     }
 }
@@ -190,6 +195,14 @@ final class AddressReminderScheduler {
             if (try? await center.add(request)) != nil { added += 1 }
         }
         return added
+    }
+
+    /// One window's reminders, and only those: its token was refused,
+    /// expired or removed.
+    func cancel(windowId: String) async {
+        let suffix = ".\(windowId)"
+        let theirs = await center.pendingIdentifiers().filter { $0.hasPrefix(AddressReminderPlanner.identifierPrefix) && $0.hasSuffix(suffix) }
+        if !theirs.isEmpty { center.removePending(theirs) }
     }
 
     /// SDK-30: stopping cancels the module's notifications, and only those.

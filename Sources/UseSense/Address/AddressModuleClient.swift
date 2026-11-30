@@ -90,6 +90,11 @@ struct AddressProgress: Equatable {
     let nextAction: NextAction
     let headlineKey: String?
     let stopCode: String?
+    /// Whose address this is (R12): the claimed address's short form and the
+    /// operator's display name. Optional: a server before R12 sends neither.
+    var subjectArea: String? = nil
+    var subjectRegion: String? = nil
+    var operatorName: String? = nil
 
     var isEnded: Bool { state == "ended" }
 
@@ -107,6 +112,11 @@ struct AddressProgress: Equatable {
         let units = r["units"] as? [String: Any] ?? [:]
         let health = r["health"] as? [String: Any] ?? [:]
         let next = r["next_action"] as? [String: Any] ?? [:]
+        let subject = r["subject_address"] as? [String: Any] ?? [:]
+        func text(_ v: Any?) -> String? {
+            guard let s = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+            return s
+        }
         return AddressProgress(
             windowId: windowId,
             profile: (r["profile"] as? String) ?? "home",
@@ -136,7 +146,10 @@ struct AddressProgress: Equatable {
                 availableNow: (next["available_now"] as? Bool) ?? false
             ),
             headlineKey: r["headline_key"] as? String,
-            stopCode: r["stop_code"] as? String
+            stopCode: r["stop_code"] as? String,
+            subjectArea: text(subject["area"]),
+            subjectRegion: text(subject["region"]),
+            operatorName: text(r["operator_name"])
         )
     }
 }
