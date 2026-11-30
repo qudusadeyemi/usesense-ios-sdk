@@ -12,13 +12,20 @@
 //  The attested data is D = "<nonce>|<burst_id>|<session_id>" (UTF-8, the
 //  strings exactly as sent), clientDataHash = SHA-256(D).
 //
-//  The key is the check-in's own App Attest key, made once per install and
-//  registered once per organisation through the contract's registration
-//  route with attestKey(keyId, SHA-256("usesense-address-key|" + keyId)).
-//  The DeepSense key is not reused: Apple attests a key once, and that one
-//  attestation was made over a capture session's nonce, which the
-//  registration route cannot verify. The registration attestation is kept,
-//  so another organisation's registration reuses it without Apple.
+//  The key is the install's one App Attest key (AppAttestKeyStore), the
+//  same key the DeepSense face capture attests and signs its binding v2
+//  assertion with. The server grants `hardware` only when the check-in's
+//  key_id is the key its face session's binding v2 assertion verified with
+//  ("One phone for the burst and the selfie"), so there is never a second
+//  key. Apple attests a key once:
+//  - attested by a face capture (over a capture session's nonce): it counts
+//    as registered for that capture's organisation, and the check-in's own
+//    selfie is a face capture for the same organisation, so the
+//    registration route (which could not verify that attestation) is not
+//    called;
+//  - not attested yet: attestKey(keyId, SHA-256("usesense-address-key|" +
+//    keyId)), registered through the contract's registration route, and
+//    kept as the key's one attestation for later face captures too.
 //
 
 import Foundation
@@ -120,19 +127,6 @@ enum CheckInAttestation {
     static let timeoutSeconds: TimeInterval = 10
 }
 
-/// The part of DCAppAttestService the check-in uses, so it can be tested
-/// without a device.
-protocol CheckInAppAttestService: AnyObject {
-    var isSupported: Bool { get }
-    func generateKey() async throws -> String
-    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data
-    func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data
-}
-
-#if canImport(DeviceCheck)
-extension DCAppAttestService: CheckInAppAttestService {}
-#endif
-
 /// Makes the check-in's attestation. Never throws: nil means "send the
 /// check-in without one".
 final class CheckInAttestor: @unchecked Sendable {
@@ -140,22 +134,18 @@ final class CheckInAttestor: @unchecked Sendable {
     /// organisation through the run's or the window's route.
     typealias Register = @Sendable (_ keyId: String, _ attestation: String) async throws -> Void
 
-    #if canImport(DeviceCheck) && canImport(Security)
-    static let shared = CheckInAttestor(
-        service: DCAppAttestService.shared,
-        keyStorage: KeychainAddressSecretStorage(account: "check-in-app-attest-key"),
-        registrationStorage: KeychainAddressSecretStorage(account: "check-in-app-attest-registration")
-    )
+    #if canImport(DeviceCheck)
+    static let shared = CheckInAttestor(service: DCAppAttestService.shared, store: .shared)
     #else
-    static let shared = CheckInAttestor(service: nil, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage())
+    static let shared = CheckInAttestor(service: nil, store: .shared)
     #endif
 
     /// The server code for a registration that did not verify.
     static let attestationInvalidCode = "attestation_invalid"
 
-    private let service: CheckInAppAttestService?
-    private let keyStorage: AddressSecretStorage
-    private let registrationStorage: AddressSecretStorage
+    private let service: AppAttestService?
+    /// The install's one App Attest key, shared with the face capture.
+    private let store: AppAttestKeyStore
     private let lock = NSLock()
     /// Scopes (an organisation's window) the key is registered with in this
     /// process. Repeat registrations are harmless (200, no change), so a
@@ -163,14 +153,12 @@ final class CheckInAttestor: @unchecked Sendable {
     private var registered: Set<String> = []
 
     init(
-        service: CheckInAppAttestService?,
-        keyStorage: AddressSecretStorage,
-        registrationStorage: AddressSecretStorage,
+        service: AppAttestService?,
+        store: AppAttestKeyStore,
         isInvalidKey: @escaping (Error) -> Bool = CheckInAttestor.isDCInvalidKey
     ) {
         self.service = service
-        self.keyStorage = keyStorage
-        self.registrationStorage = registrationStorage
+        self.store = store
         self.isInvalidKey = isInvalidKey
     }
 
@@ -234,11 +222,11 @@ final class CheckInAttestor: @unchecked Sendable {
         case failed
     }
 
-    private func attempt(_ service: CheckInAppAttestService, nonce: String, burstId: String, sessionId: String, readingsText: String, scope: String, register: Register) async -> Attempt {
+    private func attempt(_ service: AppAttestService, nonce: String, burstId: String, sessionId: String, readingsText: String, scope: String, register: Register) async -> Attempt {
         do {
-            let keyId = try await key(service)
-            let registration = try await registrationAttestation(service, keyId: keyId)
-            if !isRegistered(scope) {
+            let (keyId, registration) = try await keyAndRegistration(service)
+            // nil: a face capture attested the key, which registered it.
+            if let registration, !isRegistered(scope) {
                 do {
                     try await register(keyId, registration)
                     markRegistered(scope)
@@ -261,34 +249,41 @@ final class CheckInAttestor: @unchecked Sendable {
     /// DCError.invalidKey: the key is gone (reinstall, restore, reset).
     private let isInvalidKey: (Error) -> Bool
 
-    /// Forgets the key and its registration: the next check-in makes and
-    /// registers a new one.
+    /// Forgets the install's key and its attestation: the next check-in,
+    /// and the next face capture, make a new one and both use it.
     func rotate() {
         lock.lock()
         defer { lock.unlock() }
-        keyStorage.delete()
-        registrationStorage.delete()
+        store.reset()
         registered.removeAll()
     }
 
-    private func key(_ service: CheckInAppAttestService) async throws -> String {
-        if let data = keyStorage.read(), let id = String(data: data, encoding: .utf8), !id.isEmpty { return id }
-        let id = try await service.generateKey()
-        keyStorage.write(Data(id.utf8))
-        return id
-    }
-
-    /// The key's one attestation, over the registration data, made once and
-    /// kept (Apple attests a key only once).
-    private func registrationAttestation(_ service: CheckInAppAttestService, keyId: String) async throws -> String {
-        if let data = registrationStorage.read(), let text = String(data: data, encoding: .utf8) {
-            let parts = text.split(separator: "\n", maxSplits: 1).map(String.init)
-            if parts.count == 2, parts[0] == keyId { return parts[1] }
+    /// The install's key (made when there is none) and, when the check-in
+    /// must register it, the registration attestation. Nil registration: a
+    /// face capture attested the key (over its session nonce, which the
+    /// registration route cannot verify) and so registered it with that
+    /// capture's organisation. Made and attested under the store's gate, so
+    /// a face capture still attesting the key is waited for, not raced.
+    private func keyAndRegistration(_ service: AppAttestService) async throws -> (String, String?) {
+        let store = self.store
+        return try await store.serialized {
+            let keyId: String
+            if let existing = store.keyId {
+                keyId = existing
+            } else {
+                keyId = try await service.generateKey()
+                store.setKeyId(keyId)
+            }
+            if let registration = store.registrationAttestation(keyId: keyId) { return (keyId, registration) }
+            if store.attestation != nil { return (keyId, nil) }
+            // Apple attests a key once: kept as the key's one attestation, so
+            // later face captures send it too.
+            let object = try await service.attestKey(keyId, clientDataHash: CheckInAttestation.registrationClientDataHash(keyId: keyId))
+            let base64 = object.base64EncodedString()
+            store.setAttestation(object)
+            store.setRegistrationAttestation(keyId: keyId, attestation: base64)
+            return (keyId, base64)
         }
-        let object = try await service.attestKey(keyId, clientDataHash: CheckInAttestation.registrationClientDataHash(keyId: keyId))
-        let base64 = object.base64EncodedString()
-        registrationStorage.write(Data("\(keyId)\n\(base64)".utf8))
-        return base64
     }
 
     private func isRegistered(_ scope: String) -> Bool {

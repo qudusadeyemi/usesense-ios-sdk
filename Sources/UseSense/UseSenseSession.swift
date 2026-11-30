@@ -1936,8 +1936,13 @@ public final class UseSenseSession: @unchecked Sendable {
             let digest = EvidenceDigest.digest(sessionId: session.sessionId, challenge: challenge,
                                                frames: digestFrames, colour: colour, closer: closer)
             var binding = BindingV2Evidence(digest: digest)
-            if let keyId = attestFields["app_attest_key_id"] as? String {
-                let manager = appAttestManager
+            // The install's one key (the one an address check-in signs
+            // with too). Attest fields that timed out carry no key id; an
+            // already attested key still binds this capture.
+            let manager = appAttestManager
+            var bindingKeyId = attestFields["app_attest_key_id"] as? String
+            if bindingKeyId == nil { bindingKeyId = await manager.attestedKeyId() }
+            if let keyId = bindingKeyId {
                 let result: Result<String, Error>? = await Deadline.run(seconds: Self.appAttestWaitSeconds) {
                     do { return .success(try await manager.generateAssertion(keyId: keyId, clientData: digest)) }
                     catch { return .failure(error) }

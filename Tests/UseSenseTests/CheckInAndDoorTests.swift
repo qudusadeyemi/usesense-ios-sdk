@@ -511,7 +511,7 @@ final class CheckInAttestationTests: XCTestCase {
 
     private struct InvalidKey: Error {}
 
-    private final class FakeService: CheckInAppAttestService {
+    private final class FakeService: AppAttestService {
         var isSupported = true
         var keys = 0
         var attestHashes: [Data] = []
@@ -530,8 +530,12 @@ final class CheckInAttestationTests: XCTestCase {
     }
 
     private func attestor(_ service: FakeService?) -> CheckInAttestor {
-        CheckInAttestor(service: service, keyStorage: InMemoryAddressSecretStorage(), registrationStorage: InMemoryAddressSecretStorage(),
-                        isInvalidKey: { $0 is InvalidKey })
+        CheckInAttestor(service: service, store: Self.memoryStore(), isInvalidKey: { $0 is InvalidKey })
+    }
+
+    static func memoryStore() -> AppAttestKeyStore {
+        AppAttestKeyStore(keyId: InMemoryAddressSecretStorage(), attestation: InMemoryAddressSecretStorage(),
+                          registration: InMemoryAddressSecretStorage())
     }
 
     private func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
@@ -808,3 +812,191 @@ final class CheckInRefusalTests: XCTestCase {
     }
 }
 
+
+#if canImport(DeviceCheck) && canImport(CryptoKit)
+import CryptoKit
+
+/// "One phone for the burst and the selfie": the check-in's attestation
+/// key_id is the key the face capture attests and signs its binding v2
+/// assertion with, for one install and organisation, and a key reset gives
+/// both the same new key.
+final class SharedAppAttestKeyTests: XCTestCase {
+    private let nonce = "an_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+    private let digest = String(repeating: "ab", count: 32)
+    private struct InvalidKey: Error {}
+
+    /// Thread-safe: the face capture and the check-in may call at once.
+    private final class Service: AppAttestService, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _keys = 0
+        private var _attested: [(String, Data)] = []
+        private var _asserted: [(String, Data)] = []
+        private var _invalidKeyAssertions = 0
+        var generateDelayNs: UInt64 = 0
+        var isSupported = true
+        var keys: Int { lock.lock(); defer { lock.unlock() }; return _keys }
+        var attested: [(String, Data)] { lock.lock(); defer { lock.unlock() }; return _attested }
+        var asserted: [(String, Data)] { lock.lock(); defer { lock.unlock() }; return _asserted }
+        func refuseNextAssertionAsInvalidKey() { lock.lock(); _invalidKeyAssertions += 1; lock.unlock() }
+
+        func generateKey() async throws -> String {
+            if generateDelayNs > 0 { try? await Task.sleep(nanoseconds: generateDelayNs) }
+            lock.lock(); defer { lock.unlock() }
+            _keys += 1
+            return Data("key-\(_keys)".utf8).base64EncodedString()
+        }
+        func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data {
+            lock.lock(); defer { lock.unlock() }
+            _attested.append((keyId, clientDataHash))
+            return Data("attestation-of-\(keyId)".utf8)
+        }
+        func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
+            lock.lock(); defer { lock.unlock() }
+            if _invalidKeyAssertions > 0 { _invalidKeyAssertions -= 1; throw InvalidKey() }
+            _asserted.append((keyId, clientDataHash))
+            return Data("assertion-\(_asserted.count)".utf8)
+        }
+    }
+
+    private func pair(_ service: Service, _ store: AppAttestKeyStore) -> (AppAttestManager, CheckInAttestor) {
+        (AppAttestManager(service: service, store: store, isInvalidKey: { $0 is InvalidKey }),
+         CheckInAttestor(service: service, store: store, isInvalidKey: { $0 is InvalidKey }))
+    }
+
+    private func checkIn(_ attestor: CheckInAttestor, registrations: LockedBox<[String]>? = nil) async -> [String: Any]? {
+        await attestor.attestation(nonce: nonce, burstId: "burst-1", sessionId: "ses_1", readingsText: "", scope: "window:w1") { keyId, _ in
+            registrations?.set((registrations?.value ?? []) + [keyId])
+        }
+    }
+
+    private func sha(_ s: String) -> Data { Data(SHA256.hash(data: Data(s.utf8))) }
+
+    /// The usual order: the selfie (session assertion N, binding v2 assertion
+    /// N+1), then the check-in (N+2), all with one key. The face capture's
+    /// attestation registered the key with this organisation, so the
+    /// registration route (which could not verify it) is not called.
+    func test_theCheckInSignsWithTheKeyTheFaceCapturesBindingV2Used() async throws {
+        let service = Service()
+        let store = CheckInAttestationTests.memoryStore()
+        let (manager, attestor) = pair(service, store)
+
+        let fields = await manager.getAttestFields(sessionNonce: "session-nonce")
+        let faceKey = try XCTUnwrap(fields["app_attest_key_id"] as? String)
+        XCTAssertNotNil(fields["app_attest_attestation"])
+        XCTAssertNotNil(fields["app_attest_assertion"])
+        _ = try await manager.generateAssertion(keyId: faceKey, clientData: digest)
+
+        let registrations = LockedBox<[String]>()
+        registrations.set([])
+        let checkedIn = await checkIn(attestor, registrations: registrations)
+        let made = try XCTUnwrap(checkedIn)
+        XCTAssertEqual(made["key_id"] as? String, faceKey, "the check-in's key_id is the face capture's binding v2 key")
+        XCTAssertEqual(service.keys, 1, "one key per install")
+        XCTAssertEqual(service.attested.count, 1, "Apple attests the key once")
+        XCTAssertEqual(registrations.value, [], "attested by the face capture: counts as registered")
+
+        let asserted = service.asserted
+        XCTAssertEqual(asserted.map(\.0), [faceKey, faceKey, faceKey])
+        XCTAssertEqual(asserted.map(\.1), [
+            sha("session-nonce"), sha(digest),
+            CheckInAttestation.clientDataHash(nonce: nonce, burstId: "burst-1", sessionId: "ses_1", readingsText: ""),
+        ], "session assertion, then binding v2, then the check-in: the counter only goes up")
+    }
+
+    /// A check-in that finds no key makes, attests and registers it; the next
+    /// face capture uses that key and its kept attestation, never a second.
+    func test_aKeyTheCheckInMadeIsTheFaceCapturesKey() async throws {
+        let service = Service()
+        let store = CheckInAttestationTests.memoryStore()
+        let (manager, attestor) = pair(service, store)
+        let registrations = LockedBox<[String]>()
+        registrations.set([])
+
+        let checkedIn = await checkIn(attestor, registrations: registrations)
+        let made = try XCTUnwrap(checkedIn)
+        let key = try XCTUnwrap(made["key_id"] as? String)
+        XCTAssertEqual(registrations.value, [key])
+        XCTAssertEqual(service.attested.map(\.1), [CheckInAttestation.registrationClientDataHash(keyId: key)])
+
+        let fields = await manager.getAttestFields(sessionNonce: "session-nonce")
+        XCTAssertEqual(fields["app_attest_key_id"] as? String, key)
+        XCTAssertEqual(fields["app_attest_attestation"] as? String, Data("attestation-of-\(key)".utf8).base64EncodedString(),
+                       "the kept attestation, not a second attestKey")
+        XCTAssertEqual(service.attested.count, 1)
+        XCTAssertEqual(service.keys, 1)
+        let attestedKey = await manager.attestedKeyId()
+        XCTAssertEqual(attestedKey, key, "a face capture whose attest fields timed out still binds with it")
+    }
+
+    /// A lost key (DCError.invalidKey after a reinstall or restore) found by
+    /// either side is replaced once, and both use the new key.
+    func test_aKeyResetGivesTheFaceCaptureAndTheCheckInOneNewKey() async throws {
+        let service = Service()
+        let store = CheckInAttestationTests.memoryStore()
+        let (manager, attestor) = pair(service, store)
+
+        let firstFields = await manager.getAttestFields(sessionNonce: "s1")
+        let first = try XCTUnwrap(firstFields["app_attest_key_id"] as? String)
+
+        // Lost, found by the check-in: replaced, and the same check-in made.
+        service.refuseNextAssertionAsInvalidKey()
+        let checkedIn = await checkIn(attestor)
+        let made = try XCTUnwrap(checkedIn)
+        let second = try XCTUnwrap(made["key_id"] as? String)
+        XCTAssertNotEqual(second, first)
+        let faceKey = await manager.getAttestFields(sessionNonce: "s2")["app_attest_key_id"] as? String
+        XCTAssertEqual(faceKey, second, "the face capture uses the check-in's new key")
+
+        // Lost, found by the face capture: rotated for the next session and
+        // the next check-in alike.
+        service.refuseNextAssertionAsInvalidKey()
+        let refused = await manager.getAttestFields(sessionNonce: "s3")
+        XCTAssertNil(refused["app_attest_assertion"])
+        XCTAssertNil(store.keyId, "the lost key is forgotten")
+        let thirdIn = await checkIn(attestor)
+        let third = try XCTUnwrap(thirdIn?["key_id"] as? String)
+        XCTAssertNotEqual(third, second)
+        let faceKey3 = await manager.getAttestFields(sessionNonce: "s4")["app_attest_key_id"] as? String
+        XCTAssertEqual(faceKey3, third)
+        XCTAssertEqual(service.keys, 3)
+    }
+
+    /// A face capture still making the key when the check-in starts is
+    /// waited for: one key, one attestation.
+    func test_theFaceCaptureAndACheckInAtOnceMakeOneKey() async throws {
+        let service = Service()
+        service.generateDelayNs = 200_000_000
+        let store = CheckInAttestationTests.memoryStore()
+        let (manager, attestor) = pair(service, store)
+        async let face = manager.getAttestFields(sessionNonce: "session-nonce")
+        async let made = checkIn(attestor)
+        let (fields, input) = await (face, made)
+        XCTAssertEqual(service.keys, 1)
+        XCTAssertEqual(service.attested.count, 1)
+        XCTAssertEqual(input?["key_id"] as? String, fields["app_attest_key_id"] as? String)
+    }
+
+    /// No App Attest (a simulator, an old device): nothing changes, no key.
+    func test_withoutAppAttestNeitherSideMakesAKey() async {
+        let service = Service()
+        service.isSupported = false
+        let store = CheckInAttestationTests.memoryStore()
+        let (manager, attestor) = pair(service, store)
+        let fields = await manager.getAttestFields(sessionNonce: "s")
+        XCTAssertEqual(fields["app_attest_supported"] as? Bool, false)
+        XCTAssertNil(fields["app_attest_key_id"])
+        let made = await checkIn(attestor)
+        XCTAssertNil(made)
+        XCTAssertEqual(service.keys, 0)
+        let attestedKey = await manager.attestedKeyId()
+        XCTAssertNil(attestedKey)
+    }
+
+    /// The face capture and the check-in read the same Keychain items.
+    func test_theSharedStoreIsTheDeepSenseKeychainKey() {
+        let store = AppAttestKeyStore.shared
+        XCTAssertTrue(store.keyIdStorage is KeychainHelperSecretStorage)
+        XCTAssertTrue(store.attestationStorage is KeychainHelperSecretStorage)
+    }
+}
+#endif
