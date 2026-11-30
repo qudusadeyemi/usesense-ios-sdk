@@ -1,0 +1,281 @@
+//
+//  AddressModuleClient.swift
+//  UseSense
+//
+//  The address module's routes, called with the observation token (16.1:
+//  `Authorization: Bearer obs_...`), never the run's SDK token:
+//
+//    POST /v1/address/tokens/exchange                 swap a deep link's code (API-20)
+//    GET  /v1/address/windows/{id}/progress           the progress screen (16.4)
+//    GET  /v1/address/windows/{id}/consents/collected "What's collected" (PR-4)
+//    POST /v1/address/windows/{id}/consents           a withdrawal (16.3)
+//    POST /v1/address/windows/{id}/stop               the customer stops (16.3)
+//
+//  Every write carries an Idempotency-Key (API-3).
+//
+
+import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+
+/// A deep link from a prompt: `usesense-address://prompt?n=&a=&w=&c=&code=`
+/// (notifications/relay.ts buildDeepLink). Only ids and a one-time code.
+struct AddressPrompt: Equatable {
+    static let scheme = "usesense-address"
+
+    let notificationId: String?
+    let action: String?
+    let windowId: String?
+    let claimId: String?
+    /// API-20: a one-time exchange code, swapped for a token. Never a token.
+    let exchangeCode: String?
+
+    static func parse(_ url: URL) -> AddressPrompt? {
+        guard url.scheme?.lowercased() == scheme, url.host?.lowercased() == "prompt",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        func value(_ name: String) -> String? {
+            guard let v = items.first(where: { $0.name == name })?.value?.trimmingCharacters(in: .whitespaces), !v.isEmpty else { return nil }
+            return v
+        }
+        let prompt = AddressPrompt(
+            notificationId: value("n"), action: value("a"), windowId: value("w"), claimId: value("c"), exchangeCode: value("code")
+        )
+        // A link that names nothing is not ours to act on.
+        if prompt.notificationId == nil && prompt.windowId == nil && prompt.claimId == nil && prompt.exchangeCode == nil { return nil }
+        return prompt
+    }
+
+    /// The link a local notification carries, in the same format.
+    static func link(notificationId: String, action: String, windowId: String?) -> URL {
+        var c = URLComponents()
+        c.scheme = scheme
+        c.host = "prompt"
+        var items = [URLQueryItem(name: "n", value: notificationId), URLQueryItem(name: "a", value: action)]
+        if let windowId { items.append(URLQueryItem(name: "w", value: windowId)) }
+        c.queryItems = items
+        return c.url!
+    }
+}
+
+/// The progress view (16.4), read defensively: every field optional.
+struct AddressProgress: Equatable {
+    struct Day: Equatable {
+        let date: String
+        let state: String
+        let firstInside: String?
+        let lastInside: String?
+        let observations: Int?
+        let reason: String?
+    }
+    struct NextAction: Equatable {
+        let kind: String
+        let opensAt: Date?
+        let closesAt: Date?
+        let availableNow: Bool
+    }
+
+    let windowId: String
+    let profile: String
+    let route: String?
+    let state: String
+    let unitsConfirmed: Int
+    let unitsNeeded: Int
+    let days: [Day]
+    let endsAt: Date?
+    let extended: Bool
+    let healthState: String?
+    let lastReadingAt: Date?
+    let nextAction: NextAction
+    let headlineKey: String?
+    let stopCode: String?
+
+    var isEnded: Bool { state == "ended" }
+
+    static func date(_ v: Any?) -> Date? {
+        guard let s = v as? String else { return nil }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: s)
+    }
+
+    static func decode(_ json: Any) -> AddressProgress? {
+        guard let r = json as? [String: Any], let windowId = r["window_id"] as? String else { return nil }
+        let units = r["units"] as? [String: Any] ?? [:]
+        let health = r["health"] as? [String: Any] ?? [:]
+        let next = r["next_action"] as? [String: Any] ?? [:]
+        return AddressProgress(
+            windowId: windowId,
+            profile: (r["profile"] as? String) ?? "home",
+            route: r["route"] as? String,
+            state: (r["state"] as? String) ?? "observing",
+            unitsConfirmed: (units["confirmed"] as? NSNumber)?.intValue ?? 0,
+            unitsNeeded: (units["needed"] as? NSNumber)?.intValue ?? 0,
+            days: (r["days"] as? [[String: Any]] ?? []).compactMap { d in
+                guard let date = d["date"] as? String else { return nil }
+                return Day(
+                    date: date,
+                    state: (d["state"] as? String) ?? "pending",
+                    firstInside: d["first_inside"] as? String,
+                    lastInside: d["last_inside"] as? String,
+                    observations: (d["observations"] as? NSNumber)?.intValue,
+                    reason: d["reason"] as? String
+                )
+            },
+            endsAt: date(r["ends_at"]),
+            extended: (r["extended"] as? Bool) ?? false,
+            healthState: health["state"] as? String,
+            lastReadingAt: date(health["last_reading_at"]),
+            nextAction: NextAction(
+                kind: (next["kind"] as? String) ?? "none",
+                opensAt: date(next["opens_at"]),
+                closesAt: date(next["closes_at"]),
+                availableNow: (next["available_now"] as? Bool) ?? false
+            ),
+            headlineKey: r["headline_key"] as? String,
+            stopCode: r["stop_code"] as? String
+        )
+    }
+}
+
+/// One row of "What's collected and how to stop" (PR-4, privacy/consent.ts).
+struct AddressCollectedItem: Equatable {
+    let purpose: String
+    let state: String
+    let canStop: Bool
+    let textVersion: String?
+
+    static func decodeList(_ json: Any) -> [AddressCollectedItem]? {
+        guard let r = json as? [String: Any], let rows = r["purposes"] as? [[String: Any]] else { return nil }
+        return rows.compactMap { row in
+            guard let purpose = row["purpose"] as? String else { return nil }
+            return AddressCollectedItem(
+                purpose: purpose,
+                state: (row["state"] as? String) ?? "not_asked",
+                canStop: (row["can_stop"] as? Bool) ?? false,
+                textVersion: row["text_version"] as? String
+            )
+        }
+    }
+}
+
+final class AddressModuleClient: @unchecked Sendable {
+    typealias Fetcher = FlowsClient.Fetcher
+
+    let baseURL: URL
+    private let fetcher: Fetcher
+
+    init(baseURL: URL, fetcher: @escaping Fetcher = { try await FlowsClient.defaultSession.data(for: $0) }) {
+        self.baseURL = baseURL
+        self.fetcher = fetcher
+    }
+
+    private func request(_ method: String, _ path: String, token: String?, body: [String: Any]? = nil, idempotencyKey: String? = nil) throws -> URLRequest {
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
+        components.path = path
+        var r = URLRequest(url: components.url!)
+        r.httpMethod = method
+        r.timeoutInterval = FlowsClient.requestTimeout
+        r.setValue("UseSense-iOS-SDK/\(UseSenseAPIClient.sdkVersion)", forHTTPHeaderField: "User-Agent")
+        if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        if method == "POST" { r.setValue(idempotencyKey ?? UUID().uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key") }
+        return r
+    }
+
+    private func send(_ request: URLRequest) async throws -> Any? {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await fetcher(request)
+        } catch {
+            throw FlowError(code: .networkUnavailable, message: error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else { throw FlowError(code: .unknown, message: "Non-HTTP response") }
+        if (200..<300).contains(http.statusCode) {
+            return data.isEmpty ? nil : try? JSONSerialization.jsonObject(with: data)
+        }
+        let envelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let code = envelope?["code"] as? String
+        let message = (envelope?["error"] as? String) ?? "Request failed with status \(http.statusCode)"
+        // 410 code_invalid (API-20) and window_ended are not the transport's
+        // fault: keep the server's code for the screen.
+        if http.statusCode == 410 { throw FlowError(code: .tokenInvalid, message: message, serverCode: code) }
+        throw FlowsClient.translate(status: http.statusCode, code: code, message: message)
+    }
+
+    /// The same code always gets the same key, so a retry after a lost
+    /// response is the same request (API-20 returns the same token).
+    static func exchangeIdempotencyKey(_ code: String) -> String {
+        #if canImport(CryptoKit)
+        let digest = SHA256.hash(data: Data(code.utf8))
+        return "exchange-" + digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        #else
+        return "exchange-" + UUID().uuidString.lowercased()
+        #endif
+    }
+
+    /// Swaps a one-time code for a token. The response is read leniently:
+    /// the server route does not exist yet (see the report), so the token is
+    /// taken from `token`, `observation_token` or `address_token`.
+    func exchange(code: String, prompt: AddressPrompt, now: Date = Date()) async throws -> AddressToken {
+        let body: [String: Any] = ["code": code, "sdk": ["platform": "ios", "version": UseSenseAPIClient.sdkVersion]]
+        let r = try request("POST", "/v1/address/tokens/exchange", token: nil, body: body, idempotencyKey: Self.exchangeIdempotencyKey(code))
+        guard let json = try await send(r) as? [String: Any],
+              let token = (json["token"] ?? json["observation_token"] ?? json["address_token"]) as? String, !token.isEmpty else {
+            throw FlowError(code: .unknown, message: "Malformed token exchange response")
+        }
+        return AddressToken(
+            token: token,
+            windowId: (json["window_id"] as? String) ?? prompt.windowId,
+            claimId: (json["claim_id"] as? String) ?? prompt.claimId,
+            expiresAt: AddressProgress.date(json["expires_at"]),
+            firstSeenAt: now,
+            apiBaseURL: baseURL.absoluteString
+        )
+    }
+
+    private static func windowPath(_ windowId: String, _ suffix: String) -> String {
+        let id = windowId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? windowId
+        return "/v1/address/windows/\(id)\(suffix)"
+    }
+
+    func progress(token: AddressToken) async throws -> AddressProgress {
+        guard let windowId = token.windowId else { throw FlowError(code: .unknown, message: "No window") }
+        let r = try request("GET", Self.windowPath(windowId, "/progress"), token: token.token)
+        guard let json = try await send(r), let progress = AddressProgress.decode(json) else {
+            throw FlowError(code: .unknown, message: "Malformed progress")
+        }
+        return progress
+    }
+
+    func collected(token: AddressToken) async throws -> [AddressCollectedItem] {
+        guard let windowId = token.windowId else { return [] }
+        let r = try request("GET", Self.windowPath(windowId, "/consents/collected"), token: token.token)
+        guard let json = try await send(r), let items = AddressCollectedItem.decodeList(json) else {
+            throw FlowError(code: .unknown, message: "Malformed consent list")
+        }
+        return items
+    }
+
+    /// Withdraws one purpose (PR-2: the others are untouched).
+    func withdraw(token: AddressToken, purpose: String, textVersion: String?) async throws {
+        guard let windowId = token.windowId else { return }
+        let body: [String: Any] = [
+            "purpose": purpose, "action": "withdrawn",
+            "text_version": textVersion ?? "ios-collected-1", "locale": AddressConsent.locale,
+            "screen_id": "ios/address/whats-collected",
+        ]
+        _ = try await send(try request("POST", Self.windowPath(windowId, "/consents"), token: token.token, body: body))
+    }
+
+    func stop(token: AddressToken) async throws {
+        guard let windowId = token.windowId else { return }
+        _ = try await send(try request("POST", Self.windowPath(windowId, "/stop"), token: token.token, body: ["reason": "customer"]))
+    }
+}

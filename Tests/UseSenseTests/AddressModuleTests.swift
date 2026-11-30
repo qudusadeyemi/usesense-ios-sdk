@@ -1,0 +1,384 @@
+import XCTest
+import UserNotifications
+@testable import UseSenseSDK
+
+/// The address module, first cut: the token in the Keychain, the routes it
+/// calls with that token, the deep link, the progress copy and the local
+/// reminders.
+final class AddressPromptTests: XCTestCase {
+    func test_parsesTheRelayDeepLink() throws {
+        let url = try XCTUnwrap(URL(string: "usesense-address://prompt?n=ntf_1&a=check_in&w=win_1&c=clm_1&code=xc_abc"))
+        XCTAssertEqual(AddressPrompt.parse(url), AddressPrompt(notificationId: "ntf_1", action: "check_in", windowId: "win_1", claimId: "clm_1", exchangeCode: "xc_abc"))
+    }
+
+    func test_refusesAnythingElse() {
+        for s in ["https://usesense.ai/prompt?n=1", "usesense-address://other?n=1", "usesense-address://prompt", "usesense-address://prompt?x=1", "myapp://prompt?n=1"] {
+            XCTAssertNil(AddressPrompt.parse(URL(string: s)!), s)
+        }
+    }
+
+    func test_aLocalNotificationsLinkRoundTrips() {
+        let link = AddressPrompt.link(notificationId: "local-first-evening", action: "open_progress", windowId: "win_1")
+        XCTAssertEqual(AddressPrompt.parse(link)?.windowId, "win_1")
+        XCTAssertNil(AddressPrompt.parse(link)?.exchangeCode, "a local link never carries a code")
+        XCTAssertEqual(AddressReminderPlanner.link(fromUserInfo: [AddressReminderPlanner.userInfoLinkKey: link.absoluteString]), link)
+        XCTAssertNil(AddressReminderPlanner.link(fromUserInfo: ["other": "x"]), "someone else's notification")
+        XCTAssertNil(AddressReminderPlanner.link(fromUserInfo: [AddressReminderPlanner.userInfoLinkKey: "https://evil.example/prompt?n=1"]))
+    }
+
+    func test_publicHandle_claimsOnlyItsOwnLinks() {
+        XCTAssertFalse(UseSenseAddress.handle(url: URL(string: "https://example.com")!))
+        XCTAssertTrue(UseSenseAddress.handle(url: URL(string: "usesense-address://prompt?n=ntf_1&w=win_1")!))
+    }
+}
+
+final class AddressTokenStoreTests: XCTestCase {
+    private var now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func token(window: String? = "win_1", expires: TimeInterval? = 3600, firstSeen: TimeInterval = 0) -> AddressToken {
+        AddressToken(token: "obs_secret", windowId: window, claimId: "clm_1",
+                     expiresAt: expires.map { now.addingTimeInterval($0) },
+                     firstSeenAt: now.addingTimeInterval(firstSeen), apiBaseURL: "https://api.usesense.ai")
+    }
+
+    func test_savesLoadsAndClears() {
+        let storage = InMemoryAddressSecretStorage()
+        let store = AddressTokenStore(storage: storage, now: { self.now })
+        XCTAssertNil(store.load())
+        store.save(token())
+        XCTAssertEqual(store.load()?.token, "obs_secret")
+        store.clear()
+        XCTAssertNil(store.load())
+        XCTAssertNil(storage.data)
+    }
+
+    func test_anExpiredTokenIsDeleted_notReturned() {
+        let storage = InMemoryAddressSecretStorage()
+        let store = AddressTokenStore(storage: storage, now: { self.now })
+        store.save(token(expires: -1))
+        XCTAssertNil(store.load())
+        XCTAssertNil(storage.data)
+    }
+
+    func test_theSameWindowKeepsItsFirstDay_anotherWindowStartsAgain() {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage(), now: { self.now })
+        store.save(token(firstSeen: 0))
+        XCTAssertEqual(store.save(token(firstSeen: 86_400)).firstSeenAt, now)
+        XCTAssertEqual(store.save(token(window: "win_2", firstSeen: 86_400)).firstSeenAt, now.addingTimeInterval(86_400))
+    }
+
+    func test_theKeychainItemIsThisDeviceOnly_andRoundTrips() throws {
+        let storage = KeychainAddressSecretStorage()
+        storage.delete()
+        guard storage.write(Data("x".utf8)) else {
+            throw XCTSkip("No Keychain access in this test runner (status \(storage.lastStatus))")
+        }
+        defer { storage.delete() }
+        XCTAssertEqual(storage.read(), Data("x".utf8))
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: KeychainAddressSecretStorage.service,
+            kSecAttrAccount as String: KeychainAddressSecretStorage.account,
+            kSecReturnAttributes as String: true,
+        ]
+        var result: AnyObject?
+        XCTAssertEqual(SecItemCopyMatching(query as CFDictionary, &result), errSecSuccess)
+        let attrs = try XCTUnwrap(result as? [String: Any])
+        XCTAssertEqual(attrs[kSecAttrAccessible as String] as? String, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+        XCTAssertTrue(storage.write(Data("y".utf8)), "a second write updates in place")
+        XCTAssertEqual(storage.read(), Data("y".utf8))
+    }
+}
+
+final class AddressModuleClientTests: XCTestCase {
+    private let base = URL(string: "https://api.usesense.ai")!
+    private let token = AddressToken(token: "obs_secret", windowId: "win_1", claimId: nil, expiresAt: nil, firstSeenAt: Date(), apiBaseURL: "https://api.usesense.ai")
+
+    private func client(status: Int = 200, body: Any?, captured: LockedBox<URLRequest>) -> AddressModuleClient {
+        AddressModuleClient(baseURL: base) { request in
+            captured.set(request)
+            let data = try body.map { try JSONSerialization.data(withJSONObject: $0) } ?? Data()
+            return (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        }
+    }
+
+    func test_exchangeSwapsTheCode_withAStableIdempotencyKey_andNoBearer() async throws {
+        let captured = LockedBox<URLRequest>()
+        let prompt = AddressPrompt(notificationId: "n", action: nil, windowId: "win_1", claimId: "clm_1", exchangeCode: "xc_1")
+        let c = client(body: ["token": "obs_new", "expires_at": "2027-01-15T08:00:00Z"], captured: captured)
+        let t = try await c.exchange(code: "xc_1", prompt: prompt)
+        XCTAssertEqual(t.token, "obs_new")
+        XCTAssertEqual(t.windowId, "win_1", "from the link when the response has none")
+        XCTAssertEqual(t.expiresAt, Date(timeIntervalSince1970: 1_800_000_000))
+        let r = try XCTUnwrap(captured.value)
+        XCTAssertEqual(r.url?.path, "/v1/address/tokens/exchange")
+        XCTAssertNil(r.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertEqual(r.value(forHTTPHeaderField: "Idempotency-Key"), AddressModuleClient.exchangeIdempotencyKey("xc_1"))
+        XCTAssertEqual(AddressModuleClient.exchangeIdempotencyKey("xc_1"), AddressModuleClient.exchangeIdempotencyKey("xc_1"))
+        XCTAssertFalse(r.url!.absoluteString.contains("xc_1"), "the code goes in the body, never the URL")
+        let body = try JSONSerialization.jsonObject(with: r.httpBody!) as? [String: Any]
+        XCTAssertEqual(body?["code"] as? String, "xc_1")
+    }
+
+    func test_anUsedOrExpiredCodeIsReportedAsSuch() async {
+        let c = client(status: 410, body: ["error": "gone", "code": "code_invalid"], captured: LockedBox())
+        do {
+            _ = try await c.exchange(code: "x", prompt: AddressPrompt(notificationId: "n", action: nil, windowId: nil, claimId: nil, exchangeCode: "x"))
+            XCTFail("expected an error")
+        } catch let e as FlowError {
+            XCTAssertEqual(e.code, .tokenInvalid)
+            XCTAssertEqual(e.serverCode, "code_invalid")
+        } catch { XCTFail("\(error)") }
+    }
+
+    func test_progressIsReadWithTheObservationToken() async throws {
+        let captured = LockedBox<URLRequest>()
+        let c = client(body: AddressProgressTests.sample, captured: captured)
+        let p = try await c.progress(token: token)
+        XCTAssertEqual(p.unitsConfirmed, 2)
+        let r = try XCTUnwrap(captured.value)
+        XCTAssertEqual(r.url?.path, "/v1/address/windows/win_1/progress")
+        XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer obs_secret")
+        XCTAssertFalse(r.url!.absoluteString.contains("obs_secret"))
+    }
+
+    func test_anExpiredTokenIsTokenExpired() async {
+        let c = client(status: 401, body: ["error": "expired", "code": "token_expired"], captured: LockedBox())
+        do {
+            _ = try await c.progress(token: token)
+            XCTFail("expected an error")
+        } catch let e as FlowError {
+            XCTAssertEqual(e.code, .tokenExpired)
+        } catch { XCTFail("\(error)") }
+    }
+
+    func test_stopAndWithdrawAreIdempotentWrites() async throws {
+        let captured = LockedBox<URLRequest>()
+        let c = client(status: 204, body: nil, captured: captured)
+        try await c.stop(token: token)
+        XCTAssertEqual(captured.value?.url?.path, "/v1/address/windows/win_1/stop")
+        XCTAssertNotNil(captured.value?.value(forHTTPHeaderField: "Idempotency-Key"))
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: String])?["reason"], "customer")
+        try await c.withdraw(token: token, purpose: "address.check_in", textVersion: "ios-check-in-1")
+        let body = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: String]
+        XCTAssertEqual(body?["purpose"], "address.check_in")
+        XCTAssertEqual(body?["action"], "withdrawn")
+        XCTAssertEqual(captured.value?.url?.path, "/v1/address/windows/win_1/consents")
+    }
+
+    func test_collectedListDecodes() throws {
+        let items = try XCTUnwrap(AddressCollectedItem.decodeList(["purposes": [
+            ["purpose": "address.claim", "state": "granted", "can_stop": true, "text_version": "v1"],
+            ["purpose": "address.check_in", "state": "not_asked", "can_stop": false],
+        ]]))
+        XCTAssertEqual(items.map(\.canStop), [true, false])
+    }
+}
+
+final class AddressProgressTests: XCTestCase {
+    /// The 16.4 example.
+    static let sample: [String: Any] = [
+        "window_id": "win_1", "profile": "home", "route": "passive", "state": "observing",
+        "units": ["confirmed": 2, "needed": 3],
+        "days": [
+            ["date": "2026-12-01", "state": "confirmed", "first_inside": "22:10", "last_inside": "06:40", "observations": 31],
+            ["date": "2026-12-03", "state": "missed", "reason": "no_readings", "readings_stopped_at": "20:52"],
+        ],
+        "ends_at": "2026-12-06T22:00:00Z", "extended": false,
+        "health": ["state": "working", "last_reading_at": "2026-12-04T19:56:00Z", "fix": NSNull()],
+        "next_action": ["kind": "none"],
+        "headline_key": "progress.home.two_of_three",
+    ]
+
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        return c
+    }
+
+    func test_decodesTheProgressView() throws {
+        let p = try XCTUnwrap(AddressProgress.decode(Self.sample))
+        XCTAssertEqual(p.unitsNeeded, 3)
+        XCTAssertEqual(p.days.count, 2)
+        XCTAssertEqual(p.healthState, "working")
+        XCTAssertEqual(p.nextAction.kind, "none")
+        XCTAssertFalse(p.isEnded)
+    }
+
+    func test_headlineSaysTheCountAndTheEndDay() throws {
+        let p = try XCTUnwrap(AddressProgress.decode(Self.sample))
+        XCTAssertEqual(AddressProgressCopy.headline(p, calendar: utc), "2 of 3 nights confirmed. Ends Sunday.")
+        var shop = Self.sample
+        shop["profile"] = "shop"
+        XCTAssertEqual(AddressProgressCopy.headline(AddressProgress.decode(shop)!, calendar: utc), "2 of 3 trading days confirmed. Ends Sunday.")
+        var ended = Self.sample
+        ended["state"] = "ended"
+        ended["stop_code"] = "completed"
+        XCTAssertEqual(AddressProgressCopy.headline(AddressProgress.decode(ended)!, calendar: utc), "Your home address is confirmed.")
+    }
+
+    func test_eachDayHasItsTimesCountOrReason() throws {
+        let p = try XCTUnwrap(AddressProgress.decode(Self.sample))
+        XCTAssertEqual(AddressProgressCopy.dayLine(p.days[0], calendar: utc), "Tue 1 Dec: confirmed, 22:10 to 06:40, 31 readings")
+        XCTAssertEqual(AddressProgressCopy.dayLine(p.days[1], calendar: utc), "Thu 3 Dec: not counted, no readings from your phone")
+    }
+
+    func test_healthAlwaysSaysWorkingOrWhyNot() {
+        XCTAssertFalse(AddressProgressCopy.health("working").needsFix)
+        XCTAssertTrue(AddressProgressCopy.health("not_working").needsFix)
+        XCTAssertFalse(AddressProgressCopy.health(nil).text.isEmpty)
+    }
+}
+
+final class AddressReminderTests: XCTestCase {
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        return c
+    }
+
+    private func at(_ s: String) -> Date { ISO8601DateFormatter().date(from: s)! }
+
+    private func progress(confirmed: Int = 0, state: String = "observing", profile: String = "home", next: [String: Any] = ["kind": "none"]) -> AddressProgress {
+        var j = AddressProgressTests.sample
+        j["units"] = ["confirmed": confirmed, "needed": 3]
+        j["state"] = state
+        j["profile"] = profile
+        j["next_action"] = next
+        return AddressProgress.decode(j)!
+    }
+
+    func test_firstEveningIsAt1830OnTheFirstDay() throws {
+        let plan = AddressReminderPlanner.plan(progress: progress(), firstSeenAt: at("2026-12-01T10:00:00Z"), now: at("2026-12-01T12:00:00Z"), calendar: utc)
+        let first = try XCTUnwrap(plan.first { $0.template == "NT-FIRST-EVENING" })
+        XCTAssertEqual(first.fireAt, at("2026-12-01T18:30:00Z"))
+        XCTAssertEqual(first.body, "Tonight is night 1. Keep your phone on and with you at home.")
+        XCTAssertEqual(AddressPrompt.parse(first.link)?.windowId, "win_1")
+        XCTAssertEqual(first.identifier(windowId: "win_1"), "ai.usesense.address.NT-FIRST-EVENING.win_1")
+    }
+
+    func test_firstEveningIsNotScheduledLateOrOnceANightCounts() {
+        let first = at("2026-12-01T10:00:00Z")
+        XCTAssertTrue(AddressReminderPlanner.plan(progress: progress(), firstSeenAt: first, now: at("2026-12-01T19:00:00Z"), calendar: utc).isEmpty)
+        XCTAssertTrue(AddressReminderPlanner.plan(progress: progress(confirmed: 1), firstSeenAt: first, now: at("2026-12-01T12:00:00Z"), calendar: utc).isEmpty)
+        XCTAssertTrue(AddressReminderPlanner.plan(progress: progress(state: "ended"), firstSeenAt: first, now: at("2026-12-01T12:00:00Z"), calendar: utc).isEmpty)
+        XCTAssertEqual(
+            AddressReminderPlanner.plan(progress: progress(profile: "shop"), firstSeenAt: first, now: at("2026-12-01T12:00:00Z"), calendar: utc).first?.body,
+            "Today is trading day 1. Keep your phone on and with you at your shop."
+        )
+    }
+
+    func test_aCheckInSlotIsAnnounced_outsideQuietHours() throws {
+        let now = at("2026-12-02T12:00:00Z")
+        let first = at("2026-11-30T10:00:00Z")
+        let daytime = AddressReminderPlanner.plan(progress: progress(next: ["kind": "check_in", "opens_at": "2026-12-02T18:00:00.000Z", "closes_at": "2026-12-02T21:00:00.000Z"]), firstSeenAt: first, now: now, calendar: utc)
+        XCTAssertEqual(daytime.map(\.fireAt), [at("2026-12-02T18:00:00Z")])
+        // Opens at 05:00, inside quiet hours: moved to 07:00 while still open.
+        let early = AddressReminderPlanner.plan(progress: progress(next: ["kind": "check_in", "opens_at": "2026-12-03T05:00:00Z", "closes_at": "2026-12-03T09:00:00Z"]), firstSeenAt: first, now: now, calendar: utc)
+        XCTAssertEqual(early.map(\.fireAt), [at("2026-12-03T07:00:00Z")])
+        // Closed before quiet hours end: not announced at all.
+        let gone = AddressReminderPlanner.plan(progress: progress(next: ["kind": "check_in", "opens_at": "2026-12-02T22:00:00Z", "closes_at": "2026-12-03T01:00:00Z"]), firstSeenAt: first, now: now, calendar: utc)
+        XCTAssertTrue(gone.isEmpty)
+    }
+
+    func test_quietHoursAre21To07() {
+        XCTAssertTrue(AddressReminderPlanner.isQuiet(at("2026-12-02T21:00:00Z"), calendar: utc))
+        XCTAssertTrue(AddressReminderPlanner.isQuiet(at("2026-12-02T06:59:00Z"), calendar: utc))
+        XCTAssertFalse(AddressReminderPlanner.isQuiet(at("2026-12-02T07:00:00Z"), calendar: utc))
+        XCTAssertEqual(AddressReminderPlanner.outsideQuietHours(at("2026-12-02T23:30:00Z"), calendar: utc), at("2026-12-03T07:00:00Z"))
+    }
+
+    private final class FakeCenter: AddressNotificationCenter {
+        var status: UNAuthorizationStatus
+        var pending: [String]
+        var added: [UNNotificationRequest] = []
+        var removed: [String] = []
+        var permissionRequests = 0
+        init(status: UNAuthorizationStatus, pending: [String] = []) { self.status = status; self.pending = pending }
+        func authorization() async -> UNAuthorizationStatus { status }
+        func requestAuthorization() async -> Bool { permissionRequests += 1; return true }
+        func pendingIdentifiers() async -> [String] { pending }
+        func add(_ request: UNNotificationRequest) async throws { added.append(request) }
+        func removePending(_ identifiers: [String]) { removed += identifiers }
+    }
+
+    private var plan: [PlannedReminder] {
+        AddressReminderPlanner.plan(progress: progress(), firstSeenAt: at("2026-12-01T10:00:00Z"), now: at("2026-12-01T12:00:00Z"), calendar: utc)
+    }
+
+    func test_withoutPermission_nothingIsScheduled_andNothingIsAsked() async {
+        let center = FakeCenter(status: .notDetermined)
+        let added = await AddressReminderScheduler(center: center, calendar: utc).apply(plan, windowId: "win_1")
+        XCTAssertEqual(added, 0)
+        XCTAssertEqual(center.permissionRequests, 0, "PR-3: only our screen leads to the system prompt")
+        XCTAssertTrue(center.added.isEmpty)
+    }
+
+    func test_withPermission_replacesOnlyOurOwnPendingReminders() async throws {
+        let center = FakeCenter(status: .authorized, pending: ["ai.usesense.address.NT-FIRST-EVENING.win_0", "host.app.reminder"])
+        let added = await AddressReminderScheduler(center: center, calendar: utc).apply(plan, windowId: "win_1")
+        XCTAssertEqual(added, 1)
+        XCTAssertEqual(center.removed, ["ai.usesense.address.NT-FIRST-EVENING.win_0"], "the host app's own are untouched")
+        let request = try XCTUnwrap(center.added.first)
+        XCTAssertEqual(request.identifier, "ai.usesense.address.NT-FIRST-EVENING.win_1")
+        XCTAssertNotNil(AddressReminderPlanner.link(fromUserInfo: request.content.userInfo))
+        let trigger = try XCTUnwrap(request.trigger as? UNCalendarNotificationTrigger)
+        XCTAssertEqual(trigger.dateComponents.hour, 18)
+        XCTAssertEqual(trigger.dateComponents.minute, 30)
+        XCTAssertFalse(trigger.repeats)
+    }
+
+    func test_stoppingCancelsOnlyOurs() async {
+        let center = FakeCenter(status: .authorized, pending: ["ai.usesense.address.NT-CHECKIN-SLOT.win_1", "host.app.reminder"])
+        await AddressReminderScheduler(center: center).cancelAll()
+        XCTAssertEqual(center.removed, ["ai.usesense.address.NT-CHECKIN-SLOT.win_1"])
+    }
+}
+
+/// The module: a deep link's code is exchanged once and the token stored.
+@MainActor
+final class AddressModuleTests: XCTestCase {
+    func test_aCodeIsExchangedAndStored_andAFailedExchangeFallsBackToTheHeldToken() async {
+        let module = AddressModule()
+        let storage = InMemoryAddressSecretStorage()
+        module.store = AddressTokenStore(storage: storage)
+        let calls = LockedBox<Int>()
+        calls.set(0)
+        let statusBox = LockedBox<Int>()
+        statusBox.set(200)
+        module.makeClient = { base in
+            AddressModuleClient(baseURL: base) { request in
+                calls.set((calls.value ?? 0) + 1)
+                let status = statusBox.value ?? 200
+                let body: [String: Any] = status == 200 ? ["token": "obs_1", "window_id": "win_9"] : ["error": "gone", "code": "code_invalid"]
+                return (try JSONSerialization.data(withJSONObject: body), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+            }
+        }
+        module.accept(AddressPrompt(notificationId: "n", action: nil, windowId: nil, claimId: "c", exchangeCode: "xc"))
+        guard case .success(let token) = await module.currentToken() else { return XCTFail("expected a token") }
+        XCTAssertEqual(token.token, "obs_1")
+        XCTAssertEqual(module.store.load()?.windowId, "win_9")
+        XCTAssertEqual(calls.value, 1)
+
+        statusBox.set(410)
+        module.accept(AddressPrompt(notificationId: "n", action: nil, windowId: nil, claimId: "c", exchangeCode: "used"))
+        guard case .success(let held) = await module.currentToken() else { return XCTFail("the held token still serves") }
+        XCTAssertEqual(held.token, "obs_1")
+
+        module.store.clear()
+        module.accept(AddressPrompt(notificationId: "n", action: nil, windowId: nil, claimId: "c", exchangeCode: "used"))
+        guard case .failure(let e) = await module.currentToken() else { return XCTFail("expected a failure") }
+        XCTAssertEqual(e.serverCode, "code_invalid")
+    }
+
+    func test_aLinkWithoutACodeCallsNothing() async {
+        let module = AddressModule()
+        module.store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        let calls = LockedBox<Int>()
+        module.makeClient = { base in AddressModuleClient(baseURL: base) { _ in calls.set(1); throw URLError(.cancelled) } }
+        module.accept(AddressPrompt(notificationId: "n", action: "open_progress", windowId: "win_1", claimId: nil, exchangeCode: nil))
+        XCTAssertNil(module.exchange)
+        _ = await module.currentToken()
+        XCTAssertNil(calls.value)
+    }
+}

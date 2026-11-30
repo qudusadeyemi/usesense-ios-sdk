@@ -1,0 +1,135 @@
+//
+//  AddressProgressCopy.swift
+//  UseSense
+//
+//  The words of the progress screen (SDK-36, 17.2), from the progress view.
+//  Plain, outcome-led, and never blaming the customer.
+//
+
+import Foundation
+
+enum AddressProgressCopy {
+    static func unitWord(_ profile: String, plural: Bool) -> String {
+        if profile == "shop" { return plural ? "trading days" : "trading day" }
+        return plural ? "nights" : "night"
+    }
+
+    static func placeWord(_ profile: String) -> String { profile == "shop" ? "shop" : "home" }
+
+    /// "2 of 3 nights confirmed. Ends Sunday." or, once ended, the stop
+    /// code's message.
+    static func headline(_ p: AddressProgress, calendar: Calendar = .current, locale: Locale = Locale(identifier: "en_GB")) -> String {
+        if p.isEnded {
+            switch p.stopCode {
+            case "completed": return "Your \(placeWord(p.profile)) address is confirmed."
+            case "timed_out": return "We confirmed \(p.unitsConfirmed) of \(p.unitsNeeded) \(unitWord(p.profile, plural: true)), which isn't enough yet. You can finish another way."
+            case "permission_lost": return "Location access was turned off, so we couldn't finish. You can turn it back on or finish another way."
+            case "readings_stopped": return "We stopped hearing from your phone. If you still want to confirm your address, start again."
+            case "moved": return "It looks like you're staying somewhere else. Has your address changed?"
+            case "cancelled": return "We've stopped your address check, as you asked."
+            default: return "Your address check has ended."
+            }
+        }
+        var line = "\(p.unitsConfirmed) of \(p.unitsNeeded) \(unitWord(p.profile, plural: p.unitsNeeded != 1)) confirmed."
+        if let ends = p.endsAt {
+            let f = DateFormatter()
+            f.locale = locale
+            f.calendar = calendar
+            f.timeZone = calendar.timeZone
+            f.dateFormat = "EEEE"
+            line += " Ends \(f.string(from: ends))."
+        }
+        return line
+    }
+
+    static func missedReason(_ reason: String?) -> String {
+        switch reason {
+        case "no_readings": return "no readings from your phone"
+        case "too_short": return "not long enough at the place"
+        case "away": return "you were away"
+        case "outside": return "your phone was somewhere else"
+        case "phone_off": return "your phone was off"
+        default: return "it could not be counted"
+        }
+    }
+
+    /// One line per unit date, with times and the reading count.
+    static func dayLine(_ d: AddressProgress.Day, calendar: Calendar = .current, locale: Locale = Locale(identifier: "en_GB")) -> String {
+        let parse = DateFormatter()
+        parse.locale = Locale(identifier: "en_US_POSIX")
+        parse.calendar = Calendar(identifier: .gregorian)
+        parse.timeZone = calendar.timeZone
+        parse.dateFormat = "yyyy-MM-dd"
+        var label = d.date
+        if let date = parse.date(from: d.date) {
+            let f = DateFormatter()
+            f.locale = locale
+            f.timeZone = calendar.timeZone
+            f.dateFormat = "EEE d MMM"
+            label = f.string(from: date)
+        }
+        switch d.state {
+        case "confirmed":
+            var s = "\(label): confirmed"
+            if let a = d.firstInside, let b = d.lastInside { s += ", \(a) to \(b)" }
+            if let n = d.observations { s += ", \(n) \(n == 1 ? "reading" : "readings")" }
+            return s
+        case "missed":
+            return "\(label): not counted, \(missedReason(d.reason))"
+        default:
+            return "\(label): \(d.state.replacingOccurrences(of: "_", with: " "))"
+        }
+    }
+
+    /// PR-7: always "working" or the reason it is not.
+    static func health(_ state: String?) -> (text: String, needsFix: Bool) {
+        switch state {
+        case "working": return ("Your check is working.", false)
+        case "degraded": return ("Your check needs attention. One setting may need changing.", true)
+        case "not_working": return ("Your check is not working. One setting needs changing.", true)
+        case "setting_up": return ("Your check is being set up.", false)
+        default: return ("We are waiting to hear from your phone.", false)
+        }
+    }
+
+    static func nextAction(_ n: AddressProgress.NextAction, profile: String, calendar: Calendar = .current) -> String? {
+        guard n.kind == "check_in" else {
+            return n.kind == "door_capture" ? "When you're at the \(placeWord(profile)), show us your front door." : nil
+        }
+        if n.availableNow { return "You can check in at the \(placeWord(profile)) now. It takes 10 seconds." }
+        guard let opens = n.opensAt else { return "Your next check-in is coming up." }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.timeZone = calendar.timeZone
+        f.dateFormat = "EEEE HH:mm"
+        var s = "Your next check-in opens \(f.string(from: opens))"
+        if let closes = n.closesAt {
+            f.dateFormat = "HH:mm"
+            s += " and closes at \(f.string(from: closes))"
+        }
+        return s + "."
+    }
+
+    /// "What's collected" titles for each purpose (20.1).
+    static func purposeTitle(_ purpose: String) -> String {
+        switch purpose {
+        case "address.claim": return "Your address"
+        case "address.background_location": return "Location in the background"
+        case "address.physical_activity": return "Physical activity"
+        case "address.door_capture": return "Photos of your door"
+        case "address.check_in": return "Check-ins (location and a selfie)"
+        case "address.document": return "Proof of address document"
+        case "address.agent_visit": return "Agent visit"
+        case "address.monitoring": return "Ongoing address checks"
+        default: return purpose
+        }
+    }
+
+    static func purposeState(_ state: String) -> String {
+        switch state {
+        case "granted": return "On"
+        case "withdrawn": return "Stopped"
+        default: return "Not asked"
+        }
+    }
+}
