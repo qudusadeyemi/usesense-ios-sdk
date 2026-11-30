@@ -29,13 +29,17 @@ public enum UseSenseAddress {
     /// scheme the contract does not allow (for example `http`, `tel` or
     /// anything starting `usesense`) is refused, and then no link is
     /// accepted.
-    public static func configure(deepLinkScheme: String, apiBaseURL: URL = URL(string: "https://api.usesense.ai")!) {
+    ///
+    /// `apiBaseURL`: nil (the default) keeps the base already set, so
+    /// setting the scheme later never undoes a staging base set at launch;
+    /// production when none was ever set.
+    public static func configure(deepLinkScheme: String, apiBaseURL: URL? = nil) {
         let scheme = AddressDeepLinkScheme.normalised(deepLinkScheme)
         if scheme == nil {
             USTrace.log("address: deep link scheme \"\(deepLinkScheme)\" is not allowed; no prompt link will be accepted")
         }
         AddressDeepLinkScheme.configured = scheme
-        onMain { AddressModule.shared.apiBaseURL = apiBaseURL }
+        if let apiBaseURL { onMain { AddressModule.shared.apiBaseURL = apiBaseURL } }
     }
 
     /// Phase 2: call in `application(_:didFinishLaunchingWithOptions:)`,
@@ -48,14 +52,19 @@ public enum UseSenseAddress {
     ///
     /// `accessWiFiInformation`: true only when your app holds the Access
     /// Wi-Fi Information entitlement; then the connected network's BSSID is
-    /// hashed on the phone and sent (never its name).
+    /// hashed on the phone and sent (never its name). `apiBaseURL`: nil
+    /// keeps the base already set (production when none was).
     public static func configure(
         launchOptions: [UIApplication.LaunchOptionsKey: Any]?,
         deepLinkScheme: String? = nil,
-        apiBaseURL: URL = URL(string: "https://api.usesense.ai")!,
+        apiBaseURL: URL? = nil,
         accessWiFiInformation: Bool = false
     ) {
-        if let deepLinkScheme { configure(deepLinkScheme: deepLinkScheme, apiBaseURL: apiBaseURL) }
+        if let deepLinkScheme {
+            configure(deepLinkScheme: deepLinkScheme, apiBaseURL: apiBaseURL)
+        } else if let apiBaseURL {
+            onMain { AddressModule.shared.apiBaseURL = apiBaseURL }
+        }
         ObservationRuntime.wifiEntitled = accessWiFiInformation
         let forLocation = launchOptions?[.location] != nil
         ObservationRuntime.isConfigured = true
