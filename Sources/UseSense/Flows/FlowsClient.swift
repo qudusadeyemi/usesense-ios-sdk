@@ -273,6 +273,15 @@ public final class FlowsClient: @unchecked Sendable {
         _ = try await sendAllowingEmpty(request)
     }
 
+    /// Phase 2 setup (contract section 3): `POST .../observation/setup`.
+    /// The app id goes as `X-UseSense-App-Id` (readiness, PR-19).
+    func observationSetup(body: [String: Any]) async throws -> Any {
+        var request = try makeRequest(method: "POST", suffix: "/observation/setup", body: body)
+        request.setValue(Bundle.main.bundleIdentifier ?? "", forHTTPHeaderField: "X-UseSense-App-Id")
+        request.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+        return try await send(request)
+    }
+
     public struct UploadDocumentResponse {
         public let documentId: String
         public let status: String

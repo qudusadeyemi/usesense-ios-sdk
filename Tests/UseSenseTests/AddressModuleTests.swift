@@ -57,6 +57,24 @@ final class AddressPromptTests: XCTestCase {
         XCTAssertNil(AddressDeepLinkScheme.configured, "a refused scheme accepts nothing")
         XCTAssertFalse(UseSenseAddress.handle(url: URL(string: "usesense-address://prompt?n=ntf_1&w=win_1")!))
     }
+
+    /// Setting the link scheme later (a wrapper does) keeps the API base set
+    /// at launch: no base means "keep the current one", and production only
+    /// when none was ever set.
+    @MainActor
+    func test_settingTheSchemeLater_keepsTheBaseSetAtLaunch() async {
+        let scheme = AddressDeepLinkScheme.configured
+        let base = AddressModule.shared.apiBaseURL
+        defer { AddressDeepLinkScheme.configured = scheme; AddressModule.shared.apiBaseURL = base }
+        let staging = URL(string: "https://staging.api.test")!
+        UseSenseAddress.configure(deepLinkScheme: "acmebank", apiBaseURL: staging)
+        for _ in 0..<5 { await Task.yield() }
+        UseSenseAddress.configure(deepLinkScheme: "acmebank")
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(AddressModule.shared.apiBaseURL, staging, "still staging")
+        XCTAssertEqual(AddressDeepLinkScheme.configured, "acmebank")
+        XCTAssertEqual(AddressModule().apiBaseURL, URL(string: "https://api.usesense.ai")!, "production when nothing was set")
+    }
 }
 
 final class AddressTokenStoreTests: XCTestCase {

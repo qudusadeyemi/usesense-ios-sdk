@@ -326,6 +326,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             presentCheckIn(spec: spec)
         case .captureDoorPhoto(let spec):
             presentDoorPhoto(spec: spec)
+        case .captureObservation(let spec):
+            presentObservation(spec: spec)
         case .captureDevice(_, let nonce):
             runDeviceStep(nonce: nonce)
         case .info(let info):
@@ -922,6 +924,9 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             // Finding the nonce (a re-read of the run if it expired) runs
             // inside the attestation's deadline.
             let client = self.client
+            // The assertion and the request it signs under the attestor's
+            // gate, so a batch never overtakes it (counter order).
+            await CheckInAttestor.shared.beginSend()
             let inputs = await CheckInAttestor.shared.attach(
                 to: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
                 nonce: {
@@ -938,6 +943,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 self.hideSpinner()
                 self.refusalNotice = Self.consentNotSaved
                 self.presentCheckIn(spec: spec)
+                await CheckInAttestor.shared.endSend()
                 return
             }
             await advance(
@@ -948,6 +954,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                     self.presentCheckInResult(result, then: proceed)
                 }
             )
+            await CheckInAttestor.shared.endSend()
         }
     }
 
@@ -973,6 +980,71 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         } else {
             present(host, animated: true)
         }
+    }
+
+    // MARK: - Background observation setup (residency_observation_v1)
+
+    /// Set while the observation setup is on screen, so a re-render never
+    /// starts it twice.
+    private var observationSetupUp = false
+
+    /// Spec 8.6: setup in stages on our own screens, then the setup call;
+    /// then the run hands back with state pending and outcome
+    /// awaiting_observation (SDK-39).
+    private func presentObservation(spec: ObservationActionSpec) {
+        #if canImport(CoreLocation) && canImport(UserNotifications)
+        guard !observationSetupUp else { return }
+        observationSetupUp = true
+        let runtime = ObservationRuntime.shared
+        let screens = ObservationSetupScreenModel(profile: spec.profile, branding: brandingHeader)
+        let host = UIHostingController(rootView: ObservationSetupView(model: screens))
+        host.modalPresentationStyle = .fullScreen
+        let client = self.client
+        let base = options.apiBaseURL
+        let gate = consentGate
+        let flow = ObservationSetupFlow(
+            spec: spec,
+            source: SystemObservationPermissions(motion: runtime.motion, device: runtime.device),
+            present: { await screens.show($0) },
+            recordConsent: { purpose in
+                gate.start(purpose)
+                return await gate.ensure(purpose)
+            },
+            callSetup: { try await client.observationSetup(body: $0) },
+            startMonitoring: { runtime.startForSetup() },
+            adopt: { answer, activity in
+                runtime.adopt(answer, apiBaseURL: base)
+                runtime.setActivityConsent(activity, windowId: answer.window.windowId)
+            },
+            device: ObservationSetupFlow.deviceInfo(),
+            capabilities: ObservationCapability.announced(
+                motionAvailable: runtime.motion?.isAvailable ?? false, wifiEntitled: ObservationRuntime.wifiEntitled
+            )
+        )
+        // Section 2: the run's attested app, before the setup call.
+        flow.registerKey = { await CheckInAttestor.shared.registerForRun { try await client.registerAppAttestKey(keyId: $0, attestation: $1) } }
+        hideSpinner()
+        present(host, animated: true)
+        Task { @MainActor in
+            let outcome = await flow.run()
+            self.observationSetupUp = false
+            switch outcome {
+            case .awaitingObservation:
+                guard let view = self.view_ else { return }
+                var result = FlowRunResult(flowRunId: view.id, state: .pending, outcome: nil)
+                result.awaitingObservation = true
+                self.dismiss(animated: false) { self.finish(.success(result)) }
+            case .ended:
+                self.dismiss(animated: false) { Task { await self.load() } }
+            case .abandoned:
+                self.dismiss(animated: false) {
+                    self.presentTerminalError(FlowError(code: .networkUnavailable, message: "Observation setup did not finish"))
+                }
+            }
+        }
+        #else
+        presentUnsupported(kind: "capture:observation")
+        #endif
     }
 
     // MARK: - Door photos (door_photo_v1)

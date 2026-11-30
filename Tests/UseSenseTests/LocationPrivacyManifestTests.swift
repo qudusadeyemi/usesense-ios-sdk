@@ -33,6 +33,34 @@ final class LocationPrivacyManifestTests: XCTestCase {
         }
     }
 
+    /// Phase 2: motion activity (fitness) during background observation.
+    /// The address module reads no boot clock and no disk space: its
+    /// heartbeats carry no boot_at. The SDK's required-reason APIs stay
+    /// exactly UserDefaults (CA92.1, debug flags) and the boot clock
+    /// (35F9.1, capture durations measured on the device only); nothing
+    /// derived from either leaves the device, and no Disk Space reason is
+    /// declared because no disk space API is read.
+    func test_declaresFitness_andExactlyTheRequiredReasonAPIsReadOnDevice() throws {
+        let entry = try XCTUnwrap(
+            try collectedTypes().first { $0["NSPrivacyCollectedDataType"] as? String == "NSPrivacyCollectedDataTypeFitness" },
+            "NSPrivacyCollectedDataTypeFitness is not declared"
+        )
+        XCTAssertEqual(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool, true)
+        XCTAssertEqual(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool, false)
+        let url = try XCTUnwrap(Bundle.useSenseResources.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"))
+        let root = try XCTUnwrap(try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: Any])
+        let apis = try XCTUnwrap(root["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        var declared: [String: [String]] = [:]
+        for api in apis {
+            declared[api["NSPrivacyAccessedAPIType"] as? String ?? ""] = api["NSPrivacyAccessedAPITypeReasons"] as? [String]
+        }
+        XCTAssertEqual(declared, [
+            "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
+            "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"],
+        ])
+        XCTAssertNil(declared["NSPrivacyAccessedAPICategoryDiskSpace"])
+    }
+
     func test_declaresPhotos_forTheFrontageAndDocumentPhotos() throws {
         let entry = try XCTUnwrap(
             try collectedTypes().first { $0["NSPrivacyCollectedDataType"] as? String == "NSPrivacyCollectedDataTypePhotosorVideos" },

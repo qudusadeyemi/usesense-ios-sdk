@@ -159,6 +159,7 @@ public enum CheckInCapture {
     static let purpose = "check_in"
 
     /// A non-empty string, trimmed; nil for null, absent or blank.
+    @inline(never)
     static func text(_ v: Any?) -> String? {
         guard let s = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
         return s
@@ -175,6 +176,7 @@ public enum CheckInCapture {
         ]
     }
 
+    @inline(never)
     static func date(_ v: Any?) -> Date? {
         guard let s = v as? String else { return nil }
         let f = ISO8601DateFormatter()
@@ -215,6 +217,7 @@ public enum CheckInCapture {
         return r == 0 ? 0 : r
     }
 
+    @inline(never)
     static func isoString(_ date: Date) -> String {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

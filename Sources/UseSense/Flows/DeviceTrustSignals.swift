@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreMotion)
+import CoreMotion
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -41,6 +44,13 @@ enum FlowRunnerCapability {
         var hasFrontCamera: Bool
         /// A rear camera, for the door photo.
         var hasRearCamera: Bool
+        /// Background observation can work: both location purpose strings
+        /// and `UseSenseAddress.configure(launchOptions:)` called at launch.
+        var canObserve: Bool = false
+        /// Motion activity exists and the host has NSMotionUsageDescription.
+        var hasMotion: Bool = false
+        /// The host said it holds the Access Wi-Fi Information entitlement.
+        var wifiEntitled: Bool = false
     }
 
     /// The kinds that existed before Human at Address: `location_v1` is
@@ -77,6 +87,13 @@ enum FlowRunnerCapability {
         if host.hasCameraPurposeString && host.hasRearCamera {
             all.append(doorPhotoV1)
         }
+        #if canImport(CoreLocation)
+        // Phase 2: observation, visits, activity when Motion can work,
+        // Wi-Fi only with the entitlement (contract section 3).
+        if host.canObserve {
+            all.append(contentsOf: ObservationCapability.announced(motionAvailable: host.hasMotion, wifiEntitled: host.wifiEntitled))
+        }
+        #endif
         #endif
         return all
     }
@@ -105,12 +122,20 @@ enum FlowRunnerCapability {
         let front = false
         let rear = false
         #endif
-        return Host(
+        var host = Host(
             hasLocationPurposeString: hasLocationPurposeString(),
             hasCameraPurposeString: hasCameraPurposeString(),
             hasFrontCamera: front,
             hasRearCamera: rear
         )
+        #if canImport(UIKit) && canImport(CoreLocation) && canImport(UserNotifications)
+        host.canObserve = ObservationRuntime.isConfigured && ObservationHost.hasPurposeStrings()
+        #if canImport(CoreMotion)
+        host.hasMotion = CMMotionActivityManager.isActivityAvailable() && ObservationHost.has("NSMotionUsageDescription")
+        #endif
+        host.wifiEntitled = ObservationRuntime.wifiEntitled
+        #endif
+        return host
     }
 
     /// The capabilities of this install.
@@ -237,7 +262,7 @@ enum DeviceTrustSignals {
 
     /// The channel_integrity a device-only check sends: the collector's
     /// signals with the capture-only keys removed, plus the device telemetry
-    /// (cpu_abi, total_ram_mb, storage_available_mb) a face upload carries
+    /// (cpu_abi, total_ram_mb) a face upload carries
     /// alongside as device_telemetry. Without it the server's Hardware
     /// Authenticity dimension scored those signals 0 on every iOS device
     /// check (Android has always sent them). Collector values win on a key

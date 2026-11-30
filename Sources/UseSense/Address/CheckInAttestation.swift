@@ -199,10 +199,20 @@ final class CheckInAttestor: @unchecked Sendable {
     /// tried once more with the new key, so the first check-in after a
     /// reinstall is still attested.
     func attestation(nonce: String?, burstId: String, sessionId: String, readingsText: String, scope: String, register: Register) async -> [String: Any]? {
-        guard let nonce, CheckInAttestation.isNonce(nonce), let service, service.isSupported else { return nil }
+        guard let nonce, CheckInAttestation.isNonce(nonce) else { return nil }
+        let hash = CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: readingsText)
+        guard let (keyId, assertion) = await assertion(clientDataHash: hash, scope: scope, register: register) else { return nil }
+        return CheckInAttestation.input(nonce: nonce, assertion: assertion, keyId: keyId)
+    }
+
+    /// Phase 2 (contract section 6): an assertion with the same key over
+    /// any clientDataHash (a batch's SHA-256(B)), or nil. Never throws, never
+    /// blocks an upload.
+    func assertion(clientDataHash hash: Data, scope: String, register: Register) async -> (keyId: String, assertion: Data)? {
+        guard let service, service.isSupported else { return nil }
         for round in 0..<2 {
-            switch await attempt(service, nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: readingsText, scope: scope, register: register) {
-            case .made(let input): return input
+            switch await attempt(service, hash: hash, scope: scope, register: register) {
+            case .made(let keyId, let assertion): return (keyId, assertion)
             case .keyRefused where round == 0:
                 rotate()
                 continue
@@ -217,12 +227,12 @@ final class CheckInAttestor: @unchecked Sendable {
     }
 
     private enum Attempt {
-        case made([String: Any])
+        case made(String, Data)
         case keyRefused
         case failed
     }
 
-    private func attempt(_ service: AppAttestService, nonce: String, burstId: String, sessionId: String, readingsText: String, scope: String, register: Register) async -> Attempt {
+    private func attempt(_ service: AppAttestService, hash: Data, scope: String, register: Register) async -> Attempt {
         do {
             let (keyId, registration) = try await keyAndRegistration(service)
             // nil: a face capture attested the key, which registered it.
@@ -237,14 +247,38 @@ final class CheckInAttestor: @unchecked Sendable {
                     // Not reached this time; the key may already be known.
                 }
             }
-            let hash = CheckInAttestation.clientDataHash(nonce: nonce, burstId: burstId, sessionId: sessionId, readingsText: readingsText)
-            let assertion = try await service.generateAssertion(keyId, clientDataHash: hash)
-            return .made(CheckInAttestation.input(nonce: nonce, assertion: assertion, keyId: keyId))
+            // The counter rule: one assertion at a time on this key, made
+            // under the store's gate, so a check-in and a batch never race
+            // (the server needs each key's counter to increase).
+            let store = self.store
+            let assertion = try await store.serialized { try await service.generateAssertion(keyId, clientDataHash: hash) }
+            return .made(keyId, assertion)
         } catch {
-            USTrace.log("address check-in attestation not made: \(error)")
+            USTrace.log("address attestation not made: \(error)")
             return isInvalidKey(error) ? .keyRefused : .failed
         }
     }
+
+    /// The counter rule end to end: making an assertion and sending the
+    /// request it signs run between beginSend and endSend, for check-ins and
+    /// batches alike, so a request carrying a lower counter never reaches
+    /// the server after one carrying a higher counter.
+    private let sendGate = AsyncSerialGate()
+
+    /// Contract section 2: the run's attested app. The install's one key is
+    /// registered under the run token before the observation setup call,
+    /// with the key's stored original attestation (the server accepts it
+    /// over any client data) or, when none is stored, a fresh one (kept as
+    /// the key's one attestation). Never throws: a failure only means setup
+    /// answers check_in.
+    func registerForRun(_ register: (String, String) async throws -> Void) async {
+        guard let service, service.isSupported, let (keyId, registration) = try? await keyAndRegistration(service),
+              let attestation = registration ?? store.attestation?.base64EncodedString() else { return }
+        try? await register(keyId, attestation)
+    }
+
+    func beginSend() async { await sendGate.acquire() }
+    func endSend() async { await sendGate.release() }
 
     /// DCError.invalidKey: the key is gone (reinstall, restore, reset).
     private let isInvalidKey: (Error) -> Bool

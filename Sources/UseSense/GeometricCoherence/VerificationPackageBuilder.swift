@@ -53,7 +53,7 @@ final class VerificationPackageBuilder: @unchecked Sendable {
             }
             var frame: [String: Any] = [
                 "frameIndex": i,
-                "timestamp": evidence ? Int64(mesh.captureMs) : mesh.timestampMs,
+                "timestamp": Int64(mesh.captureMs),
                 "shapeParams": fit.shapeParams,
                 "pose": [
                     "yaw": pose.yaw,
