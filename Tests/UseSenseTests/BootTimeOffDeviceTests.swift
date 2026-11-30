@@ -36,6 +36,23 @@ final class BootTimeOffDeviceTests: XCTestCase {
         }
     }
 
+    // MARK: Disk space
+
+    /// Free or total disk space comes from a Disk Space required-reason API;
+    /// none of its reasons allow sending the value off the device.
+    func testNoStorageValuesLeaveTheDevice() {
+        let collector = DeviceSignalCollector()
+        let telemetry = collector.collectDeviceTelemetry()
+        let ci = DeviceTrustSignals.build(collected: collector.collectChannelIntegrity(), telemetry: telemetry)
+        for dict in [telemetry, collector.collectChannelIntegrity(), ci] {
+            let bad = dict.keys.filter { k in
+                let k = k.lowercased()
+                return k.contains("storage") || k.contains("disk") || k.contains("free_space") || k.contains("volume")
+            }
+            XCTAssertTrue(bad.isEmpty, "disk space keys must not leave the device: \(bad)")
+        }
+    }
+
     // MARK: Capture clock
 
     func testCaptureClockStartsAtZeroAndCountsDurations() {
@@ -80,5 +97,42 @@ final class BootTimeOffDeviceTests: XCTestCase {
         let boot = types.first { $0["NSPrivacyAccessedAPIType"] as? String == "NSPrivacyAccessedAPICategorySystemBootTime" }
         XCTAssertNotNil(boot, "the SDK reads the boot clock on device and must declare it")
         XCTAssertEqual(boot?["NSPrivacyAccessedAPITypeReasons"] as? [String], ["35F9.1"])
+    }
+
+    /// The manifest declares exactly the required-reason APIs the SDK uses:
+    /// UserDefaults (debug flags, on device) and the boot clock (durations).
+    /// No Disk Space, File Timestamp or Active Keyboard API is used, so none
+    /// is declared, and the sources must not start using one undeclared.
+    func testPrivacyManifestMatchesRequiredReasonAPIUse() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("Sources/UseSense/Resources/PrivacyInfo.xcprivacy"))
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        let types = try XCTUnwrap(plist["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        var declared: [String: [String]] = [:]
+        for t in types {
+            declared[t["NSPrivacyAccessedAPIType"] as? String ?? ""] = t["NSPrivacyAccessedAPITypeReasons"] as? [String]
+        }
+        XCTAssertEqual(declared, [
+            "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
+            "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"],
+        ])
+
+        let undeclared = ["systemFreeSize", "systemSize", "volumeAvailableCapacity", "volumeTotalCapacity",
+                          "statfs", "statvfs", "NSFileSystemFreeSize", "NSFileSystemSize", "attributesOfFileSystem",
+                          "creationDate", "modificationDate", "contentModificationDate", "fileModificationDate",
+                          "activeInputModes"]
+        let sources = root.appendingPathComponent("Sources/UseSense")
+        let files = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)?
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" } ?? []
+        XCTAssertFalse(files.isEmpty)
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            let code = text.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+            for api in undeclared where code.contains(api) {
+                XCTFail("\(file.lastPathComponent) uses \(api), a required-reason API the manifest does not declare")
+            }
+        }
     }
 }

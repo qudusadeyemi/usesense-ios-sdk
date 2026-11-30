@@ -17,6 +17,11 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   boot-relative presentation time. The LiveSense V4 video is written on a
   timeline that starts at 0. The server already treats these as durations
   and treats a missing uptime as optional.
+- **No disk space leaves the device.** `storage_available_mb` (free space
+  from a Disk Space required-reason API) is no longer sent: none of that
+  API's allowed reasons permit sending the value off the device, and the SDK
+  has no on-device use for it, so nothing is declared. The server treats it
+  as optional.
 - **Privacy manifest declares the System Boot Time API**
   (`NSPrivacyAccessedAPICategorySystemBootTime`, reason 35F9.1). The SDK
   reads the boot clock on device to time capture events and did not declare
