@@ -228,6 +228,24 @@ final class LocationBurstCollectorTests: XCTestCase {
         XCTAssertEqual((CheckInCapture.burst(id: "b", readings: collector.readings, endedAt: clock)["readings"] as? [Any])?.count, 0)
     }
 
+    /// I6: the door photo reads its burst by time, so the collector logs
+    /// every reading, including the ones the burst's best five passed over.
+    func test_logsEveryReadingInArrivalOrder_notOnlyTheBestFive() {
+        let fixer = makeFixer(FakeManager())
+        let collector = LocationBurstCollector(fixer: fixer)
+        collector.start(timeoutMs: 20_000, accuracyTargetM: nil)
+        let t = Date()
+        let accuracies: [Double] = [5, 6, 7, 8, 9, 40, -1]
+        fixer.handleLocations(accuracies.enumerated().map { i, acc in
+            CLLocation(coordinate: .init(latitude: 6.64, longitude: 3.37), altitude: 0, horizontalAccuracy: acc, verticalAccuracy: 0,
+                       timestamp: t.addingTimeInterval(Double(i) * 0.1))
+        })
+        XCTAssertEqual(collector.readings.count, 5, "the burst keeps its best five")
+        XCTAssertEqual(collector.log.map(\.accuracyM), [5, 6, 7, 8, 9, 40], "the log keeps the sixth too; an invalid position is not logged")
+        collector.cancel()
+        XCTAssertEqual(collector.log.count, 6, "kept after cancel")
+    }
+
     func test_cancelKeepsWhatWasHeld() {
         let fixer = makeFixer(FakeManager())
         let collector = LocationBurstCollector(fixer: fixer)
@@ -285,7 +303,21 @@ final class DoorPhotoCaptureTests: XCTestCase {
     func test_aPhotoKeepsOnlyReadingsWithinTenSecondsOfTheShutter() {
         let shutter = Date(timeIntervalSince1970: 1_800_000_000)
         let r = { (dt: TimeInterval) in LocationReading(latitude: 6.64, longitude: 3.37, accuracyM: 10, timestamp: shutter.addingTimeInterval(dt), simulated: false) }
-        XCTAssertEqual(DoorPhotoCapture.readings([r(-11), r(-10), r(0), r(9.9), r(10.5)], shutterAt: shutter).count, 3)
+        // I6: the burst starts at the shutter, so nothing from before it.
+        XCTAssertEqual(DoorPhotoCapture.readings([r(-11), r(-10), r(-3), r(0), r(9.9), r(10.5)], shutterAt: shutter).map(\.timestamp),
+                       [shutter, shutter.addingTimeInterval(9.9)])
+        // The camera's burst and the one started at "Use Photo" can both hold
+        // a reading: it is sent once, oldest first.
+        XCTAssertEqual(DoorPhotoCapture.readings([r(4), r(1), r(4)], shutterAt: shutter).map(\.timestamp),
+                       [shutter.addingTimeInterval(1), shutter.addingTimeInterval(4)])
+    }
+
+    /// I6: "Use Photo" can come long after the shutter; the burst started
+    /// then only covers what is left of the shutter's 10 seconds.
+    func test_theBurstAfterUsePhotoOnlyRunsToTenSecondsAfterTheShutter() {
+        let shutter = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(DoorPhotoCapture.remainingBurstMs(shutterAt: shutter, now: shutter.addingTimeInterval(4)), 6_000)
+        XCTAssertEqual(DoorPhotoCapture.remainingBurstMs(shutterAt: shutter, now: shutter.addingTimeInterval(25)), 0)
     }
 
     func test_shutterTimeComesFromTheCameraWhenItIsSane() {

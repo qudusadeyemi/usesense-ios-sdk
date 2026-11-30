@@ -1026,8 +1026,13 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         model.setStatus("Adding your photo...", good: false)
         let burstId = CheckInCapture.newBurstId()
         #if canImport(CoreLocation)
-        let burst = LocationBurstCollector()
-        burst.start(timeoutMs: DoorPhotoCapture.photoBurstMs, accuracyTargetM: nil)
+        // The burst starts at the shutter, not at "Use Photo": what the
+        // camera's own burst saw since the shutter counts, and a fresh burst
+        // covers whatever is left of the 10 seconds.
+        let seenInCamera = doorCollector?.log ?? []
+        let remainingMs = DoorPhotoCapture.remainingBurstMs(shutterAt: shutterAt, now: Date())
+        let burst: LocationBurstCollector? = remainingMs > 0 ? LocationBurstCollector() : nil
+        burst?.start(timeoutMs: remainingMs, accuracyTargetM: nil)
         #endif
         let client = self.client
         Task { [weak self, weak model] in
@@ -1041,11 +1046,14 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 result = nil
             }
             var readings: [LocationReading] = []
-            var burstEndedAt = Date()
+            var burstEndedAt = shutterAt.addingTimeInterval(DoorPhotoCapture.burstWindowS)
             #if canImport(CoreLocation)
-            readings = await burst.settle(timeoutNs: UInt64(DoorPhotoCapture.photoBurstMs) * 1_000_000)
-            burst.cancel()
-            burstEndedAt = burst.endedAt ?? burstEndedAt
+            if let burst {
+                _ = await burst.settle(timeoutNs: UInt64(remainingMs) * 1_000_000)
+                burst.cancel()
+                burstEndedAt = min(burstEndedAt, burst.endedAt ?? burstEndedAt)
+            }
+            readings = DoorPhotoCapture.readings(seenInCamera + (burst?.log ?? []), shutterAt: shutterAt)
             #endif
             guard let self, let model, self.doorModel === model else { return }
             model.uploading = false

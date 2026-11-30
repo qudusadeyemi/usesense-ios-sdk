@@ -196,6 +196,12 @@ final class LocationBurstCollector {
     /// What the burst holds now. Kept after `cancel`.
     var readings: [LocationReading] { fixer?.heldReadings ?? keptReadings }
     private var keptReadings: [LocationReading] = []
+    /// Every reading with a valid position the fixer was handed, in arrival
+    /// order, the held ones and the ones the burst passed over alike (at
+    /// most `maxLogged`, the newest kept). Kept after `cancel`. The door
+    /// photo takes its readings from here by time, not by accuracy.
+    private(set) var log: [LocationReading] = []
+    static let maxLogged = 120
     private(set) var lastUpdate: LocationFixer.Update?
     private(set) var finished = false
     /// When the burst ended, whatever ended it (the budget, the target, a
@@ -214,6 +220,12 @@ final class LocationBurstCollector {
 
     func start(timeoutMs: Int, accuracyTargetM: Double?) {
         guard let fixer else { return }
+        fixer.onReading = { [weak self] reading in
+            // iOS: a negative accuracy means the position itself is invalid.
+            guard let self, reading.accuracyM.isFinite, reading.accuracyM >= 0 else { return }
+            self.log.append(reading)
+            if self.log.count > Self.maxLogged { self.log.removeFirst(self.log.count - Self.maxLogged) }
+        }
         fixer.start(timeoutMs: timeoutMs, accuracyTargetM: accuracyTargetM) { [weak self] update in
             guard let self else { return }
             self.lastUpdate = update

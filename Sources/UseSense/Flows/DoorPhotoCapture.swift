@@ -131,10 +131,27 @@ enum DoorPhotoCapture {
     }
     #endif
 
-    /// The readings tied to a photo: those taken within 10 seconds of the
-    /// shutter, either side.
+    /// The readings tied to a photo (contract: its burst starts at the
+    /// shutter and runs up to 10 s): those taken from the shutter to 10
+    /// seconds after it, never before it, each once, oldest first. The camera
+    /// can sit on its review screen ("Use Photo") for a while, so these come
+    /// from what the camera's own burst saw after the shutter as well as the
+    /// burst started once the photo was picked.
     static func readings(_ all: [LocationReading], shutterAt: Date) -> [LocationReading] {
-        all.filter { abs($0.timestamp.timeIntervalSince(shutterAt)) <= burstWindowS }
+        var seen = Set<String>()
+        return all
+            .filter {
+                let dt = $0.timestamp.timeIntervalSince(shutterAt)
+                return dt >= 0 && dt <= burstWindowS
+            }
+            .sorted { $0.timestamp < $1.timestamp }
+            .filter { seen.insert("\($0.timestamp.timeIntervalSince1970)|\($0.latitude)|\($0.longitude)").inserted }
+    }
+
+    /// How long the burst started at "Use Photo" still has to run: up to 10
+    /// seconds after the shutter, nothing once that has passed.
+    static func remainingBurstMs(shutterAt: Date, now: Date) -> Int {
+        max(0, Int((shutterAt.addingTimeInterval(burstWindowS).timeIntervalSince(now) * 1000).rounded(.down)))
     }
 
     /// One photo taken and uploaded.

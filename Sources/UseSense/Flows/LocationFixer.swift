@@ -150,10 +150,16 @@ final class LocationFixer: NSObject, CLLocationManagerDelegate {
     /// True once the burst has ended, whatever ended it.
     var hasFinished: Bool { finished }
 
+    /// Every reading delivered while the burst samples, kept or not, in the
+    /// order it arrived. Observation only: it changes nothing the burst does.
+    /// The door photo uses it to find the readings taken after a shutter.
+    var onReading: ((LocationReading) -> Void)?
+
     /// Stops the burst without reporting anything further.
     func cancel() {
         finished = true
         onUpdate = nil
+        onReading = nil
         stop()
     }
 
@@ -219,8 +225,10 @@ final class LocationFixer: NSObject, CLLocationManagerDelegate {
         let approximate = isApproximate
         let now = environment.now()
         for location in locations {
+            let reading = LocationCapture.reading(from: location)
+            onReading?(reading)
             burst.add(
-                LocationCapture.reading(from: location),
+                reading,
                 now: now,
                 maxAgeS: LocationBurst.maxAge(approximate: approximate)
             )
