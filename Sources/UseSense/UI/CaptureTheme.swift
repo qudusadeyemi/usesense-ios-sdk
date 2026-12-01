@@ -311,12 +311,25 @@ final class CaptureBrandStore: ObservableObject {
         systemDark = dark
         bump()
     }
+
+    /// Brings the theme in line with the system appearance at once, while
+    /// the root's environment is resolved and before any capture view reads
+    /// it, so the first frame never shows the other scheme. Observers are
+    /// told on the next turn (publishing inside a view update is not
+    /// allowed). Main thread only.
+    func adopt(systemDark dark: Bool) {
+        guard dark != systemDark else { return }
+        systemDark = dark
+        theme = CaptureTheme.current(systemDark: dark)
+        DispatchQueue.main.async { self.revision &+= 1 }
+    }
 }
 
 /// Resolves the theme at the root of the capture screens. Page system
 /// controls (pickers, alerts) follow the page mode. The system appearance is
-/// read inside `transformEnvironment` (no `@Environment` property) and handed
-/// to the store, which every capture view observes.
+/// read inside `transformEnvironment` (no `@Environment` property), handed
+/// to the store at once and replaced by the page mode, so the first frame
+/// already has the presenting view's scheme.
 struct CaptureThemeRoot<Content: View>: View {
     @ObservedObject private var store = CaptureBrandStore.shared
     @ViewBuilder let content: () -> Content
@@ -324,12 +337,9 @@ struct CaptureThemeRoot<Content: View>: View {
     var body: some View {
         let store = self.store
         content()
-            .environment(\.colorScheme, store.theme.colorScheme)
             .transformEnvironment(\.colorScheme) { scheme in
-                let dark = scheme == .dark
-                if dark != store.systemDark {
-                    DispatchQueue.main.async { store.setSystemDark(dark) }
-                }
+                store.adopt(systemDark: scheme == .dark)
+                scheme = store.theme.colorScheme
             }
     }
 }
