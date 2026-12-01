@@ -133,6 +133,8 @@ struct AddressProgress: Equatable {
         let opensAt: Date?
         let closesAt: Date?
         let availableNow: Bool
+        /// Phase 2b: the door scan block, when the server offers one here.
+        var scan: Data? = nil
     }
 
     let windowId: String
@@ -202,7 +204,8 @@ struct AddressProgress: Equatable {
                 kind: (next["kind"] as? String) ?? "none",
                 opensAt: date(next["opens_at"]),
                 closesAt: date(next["closes_at"]),
-                availableNow: (next["available_now"] as? Bool) ?? false
+                availableNow: (next["available_now"] as? Bool) ?? false,
+                scan: UseSenseDoorScan.block(next["scan"])
             ),
             headlineKey: r["headline_key"] as? String,
             stopCode: r["stop_code"] as? String,

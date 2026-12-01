@@ -383,6 +383,10 @@ final class AddressModule {
             guard let self, let host, let model else { return }
             self.presentCheckIn(over: host, model: model)
         }
+        model.startDoorScan = { [weak self, weak host, weak model] in
+            guard let self, let host, let model else { return }
+            self.presentDoorScan(over: host, model: model)
+        }
         FlowsRunnerViewController.topPresenter(from: presenter).present(host, animated: true)
         pendingPrompt = nil
         Task { await model.load() }
@@ -548,6 +552,16 @@ final class AddressModule {
         }
     }
 
+    /// Phase 2b out of a run: the scan calls the window's routes itself.
+    func presentDoorScan(over host: UIViewController, model: AddressProgressModel) {
+        guard let token = model.shownToken, let id = token.windowId else { return }
+        let window = [client(for: token).baseURL.absoluteString, token.token, id]
+        UseSenseDoorScan.provider?.scan(from: host, scan: model.doorScan ?? Data(), run: nil, window: window) { [weak model] sent in
+            model?.checkInFinished(message: sent ? "Your door scan was sent." : "The door scan was not sent.")
+            Task { await model?.load() }
+        }
+    }
+
     /// The existing face capture against a session the caller minted, as
     /// the Flows runner builds it (no result screen of its own).
     static func captureViewController(
@@ -624,6 +638,10 @@ final class AddressProgressModel: ObservableObject {
     @Published private(set) var countdownDeadline: Date?
     var close: () -> Void = {}
     var startCheckIn: () -> Void = {}
+    var startDoorScan: () -> Void = {}
+    /// Phase 2b: the scan block when the door is next, set with `progress`.
+    private(set) var doorScan: Data?
+    var offersDoorScan: Bool { UseSenseDoorScan.offers(doorScan) }
     /// The link or reminder that opened the screen, read once.
     var prompt: AddressPrompt?
 
@@ -706,6 +724,7 @@ final class AddressProgressModel: ObservableObject {
         }
         do {
             let p = try await module.client(for: token).progress(token: token)
+            doorScan = p.nextAction.kind == "door_capture" ? p.nextAction.scan : nil
             progress = p
             if let windowId = token.windowId {
                 module.store.annotate(windowId: windowId, area: p.subjectArea, region: p.subjectRegion, operatorName: p.operatorName)
@@ -956,8 +975,9 @@ struct AddressProgressScreen: View {
                 ?? AddressProgressCopy.nextAction(p.nextAction, profile: p.profile).map({ Text($0) }) {
                 card {
                     next.font(.usBody(15)).foregroundColor(USColors.foreground)
-                    if model.offersCheckIn {
-                        USButton("Check in now", variant: .primary, size: .small, fullWidth: false, isLoading: model.checkInBusy) { model.startCheckIn() }
+                    if model.offersCheckIn || model.offersDoorScan {
+                        USButton(model.offersCheckIn ? "Check in now" : "Scan your door", variant: .primary, size: .small, fullWidth: false,
+                                 isLoading: model.checkInBusy) { model.offersCheckIn ? model.startCheckIn() : model.startDoorScan() }
                     }
                 }
             }

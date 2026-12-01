@@ -28,6 +28,9 @@ enum FlowRunnerCapability {
     static let checkInV1 = "check_in_v1"
     /// The `door` capture kind, photo route (9.6).
     static let doorPhotoV1 = "door_photo_v1"
+    /// The door scan (Phase 2b): only with UseSenseAR registered on a phone
+    /// that can scan.
+    static let doorScanV1 = "door_scan_v1"
 
     /// The Info.plist key iOS needs before it will show the when-in-use
     /// location prompt.
@@ -51,6 +54,8 @@ enum FlowRunnerCapability {
         var hasMotion: Bool = false
         /// The host said it holds the Access Wi-Fi Information entitlement.
         var wifiEntitled: Bool = false
+        /// UseSenseAR is registered and reports `scan` or `scan_depth`.
+        var canScan: Bool = false
     }
 
     /// The kinds that existed before Human at Address: `location_v1` is
@@ -86,6 +91,7 @@ enum FlowRunnerCapability {
         #endif
         if host.hasCameraPurposeString && host.hasRearCamera {
             all.append(doorPhotoV1)
+            if host.canScan { all.append(doorScanV1) }
         }
         #if canImport(CoreLocation)
         // Phase 2: observation, visits, activity when Motion can work,
@@ -128,6 +134,7 @@ enum FlowRunnerCapability {
             hasFrontCamera: front,
             hasRearCamera: rear
         )
+        host.canScan = UseSenseDoorScan.capability != "photo"
         #if canImport(UIKit) && canImport(CoreLocation) && canImport(UserNotifications)
         host.canObserve = ObservationRuntime.isConfigured && ObservationHost.hasPurposeStrings()
         #if canImport(CoreMotion)

@@ -402,6 +402,8 @@ public struct FlowRunView {
     /// A check-in's result, at the top level of the advance response
     /// (`check_in: {result, unit_date?, message_key}`).
     var checkIn: CheckInResult? = nil
+    /// Phase 2b: a door scan's answer, `door` at the top level.
+    public internal(set) var door: [String: Any]? = nil
 
     /// The dashboard branding layer for the run. Every field is optional: a
     /// value the operator never configured is nil, never a built-in default
@@ -448,6 +450,7 @@ public struct FlowRunView {
         }
         var view = FlowRunView(id: id, state: state, outcome: outcome, cursorStepId: cursor, environment: environment, pendingAction: action, branding: branding)
         view.checkIn = CheckInResult.decode(root["check_in"])
+        view.door = root["door"] as? [String: Any]
         return view
     }
 }

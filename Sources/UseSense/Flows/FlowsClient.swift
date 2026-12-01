@@ -260,7 +260,7 @@ public final class FlowsClient: @unchecked Sendable {
     /// D1: registers the check-in's App Attest key with the run's
     /// organisation (`{key_id, attestation}`; 200, or 422
     /// attestation_invalid).
-    func registerAppAttestKey(keyId: String, attestation: String) async throws {
+    @_spi(UseSenseAR) public func registerAppAttestKey(keyId: String, attestation: String) async throws {
         let request = try makeRequest(method: "POST", suffix: "/address/attestation/app-attest-key",
                                       body: CheckInAttestation.registrationBody(keyId: keyId, attestation: attestation))
         _ = try await sendAllowingEmpty(request)
@@ -268,7 +268,7 @@ public final class FlowsClient: @unchecked Sendable {
 
     /// Records a consent grant made on our own explanation screen (PR-1,
     /// PR-3). The route answers 204.
-    func recordAddressConsent(_ purpose: AddressConsent.Purpose) async throws {
+    @_spi(UseSenseAR) public func recordAddressConsent(_ purpose: AddressConsent.Purpose) async throws {
         let request = try makeRequest(method: "POST", suffix: "/address/consents", body: AddressConsent.body(purpose))
         _ = try await sendAllowingEmpty(request)
     }

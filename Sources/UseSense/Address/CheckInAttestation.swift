@@ -129,15 +129,17 @@ enum CheckInAttestation {
 
 /// Makes the check-in's attestation. Never throws: nil means "send the
 /// check-in without one".
-final class CheckInAttestor: @unchecked Sendable {
+/// Exposed to UseSenseAR (SPI) so the door scan signs with the same key
+/// through the same gate.
+@_spi(UseSenseAR) public final class CheckInAttestor: @unchecked Sendable {
     /// Registers the key (`key_id`, base64 attestation) with the scope's
     /// organisation through the run's or the window's route.
-    typealias Register = @Sendable (_ keyId: String, _ attestation: String) async throws -> Void
+    @_spi(UseSenseAR) public typealias Register = @Sendable (_ keyId: String, _ attestation: String) async throws -> Void
 
     #if canImport(DeviceCheck)
-    static let shared = CheckInAttestor(service: DCAppAttestService.shared, store: .shared)
+    @_spi(UseSenseAR) public static let shared = CheckInAttestor(service: DCAppAttestService.shared, store: .shared)
     #else
-    static let shared = CheckInAttestor(service: nil, store: .shared)
+    @_spi(UseSenseAR) public static let shared = CheckInAttestor(service: nil, store: .shared)
     #endif
 
     /// The server code for a registration that did not verify.
@@ -208,7 +210,7 @@ final class CheckInAttestor: @unchecked Sendable {
     /// Phase 2 (contract section 6): an assertion with the same key over
     /// any clientDataHash (a batch's SHA-256(B)), or nil. Never throws, never
     /// blocks an upload.
-    func assertion(clientDataHash hash: Data, scope: String, register: Register) async -> (keyId: String, assertion: Data)? {
+    @_spi(UseSenseAR) public func assertion(clientDataHash hash: Data, scope: String, register: Register) async -> (keyId: String, assertion: Data)? {
         guard let service, service.isSupported else { return nil }
         for round in 0..<2 {
             switch await attempt(service, hash: hash, scope: scope, register: register) {
@@ -277,8 +279,8 @@ final class CheckInAttestor: @unchecked Sendable {
         try? await register(keyId, attestation)
     }
 
-    func beginSend() async { await sendGate.acquire() }
-    func endSend() async { await sendGate.release() }
+    @_spi(UseSenseAR) public func beginSend() async { await sendGate.acquire() }
+    @_spi(UseSenseAR) public func endSend() async { await sendGate.release() }
 
     /// DCError.invalidKey: the key is gone (reinstall, restore, reset).
     private let isInvalidKey: (Error) -> Bool

@@ -607,11 +607,17 @@ final class ConsentGate {
     }
 }
 
-enum AddressConsent {
-    struct Purpose: Equatable {
+@_spi(UseSenseAR) public enum AddressConsent {
+    public struct Purpose: Equatable {
         let key: String
         let textVersion: String
         let screenId: String
+
+        public init(key: String, textVersion: String, screenId: String) {
+            self.key = key
+            self.textVersion = textVersion
+            self.screenId = screenId
+        }
     }
 
     static let claim = Purpose(key: "address.claim", textVersion: "ios-address-claim-1", screenId: "ios/address/claim-intro")

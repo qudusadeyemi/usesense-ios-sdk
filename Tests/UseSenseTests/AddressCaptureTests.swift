@@ -1,6 +1,6 @@
 import XCTest
 import UIKit
-@testable import UseSenseSDK
+@_spi(UseSenseAR) @testable import UseSenseSDK
 
 /// The `address` capture kind (address_capture_v1): decoding, the country
 /// profile, the sanity nudges, the opening hours and the exact advance

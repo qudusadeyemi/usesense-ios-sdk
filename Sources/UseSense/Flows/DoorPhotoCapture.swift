@@ -28,6 +28,9 @@ public struct DoorPhotoCaptureSpec: Sendable, Equatable {
     public let minPhotos: Int
     /// DR-15: at most three.
     public let maxPhotos: Int
+    /// Phase 2b: the action's `scan` block (numbers), when the server offers
+    /// a scan.
+    var scan: Data? = nil
 
     public init(toolId: String? = nil, minPhotos: Int = 1, maxPhotos: Int = 3) {
         let maxP = min(max(maxPhotos, 1), 3)
@@ -37,11 +40,13 @@ public struct DoorPhotoCaptureSpec: Sendable, Equatable {
     }
 
     static func decode(_ raw: [String: Any]) -> DoorPhotoCaptureSpec {
-        DoorPhotoCaptureSpec(
+        var spec = DoorPhotoCaptureSpec(
             toolId: raw["toolId"] as? String,
             minPhotos: ((raw["min_photos"] ?? raw["minPhotos"]) as? NSNumber)?.intValue ?? 1,
             maxPhotos: ((raw["max_photos"] ?? raw["maxPhotos"]) as? NSNumber)?.intValue ?? 3
         )
+        spec.scan = UseSenseDoorScan.block(raw["scan"])
+        return spec
     }
 }
 
