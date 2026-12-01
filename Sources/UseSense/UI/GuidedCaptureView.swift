@@ -63,7 +63,8 @@ struct GuidedCaptureView<Camera: View>: View {
 
     @State private var scanStartedAt: Date
     @State private var showHelp = false
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
     @State private var cameraBlurred = false
     private let fixedDate: Date?
 
@@ -290,7 +291,8 @@ struct CaptureTopBar: View {
     let onBack: () -> Void
     var onHelp: (() -> Void)?
     var onPage = false
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         HStack {
@@ -575,7 +577,8 @@ struct GuidedUploadView: View {
     var field: ContourDepthField?
     let onBack: () -> Void
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
     private var colors: CaptureColors { theme.camera }
 
     var body: some View {

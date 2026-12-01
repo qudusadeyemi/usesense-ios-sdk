@@ -109,7 +109,8 @@ struct GuidedChallengeView<Camera: View>: View {
     let onBack: () -> Void
 
     @State private var showHelp = false
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     private var ringColor: Color {
         if done { return theme.camera.success.color }
@@ -350,7 +351,8 @@ struct GuidedSheet: View {
     var busy = false
     var onPrimary: () -> Void = {}
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -421,7 +423,8 @@ struct PrimaryCaptureButton: View {
     var busy = false
     let action: () -> Void
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         let ink = theme.buttonOutlined ? theme.primaryColor : theme.onPrimary
@@ -450,7 +453,8 @@ struct SecondaryCaptureButton: View {
     var busy = false
     let action: () -> Void
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         Button(action: action) {
@@ -472,7 +476,8 @@ struct SecondaryCaptureButton: View {
 
 /// The page background: colour, then the brand image (cover) when set.
 struct CapturePageBackground: View {
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         ZStack {
@@ -493,7 +498,8 @@ struct CapturePageBackground: View {
 /// The brand lockup on page-surface screens: the logo, or the display name
 /// as text when there is no logo. Placement `none` hides it.
 struct CaptureLogoHeader: View {
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         if theme.logoPlacement != .none, theme.logoURL != nil || theme.displayName != nil {
@@ -529,7 +535,8 @@ struct CaptureLogoHeader: View {
 /// the fixed 50% white; on a page it takes the page's muted colour so it reads.
 struct CapturePoweredBy: View {
     var onCamera: Bool
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         Text("Powered by Sense")
@@ -552,7 +559,8 @@ struct GuidedPageView: View {
     var onClose: (() -> Void)?
     var busySecondary = false
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -640,7 +648,8 @@ struct GuidedPageView: View {
 
 /// The loader: spinner (primary), dots or bar, or the brand's own image.
 struct CaptureLoader: View {
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
     @State private var phase = false
 
     var body: some View {
@@ -696,7 +705,8 @@ struct CaptureLoader: View {
 /// "Getting ready": the page while the session starts.
 struct CaptureLoadingView: View {
     var title: String = CaptureScreenCopy.gettingReady
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         ZStack {
@@ -725,7 +735,8 @@ struct CaptureDialog<Buttons: View>: View {
     let title: String
     let message: String
     @ViewBuilder let buttons: () -> Buttons
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         ZStack {
@@ -764,7 +775,8 @@ struct CaptureDialogButton: View {
     let title: String
     var primary: Bool
     let action: () -> Void
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: min(theme.buttonRadius, 22), style: .continuous)
