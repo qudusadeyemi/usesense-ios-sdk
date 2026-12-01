@@ -98,3 +98,91 @@ final class DoorScanHookTests: XCTestCase {
         XCTAssertNil(AddressProgress.decode(["window_id": "w", "next_action": ["kind": "door_capture"]])?.nextAction.scan)
     }
 }
+
+/// Door capture out of a run (contract section 6): the window's routes.
+final class AddressDoorRoutesTests: XCTestCase {
+    private let base = URL(string: "https://api.usesense.ai")!
+    private let token = AddressToken(token: "obs_secret", windowId: "win_1", claimId: nil, expiresAt: nil, firstSeenAt: Date(), apiBaseURL: "https://api.usesense.ai")
+
+    private func client(status: Int = 200, body: Any?, captured: LockedBox<URLRequest>) -> AddressModuleClient {
+        AddressModuleClient(baseURL: base) { request in
+            captured.set(request)
+            let data = try body.map { try JSONSerialization.data(withJSONObject: $0) } ?? Data()
+            return (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        }
+    }
+
+    func testProgressAnnouncesCapabilities() async throws {
+        let captured = LockedBox<URLRequest>()
+        let c = client(body: ["window_id": "win_1", "next_action": ["kind": "door_capture", "scan": ["retries_left": 2]]], captured: captured)
+        let p = try await c.progress(token: token, caps: ["door_photo_v1", "door_scan_v1"])
+        XCTAssertNotNil(p.nextAction.scan)
+        let url = try XCTUnwrap(captured.value?.url)
+        XCTAssertEqual(url.path, "/v1/address/windows/win_1/progress")
+        XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                       [URLQueryItem(name: "caps", value: "door_photo_v1,door_scan_v1")])
+    }
+
+    func testFrontageUploadIsMultipartFileAndCaptureMethodCamera() async throws {
+        let captured = LockedBox<URLRequest>()
+        let id = try await client(body: ["document_id": "doc_1"], captured: captured).frontageUpload(token: token, jpeg: Data([0xFF, 0xD8]), captureMethod: "camera")
+        XCTAssertEqual(id, "doc_1")
+        let r = try XCTUnwrap(captured.value)
+        XCTAssertEqual(r.url?.path, "/v1/address/windows/win_1/frontage-uploads")
+        XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer obs_secret")
+        XCTAssertTrue(r.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("multipart/form-data; boundary=") == true)
+        let text = String(decoding: r.httpBody ?? Data(), as: UTF8.self)
+        XCTAssertTrue(text.contains("name=\"captureMethod\"\r\n\r\ncamera\r\n"))
+        XCTAssertTrue(text.contains("name=\"file\"; filename=\"frontage.jpg\"\r\nContent-Type: image/jpeg"))
+    }
+
+    func testDoorCaptureSendsThePhotoAnswer() async throws {
+        let captured = LockedBox<URLRequest>()
+        let c = client(body: ["outcome": "accepted", "message_key": "door.photos_received", "rescan_allowed": false, "retries_left": 0], captured: captured)
+        let inputs = DoorPhotoCapture.buildInputs([], cameraError: .unavailable)
+        let answer = try await c.doorCapture(token: token, body: inputs)
+        XCTAssertEqual(captured.value?.url?.path, "/v1/address/windows/win_1/door-captures")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: captured.value?.httpBody ?? Data()) as? [String: Any])
+        XCTAssertEqual(body["capability"] as? String, "photo")
+        XCTAssertEqual(body["camera_error"] as? String, "unavailable")
+        XCTAssertEqual(AddressDoorWords.message(answer["message_key"] as? String), "Thank you. We've received your photos.")
+    }
+
+    func testDoorCaptureRefusalKeepsTheServerCode() async {
+        let captured = LockedBox<URLRequest>()
+        do {
+            _ = try await client(status: 409, body: ["error": "no", "code": "door_not_pending"], captured: captured).doorCapture(token: token, body: [:])
+            XCTFail("expected a throw")
+        } catch let e as FlowError {
+            XCTAssertEqual(e.serverCode, "door_not_pending")
+            XCTAssertEqual(AddressDoorWords.refusal(e), "Your door doesn't need to be captured now.")
+        } catch { XCTFail("\(error)") }
+    }
+
+    func testMessageKeyWording() {
+        let generic = AddressDoorWords.message("door.new_key")
+        for key in ["door.photos_received", "door.camera_unavailable", "door.scan_accepted", "door.scan_received", "door.scan_photos_only"] {
+            XCTAssertNotEqual(AddressDoorWords.message(key), generic, key)
+            XCTAssertFalse(AddressDoorWords.message(key).lowercased().contains("blur"))
+        }
+        XCTAssertEqual(AddressDoorWords.message(nil), generic)
+        XCTAssertTrue(AddressDoorWords.message("door.camera_unavailable").contains("camera"))
+    }
+}
+
+/// No SwiftUI `@Environment` read in the core (its inlined getter puts an
+/// os_log string on its own page of the framework, SDK-1).
+final class CoreSizeGuardTests: XCTestCase {
+    func testNoEnvironmentPropertyReads() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/UseSense")
+        let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
+        var checked = 0
+        for url in files where url.pathExtension == "swift" {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertFalse(text.contains("@SwiftUI.Environment(") || text.contains("@Environment("), url.lastPathComponent)
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 50)
+    }
+}

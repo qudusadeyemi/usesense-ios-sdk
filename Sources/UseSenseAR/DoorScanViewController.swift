@@ -26,7 +26,9 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
     private let done: (Bool) -> Void
     /// Scans this phone sent for the step (the payload's `retry`).
     private var sentHere = 0
-    private var sentAny = false
+    /// The server took a scan as the door capture (accepted, received or
+    /// with no checks): no photos are needed.
+    private var answered = false
     private var finished = false
 
     private var stage: Stage = .intro
@@ -381,7 +383,6 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
                 }
                 let answer = try await DoorScanSubmission.send(core, scanId: scanId, capability: capability, text: text)
                 sentHere += 1
-                sentAny = true
                 handle(answer)
             } catch {
                 showNotSent(error)
@@ -402,6 +403,7 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
         stage = .answer
         switch answer.next {
         case .done:
+            answered = true
             show(title: "Thank you", body: answer.message, primary: ("Continue", { [weak self] in self?.finish() }), secondary: nil)
         case .offerRescan:
             limits.retriesLeft = answer.retriesLeft
@@ -421,9 +423,9 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
         location.stopUpdatingHeading()
         altimeter.stopRelativeAltitudeUpdates()
         if stage == .walking { UIApplication.shared.isIdleTimerDisabled = idleTimerWas }
-        let sent = sentAny
+        let answered = self.answered
         let done = self.done
-        dismiss(animated: true) { done(sent) }
+        dismiss(animated: true) { done(answered) }
     }
 
     // MARK: Sensors

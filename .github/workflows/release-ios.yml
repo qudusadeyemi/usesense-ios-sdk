@@ -105,6 +105,35 @@ jobs:
           name: UseSenseSDK-xcframework
           path: build/UseSenseSDK.xcframework.zip
 
+      # The optional door scan (UseSenseAR), the only framework linking ARKit.
+      - name: Archive UseSenseAR (device and simulator)
+        run: |
+          for dest in "generic/platform=iOS:ar-ios" "generic/platform=iOS Simulator:ar-sim"; do
+            xcodebuild archive \
+              -project XCFrameworkBuild/UseSenseSDK.xcodeproj \
+              -scheme UseSenseAR \
+              -configuration Release \
+              -destination "${dest%%:*}" \
+              -archivePath "build/${dest##*:}.xcarchive" \
+              SKIP_INSTALL=NO \
+              BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+              CODE_SIGNING_ALLOWED=NO
+          done
+
+      - name: Create and zip UseSenseAR XCFramework
+        run: |
+          xcodebuild -create-xcframework \
+            -framework build/ar-ios.xcarchive/Products/Library/Frameworks/UseSenseAR.framework \
+            -framework build/ar-sim.xcarchive/Products/Library/Frameworks/UseSenseAR.framework \
+            -output build/UseSenseAR.xcframework
+          cd build && zip -r UseSenseAR.xcframework.zip UseSenseAR.xcframework
+
+      - name: Upload UseSenseAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UseSenseAR-xcframework
+          path: build/UseSenseAR.xcframework.zip
+
   create-release:
     name: Create GitHub Release
     runs-on: macos-15
@@ -117,6 +146,11 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: UseSenseSDK-xcframework
+          path: build/
+      - name: Download UseSenseAR XCFramework
+        uses: actions/download-artifact@v4
+        with:
+          name: UseSenseAR-xcframework
           path: build/
       - name: Download patched MediaPipe bundle
         uses: actions/download-artifact@v4
@@ -131,6 +165,7 @@ jobs:
           generate_release_notes: true
           files: |
             build/UseSenseSDK.xcframework.zip
+            build/UseSenseAR.xcframework.zip
             build/UseSenseMediaPipe.xcframeworks.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -205,4 +240,28 @@ jobs:
             sleep 30
           done
           echo "::error::UseSenseSDK $VER failed to publish after 3 attempts"
+          exit 1
+
+  publish-ar:
+    name: Publish UseSenseAR to CocoaPods
+    runs-on: macos-15
+    needs: publish-sdk
+    # After UseSenseSDK, which it depends on. Same guards as the other pushes.
+    steps:
+      - uses: actions/checkout@v4
+      - name: Push UseSenseAR to CocoaPods Trunk
+        env:
+          COCOAPODS_TRUNK_TOKEN: ${{ secrets.COCOAPODS_TRUNK_TOKEN }}
+        run: |
+          VER=$(grep -m1 's.version' UseSenseAR.podspec | sed -E "s/.*'([^']+)'.*/\1/")
+          on_trunk() { pod trunk info UseSenseAR 2>/dev/null | grep -qF -- "- $VER ("; }
+          if on_trunk; then echo "UseSenseAR $VER already on trunk; skipping."; exit 0; fi
+          for attempt in 1 2 3; do
+            echo "Attempt $attempt: pod trunk push UseSenseAR $VER"
+            if pod trunk push UseSenseAR.podspec --allow-warnings --synchronous --skip-import-validation; then exit 0; fi
+            sleep 30
+            if on_trunk; then echo "UseSenseAR $VER landed on trunk despite the error; treating as success."; exit 0; fi
+            sleep 30
+          done
+          echo "::error::UseSenseAR $VER failed to publish after 3 attempts"
           exit 1

@@ -425,6 +425,14 @@ if the app is left. Three photos taken on the way (960 px, quality 80, no
 EXIF) and the path are sent; no video leaves the phone. `UseSenseAR` carries
 its own privacy manifest and reads no required-reason API.
 
+Out of a run, the progress screen (`UseSenseAddress.open(from:)`) offers
+"Show us your door" when the door capture is the next action: the scan when
+`UseSenseAR` is registered and the server offers it, and frontage photos
+(one to three from the in-app camera) otherwise, or when the scan is
+declined or fails. Photos need no extra module. Manual (XCFramework)
+installs add `UseSenseAR.xcframework` from the same release next to
+`UseSenseSDK.xcframework`.
+
 ### Address module (first cut)
 
 `UseSenseAddress` keeps the address check's token in the Keychain, shows the

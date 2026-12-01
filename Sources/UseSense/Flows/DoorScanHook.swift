@@ -25,8 +25,9 @@ public protocol DoorScanProvider: AnyObject {
     /// Runs the scan over `presenter`. In a run `run` is the run's client;
     /// out of a run `window` is `[api base URL, observation token, window
     /// id]`. `done` runs on the main thread once the scan's screens are
-    /// gone: true when a scan answer reached the server, false otherwise
-    /// (the core then takes photos where it can).
+    /// gone: true when the server took a scan as the door capture, false
+    /// otherwise (declined, failed, refused or photos asked for): the core
+    /// then takes frontage photos.
     func scan(from presenter: UIViewController, scan: Data, run: FlowsClient?, window: [String]?, done: @escaping (Bool) -> Void)
 }
 #endif

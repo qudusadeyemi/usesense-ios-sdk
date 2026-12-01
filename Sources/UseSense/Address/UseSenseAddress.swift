@@ -383,9 +383,9 @@ final class AddressModule {
             guard let self, let host, let model else { return }
             self.presentCheckIn(over: host, model: model)
         }
-        model.startDoorScan = { [weak self, weak host, weak model] in
+        model.startDoorCapture = { [weak self, weak host, weak model] in
             guard let self, let host, let model else { return }
-            self.presentDoorScan(over: host, model: model)
+            self.presentDoorCapture(over: host, model: model)
         }
         FlowsRunnerViewController.topPresenter(from: presenter).present(host, animated: true)
         pendingPrompt = nil
@@ -552,13 +552,28 @@ final class AddressModule {
         }
     }
 
-    /// Phase 2b out of a run: the scan calls the window's routes itself.
-    func presentDoorScan(over host: UIViewController, model: AddressProgressModel) {
+    /// Phase 2b out of a run: the scan when UseSenseAR is registered and the
+    /// server offers it (the scan calls the window's routes itself), else, or
+    /// when the scan is declined or fails, frontage photos.
+    func presentDoorCapture(over host: UIViewController, model: AddressProgressModel) {
         guard let token = model.shownToken, let id = token.windowId else { return }
-        let window = [client(for: token).baseURL.absoluteString, token.token, id]
-        UseSenseDoorScan.provider?.scan(from: host, scan: model.doorScan ?? Data(), run: nil, window: window) { [weak model] sent in
-            model?.checkInFinished(message: sent ? "Your door scan was sent." : "The door scan was not sent.")
-            Task { await model?.load() }
+        let client = self.client(for: token)
+        let photos = { [weak host, weak model] in
+            guard let host else { return }
+            AddressDoorPhotos(client: client, token: token) { message in
+                if let message { model?.checkInFinished(message: message) }
+                Task { await model?.load() }
+            }.present(over: host)
+        }
+        guard UseSenseDoorScan.offers(model.doorScan), let provider = UseSenseDoorScan.provider else { return photos() }
+        let window = [client.baseURL.absoluteString, token.token, id]
+        provider.scan(from: host, scan: model.doorScan ?? Data(), run: nil, window: window) { [weak model] sent in
+            if sent {
+                model?.checkInFinished(message: "Your door scan was sent.")
+                Task { await model?.load() }
+            } else {
+                photos()
+            }
         }
     }
 
@@ -638,10 +653,11 @@ final class AddressProgressModel: ObservableObject {
     @Published private(set) var countdownDeadline: Date?
     var close: () -> Void = {}
     var startCheckIn: () -> Void = {}
-    var startDoorScan: () -> Void = {}
-    /// Phase 2b: the scan block when the door is next, set with `progress`.
+    var startDoorCapture: () -> Void = {}
+    /// Phase 2b: the door is the next action (photos always, the scan when
+    /// offered), and its scan block, set with `progress`.
+    private(set) var doorNext = false
     private(set) var doorScan: Data?
-    var offersDoorScan: Bool { UseSenseDoorScan.offers(doorScan) }
     /// The link or reminder that opened the screen, read once.
     var prompt: AddressPrompt?
 
@@ -724,7 +740,8 @@ final class AddressProgressModel: ObservableObject {
         }
         do {
             let p = try await module.client(for: token).progress(token: token)
-            doorScan = p.nextAction.kind == "door_capture" ? p.nextAction.scan : nil
+            doorNext = p.nextAction.kind == "door_capture" && !p.isEnded
+            doorScan = doorNext ? p.nextAction.scan : nil
             progress = p
             if let windowId = token.windowId {
                 module.store.annotate(windowId: windowId, area: p.subjectArea, region: p.subjectRegion, operatorName: p.operatorName)
@@ -975,9 +992,9 @@ struct AddressProgressScreen: View {
                 ?? AddressProgressCopy.nextAction(p.nextAction, profile: p.profile).map({ Text($0) }) {
                 card {
                     next.font(.usBody(15)).foregroundColor(USColors.foreground)
-                    if model.offersCheckIn || model.offersDoorScan {
-                        USButton(model.offersCheckIn ? "Check in now" : "Scan your door", variant: .primary, size: .small, fullWidth: false,
-                                 isLoading: model.checkInBusy) { model.offersCheckIn ? model.startCheckIn() : model.startDoorScan() }
+                    if model.offersCheckIn || model.doorNext {
+                        USButton(model.offersCheckIn ? "Check in now" : "Show us your door", variant: .primary, size: .small, fullWidth: false,
+                                 isLoading: model.checkInBusy) { model.offersCheckIn ? model.startCheckIn() : model.startDoorCapture() }
                     }
                 }
             }

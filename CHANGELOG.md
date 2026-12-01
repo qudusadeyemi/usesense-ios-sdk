@@ -6,6 +6,13 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- **Capture screens read their theme from one observed store** instead of a
+  SwiftUI `@Environment` property in each view. Same theme and the same
+  re-theming on branding or appearance changes; the framework is about 85 KB
+  smaller, because SwiftUI's inlined environment getter put a log string on a
+  16 KB page of its own.
+
 ### Added
 - **Door scan, optional `UseSenseAR` product and pod (Human at Address
   Phase 2b).** A guided ARKit walk from the street or gate to the door: camera
@@ -18,6 +25,16 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   screen. Answers `accepted`, `rescan`, `replay_suspected` and `photos_only`,
   with wording for every server message key. Call `UseSenseAR.register()` at
   launch. Only `UseSenseAR` links ARKit.
+- **Door capture out of a run.** The progress screen offers "Show us your
+  door" when the door is next: frontage photos on the Phase 1 door screens
+  (consent first, multipart `frontage-uploads` with `captureMethod: camera`,
+  the answer to `door-captures`, the server's message key wording), with or
+  without `UseSenseAR`; with it, the scan first when offered and photos after
+  a declined or failed scan. The progress read announces the install's
+  capabilities (`?caps=`), so `door_scan_v1` reaches the server out of a run.
+- **Release:** `UseSenseAR.xcframework` is built and attached next to
+  `UseSenseSDK.xcframework`, and `UseSenseAR` is pushed to CocoaPods after
+  `UseSenseSDK`.
 - **Core: door scan hook.** `door_scan_v1` is announced only with
   `UseSenseAR` registered on a phone that can scan; the door step offers the
   scan when the action's `scan` block has retries left and falls back to the
