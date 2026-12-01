@@ -1,5 +1,29 @@
 # Releasing
 
+## Version bump checklist
+
+The `v*` tag starts the release, but it writes no version anywhere. Before
+tagging, set the new version in every one of these, in the same commit, then
+grep the repository for the old version string:
+
+| File | Field |
+|---|---|
+| `Sources/UseSense/UseSense.swift` | `public static let version` (the SDK version sent to the server) |
+| `UseSenseSDK.podspec` | `s.version` |
+| `UseSenseMediaPipe.podspec` | `s.version` (UseSenseSDK depends on the same version) |
+| `UseSenseAR.podspec` | `s.version` (depends on `UseSenseSDK` of the same version) |
+| `XCFrameworkBuild/project.yml`, target `UseSenseSDK` | `CFBundleShortVersionString` and `MARKETING_VERSION` |
+| `XCFrameworkBuild/project.yml`, target `UseSenseAR` | `CFBundleShortVersionString` and `MARKETING_VERSION` |
+| `README.md` | the SwiftPM `from:` version and the `UseSenseAR` `:tag` example |
+| `CHANGELOG.md` | the release heading |
+
+UseSenseAR always carries the core's version: the release builds both
+XCFrameworks from one tag, and SwiftPM serves both products from it.
+UseSenseAR is not pushed to CocoaPods Trunk (read-only from 2026-12-02); it
+ships as `UseSenseAR.xcframework.zip` on the GitHub release and as the
+SwiftPM product, and its podspec is used from the repository (`:git`/`:tag`
+or `:path`).
+
 ## Device test before publishing (required)
 
 Nothing is published (no tag, no registry push) until the **release candidate itself** has passed on real phones. Unit tests and CI builds are not enough. They passed for every release that later failed on a phone:

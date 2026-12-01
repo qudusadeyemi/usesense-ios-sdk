@@ -402,8 +402,22 @@ Phones with ARKit world tracking can scan the way from the street or gate to
 the door instead of taking frontage photos. The scan ships as a separate
 product so the core SDK does not grow and never links ARKit:
 
-- Swift Package Manager: add the `UseSenseAR` product as well as `UseSenseSDK`.
-- CocoaPods: `pod 'UseSenseAR'` (depends on `UseSenseSDK`).
+- Swift Package Manager (recommended): add the `UseSenseAR` product from this
+  package as well as `UseSenseSDK`.
+- XCFramework: add `UseSenseAR.xcframework` from the same GitHub release as
+  `UseSenseSDK.xcframework`, embedded next to it.
+- CocoaPods: `UseSenseAR` is not on CocoaPods Trunk (Trunk is read-only from
+  2 December 2026). Take its podspec from this repository at the release tag,
+  or from a local checkout:
+
+  ```ruby
+  pod 'UseSenseAR', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.14.1'
+  # or
+  pod 'UseSenseAR', :path => '../usesense-ios-sdk'
+  ```
+
+  It depends on `UseSenseSDK` of the same version; declare `UseSenseSDK` from
+  the same `:git`/`:tag` (or `:path`) if that version is not on Trunk.
 
 Register it once at launch, next to `UseSenseAddress.configure`:
 
@@ -429,9 +443,7 @@ Out of a run, the progress screen (`UseSenseAddress.open(from:)`) offers
 "Show us your door" when the door capture is the next action: the scan when
 `UseSenseAR` is registered and the server offers it, and frontage photos
 (one to three from the in-app camera) otherwise, or when the scan is
-declined or fails. Photos need no extra module. Manual (XCFramework)
-installs add `UseSenseAR.xcframework` from the same release next to
-`UseSenseSDK.xcframework`.
+declined or fails. Photos need no extra module.
 
 ### Address module (first cut)
 

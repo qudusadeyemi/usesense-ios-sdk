@@ -27,6 +27,38 @@ final class DoorScanPackagingTests: XCTestCase {
         XCTAssertEqual(package.components(separatedBy: ".linkedFramework(\"ARKit\")").count, 2)
     }
 
+    /// CocoaPods Trunk is read-only from 2026-12-02: UseSenseAR is never
+    /// pushed there, ships on the GitHub release and through SwiftPM, and
+    /// carries the core's version wherever a release writes one.
+    func testReleaseShipsUseSenseARWithoutTrunkAtTheCoreVersion() throws {
+        func read(_ path: String) throws -> String {
+            try String(contentsOf: Self.root.appendingPathComponent(path), encoding: .utf8)
+        }
+        let workflow = try read(".github/workflows/release-ios.yml")
+        XCTAssertFalse(workflow.contains("pod trunk push UseSenseAR"))
+        XCTAssertFalse(workflow.contains("publish-ar:"))
+        XCTAssertTrue(workflow.contains("build/UseSenseAR.xcframework.zip"))
+        XCTAssertTrue(try read("Package.swift").contains("name: \"UseSenseAR\""))
+
+        func version(_ text: String, after marker: String) -> String? {
+            guard let r = text.range(of: marker) else { return nil }
+            let rest = text[r.upperBound...]
+            guard let open = rest.firstIndex(where: { $0 == "'" || $0 == "\"" }) else { return nil }
+            let tail = rest[rest.index(after: open)...]
+            return tail.firstIndex(where: { $0 == "'" || $0 == "\"" }).map { String(tail[..<$0]) }
+        }
+        let core = try XCTUnwrap(version(try read("Sources/UseSense/UseSense.swift"), after: "public static let version ="))
+        XCTAssertEqual(version(try read("UseSenseAR.podspec"), after: "s.version"), core)
+        let project = try read("XCFrameworkBuild/project.yml")
+        let arTarget = String(project[try XCTUnwrap(project.range(of: "\n  UseSenseAR:")).lowerBound...])
+        XCTAssertEqual(version(arTarget, after: "CFBundleShortVersionString:"), core)
+        XCTAssertEqual(version(arTarget, after: "MARKETING_VERSION:"), core)
+        // The release checklist bumps UseSenseAR with the core.
+        let releasing = try read("RELEASING.md")
+        XCTAssertTrue(releasing.contains("UseSenseAR.podspec"))
+        XCTAssertTrue(releasing.contains("target `UseSenseAR`"))
+    }
+
     func testNoRequiredReasonAPIsAndAnEmptyAccessedList() throws {
         let banned = ["UserDefaults", "systemUptime", "mach_absolute_time", "attributesOfFileSystem", "systemFreeSize",
                       "creationDate", "modificationDate", "contentModificationDate", "activeInputModes", "fileModificationDate"]

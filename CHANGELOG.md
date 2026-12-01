@@ -33,8 +33,9 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   a declined or failed scan. The progress read announces the install's
   capabilities (`?caps=`), so `door_scan_v1` reaches the server out of a run.
 - **Release:** `UseSenseAR.xcframework` is built and attached next to
-  `UseSenseSDK.xcframework`, and `UseSenseAR` is pushed to CocoaPods after
-  `UseSenseSDK`.
+  `UseSenseSDK.xcframework`. `UseSenseAR` is not pushed to CocoaPods Trunk
+  (read-only from 2 December 2026): add it with SwiftPM, the XCFramework, or
+  its podspec from the repository (`:git`/`:tag` or `:path`).
 - **Core: door scan hook.** `door_scan_v1` is announced only with
   `UseSenseAR` registered on a phone that can scan; the door step offers the
   scan when the action's `scan` block has retries left and falls back to the
