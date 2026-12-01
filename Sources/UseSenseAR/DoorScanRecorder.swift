@@ -7,20 +7,26 @@
 //  count, GPS fixes at 1 Hz, heading and pressure, the path walked, and the
 //  guidance to show.
 //
+//  The scan starts at keyframe 1: the first frame in normal tracking after
+//  Start. Frames before it are not recorded.
+//
 //  Times: ARFrame.timestamp and CMAltitudeData.timestamp count seconds since
 //  the phone booted. They never leave the phone: every `t` is milliseconds
-//  from the first frame. Core Location times are wall-clock Dates and are
-//  taken relative to `startedAt`, the wall-clock time of that first frame.
+//  from the scan's first frame. Core Location times are wall-clock Dates and
+//  are taken relative to `startedAt`, the UTC wall-clock time of that frame.
 //
 
 import Foundation
 
 public final class DoorScanRecorder {
     public enum Guidance: Equatable {
+        /// Not started: waiting for normal tracking (keyframe 1).
+        case starting
         case good
         /// Walking faster than 1.5 m/s.
         case slowDown
-        /// Tracking is limited.
+        /// Tracking is limited (other than initializing, this runs the
+        /// 10 s lost clock too).
         case moveSlowly
         /// Tracking is lost; the progress bar pauses.
         case lost
@@ -69,13 +75,20 @@ public final class DoorScanRecorder {
         return Int((date.timeIntervalSince(startedAt) * 1000).rounded())
     }
 
+    /// Whether the scan has started (keyframe 1 taken).
+    public var started: Bool { startBoot != nil }
+
     public var reachedMinimum: Bool { limits.reachedMinimum(pathM: pathLengthM, durationMs: durationMs) }
     public var progress: Double { limits.progress(pathM: pathLengthM, durationMs: durationMs) }
 
     /// One camera frame (`boot`: ARFrame.timestamp). Returns what to show.
+    /// `initializing`: limited tracking because ARKit is still starting,
+    /// which does not count toward the 10 s lost clock.
     @discardableResult
-    public func frame(boot: TimeInterval, wallClock: Date, p: [Double], q: [Double], tracking: DoorScanTracking, features: Int) -> Guidance {
+    public func frame(boot: TimeInterval, wallClock: Date, p: [Double], q: [Double], tracking: DoorScanTracking,
+                      initializing: Bool = false, features: Int) -> Guidance {
         if startBoot == nil {
+            guard tracking == .normal else { return .starting }
             startBoot = boot
             startedAt = wallClock
         }
@@ -90,11 +103,12 @@ public final class DoorScanRecorder {
             }
             poses.append(DoorScanPose(t: t, p: p, q: q, tracking: tracking, features: max(0, features)))
         }
-        if tracking == .lost {
+        if tracking == .lost || (tracking == .limited && !initializing) {
             let since = lostSinceMs ?? t
             lostSinceMs = since
             if limits.exceeded(pathM: pathLengthM, durationMs: durationMs) { return .overLimit }
-            return t - since >= Self.lostLimitMs ? .lostTooLong : .lost
+            if t - since >= Self.lostLimitMs { return .lostTooLong }
+            return tracking == .lost ? .lost : .moveSlowly
         }
         lostSinceMs = nil
         if limits.exceeded(pathM: pathLengthM, durationMs: durationMs) { return .overLimit }

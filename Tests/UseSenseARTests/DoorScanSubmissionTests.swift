@@ -9,9 +9,17 @@ final class FakeDoorScanCore: DoorScanCore {
     var hashes: [Data] = []
     var attestation: (keyId: String, assertion: String)? = ("key-1", "QVNTRVJU")
     var answers: [Result<[String: Any], Error>] = [.success(["outcome": "accepted", "message_key": "door.scan_accepted"])]
+    var uploads: [Data] = []
+    /// Upload numbers (1-based) that fail once with a network error.
+    var failUploads: Set<Int> = []
 
     func recordConsent(textVersion: String, screenId: String) async throws { events.append("consent:\(textVersion)|\(screenId)") }
-    func uploadKeyframe(_ jpeg: Data) async throws -> String { events.append("upload"); return "doc_\(events.count)" }
+    func uploadKeyframe(_ jpeg: Data) async throws -> String {
+        events.append("upload")
+        uploads.append(jpeg)
+        if failUploads.remove(uploads.count) != nil { throw FlowError(code: .networkUnavailable, message: "offline") }
+        return "doc_\(uploads.count)"
+    }
     func beginSend() async { events.append("begin") }
     func endSend() async { events.append("end") }
     func assertion(_ clientDataHash: Data) async -> (keyId: String, assertion: String)? {
@@ -85,7 +93,9 @@ final class DoorScanSubmissionTests: XCTestCase {
         XCTAssertEqual(DoorScanAnswer(["outcome": "replay_suspected"]).next, .done)
         XCTAssertEqual(DoorScanAnswer(["outcome": "rescan", "rescan_allowed": true, "retries_left": 1]).next, .offerRescan)
         XCTAssertEqual(DoorScanAnswer(["outcome": "rescan", "rescan_allowed": false, "retries_left": 0]).next, .photos)
-        XCTAssertEqual(DoorScanAnswer(["outcome": "rescan", "rescan_allowed": true, "retries_left": 0]).next, .photos)
+        // Another scan is offered only when the server says rescan_allowed.
+        XCTAssertEqual(DoorScanAnswer(["outcome": "rescan", "retries_left": 1]).next, .photos)
+        XCTAssertEqual(DoorScanAnswer(["outcome": "photos_only", "rescan_allowed": true, "retries_left": 1]).next, .photos)
         XCTAssertEqual(DoorScanAnswer(["outcome": "photos_only"]).next, .photos)
         XCTAssertEqual(DoorScanAnswer([:]).next, .done)
         let a = DoorScanAnswer(["outcome": "rescan", "checks": ["door_plane": "fail", "at_place": "pass"], "message_key": "door.scan_retry.door_plane",
@@ -117,6 +127,102 @@ final class DoorScanSubmissionTests: XCTestCase {
     func testScanNotOfferedFallsBackToPhotos() {
         let words = DoorScanAnswer.failureMessage(FlowError(code: .unknown, message: "x", serverCode: "scan_not_offered"))
         XCTAssertTrue(words.contains("photos"))
+    }
+}
+
+/// One finished scan on its way: keyframes up once, the text made once, and
+/// "Try again" after a lost response sends the very same scan.
+@MainActor
+final class DoorScanOutboxTests: XCTestCase {
+    let jpegs = [Data("start".utf8), Data("mid".utf8), Data("door".utf8)]
+    var builds = 0
+
+    func outbox(_ core: FakeDoorScanCore, scanId: String = UUID().uuidString.lowercased()) -> DoorScanOutbox {
+        DoorScanOutbox(core: core, capability: "scan", scanId: scanId,
+                       keyframes: [(0, jpegs[0]), (9_000, jpegs[1]), (20_000, jpegs[2])]) { [unowned self] scanId, keyframes in
+            self.builds += 1
+            return #"{"scan_id":"\#(scanId)","keyframes":"\#(keyframes.map { "\($0.role)=\($0.documentId)@\($0.t)" }.joined(separator: ","))","n":\#(self.builds)}"#
+        }
+    }
+
+    func testTryAgainAfterALostResponseResendsTheSameScan() async throws {
+        let core = FakeDoorScanCore()
+        let offline = FlowError(code: .networkUnavailable, message: "offline")
+        core.answers = [.failure(offline), .failure(offline), .success(["outcome": "accepted"])]
+        let box = outbox(core, scanId: "11111111-2222-4333-8444-555555555555")
+        do {
+            _ = try await box.send()
+            XCTFail("expected a throw")
+        } catch {
+            XCTAssertEqual((error as? FlowError)?.code, .networkUnavailable)
+        }
+        let answer = try await box.send()
+        XCTAssertEqual(answer.outcome, .accepted)
+        // The keyframes went up once; the text was made once.
+        XCTAssertEqual(core.uploads, jpegs)
+        XCTAssertEqual(builds, 1)
+        XCTAssertEqual(core.sent.count, 3)
+        let texts = Set(core.sent.compactMap { $0["scan"] as? String })
+        XCTAssertEqual(texts.count, 1)
+        XCTAssertTrue(texts.first?.contains("11111111-2222-4333-8444-555555555555") == true)
+        XCTAssertTrue(texts.first?.contains("start=doc_1@0,mid=doc_2@9000,door=doc_3@20000") == true)
+        XCTAssertEqual(Set(core.sent.compactMap { $0["capability"] as? String }), ["scan"])
+        // A fresh assertion every time, inside the gate.
+        XCTAssertEqual(core.events.filter { $0 != "upload" },
+                       ["begin", "assert", "send", "end", "begin", "assert", "send", "end", "begin", "assert", "send", "end"])
+        XCTAssertEqual(Set(core.hashes).count, 1)
+    }
+
+    /// Keyframes go up right after the scan; the send reuses their ids.
+    func testUploadAfterTheScanThenSendDoesNotUploadAgain() async throws {
+        let core = FakeDoorScanCore()
+        let box = outbox(core)
+        let ids = try await box.upload()
+        XCTAssertEqual(ids, ["doc_1", "doc_2", "doc_3"])
+        _ = try await box.send()
+        XCTAssertEqual(core.uploads.count, 3)
+        XCTAssertEqual(core.events, ["upload", "upload", "upload", "begin", "assert", "send", "end"])
+    }
+
+    /// A failed upload retries only the keyframes not yet up.
+    func testFailedUploadRetriesOnlyTheMissingKeyframes() async throws {
+        let core = FakeDoorScanCore()
+        core.failUploads = [2]
+        let box = outbox(core)
+        do {
+            _ = try await box.send()
+            XCTFail("expected a throw")
+        } catch {}
+        XCTAssertEqual(builds, 0)
+        _ = try await box.send()
+        XCTAssertEqual(core.uploads, [jpegs[0], jpegs[1], jpegs[1], jpegs[2]])
+        XCTAssertEqual(box.documentIds, ["doc_1", "doc_3", "doc_4"])
+    }
+
+    /// A fresh scan is a fresh outbox: a new scan_id and new keyframe ids.
+    func testAFreshScanNeverReusesTheScanIdOrKeyframeIds() async throws {
+        let core = FakeDoorScanCore()
+        let first = outbox(core)
+        _ = try await first.send()
+        let second = outbox(core)
+        _ = try await second.send()
+        XCTAssertNotEqual(first.scanId, second.scanId)
+        XCTAssertTrue(Set(first.documentIds.compactMap { $0 }).isDisjoint(with: second.documentIds.compactMap { $0 }))
+        XCTAssertEqual(core.uploads.count, 6)
+    }
+
+    func testTooLargeIsNotSent() async {
+        let core = FakeDoorScanCore()
+        let box = DoorScanOutbox(core: core, capability: "scan", keyframes: [(0, jpegs[0]), (1, jpegs[1]), (2, jpegs[2])]) { _, _ in
+            String(repeating: "x", count: DoorScanPayload.maxBytes + 1)
+        }
+        do {
+            _ = try await box.send()
+            XCTFail("expected a throw")
+        } catch {
+            XCTAssertEqual(error as? DoorScanOutbox.Failure, .tooLarge)
+        }
+        XCTAssertFalse(core.events.contains("send"))
     }
 }
 
@@ -171,3 +277,27 @@ final class DoorScanCapabilityTests: XCTestCase {
         #endif
     }
 }
+
+#if canImport(UIKit) && canImport(ARKit)
+@MainActor
+final class DoorScanScreenTests: XCTestCase {
+    func testPortraitOnly() {
+        let screen = DoorScanViewController(core: FakeDoorScanCore(), limits: DoorScanLimits(), capability: "scan") { _ in }
+        XCTAssertEqual(screen.supportedInterfaceOrientations, .portrait)
+        XCTAssertEqual(screen.preferredInterfaceOrientationForPresentation, .portrait)
+    }
+
+    /// A permission alert resigns the app: that stops only a walk under way.
+    /// Going to the background stops the start and the walk.
+    func testWhatStopsTheScan() {
+        let resign = UIApplication.willResignActiveNotification
+        let background = UIApplication.didEnterBackgroundNotification
+        XCTAssertFalse(DoorScanViewController.stops(resign, at: .intro))
+        XCTAssertFalse(DoorScanViewController.stops(resign, at: .start))
+        XCTAssertTrue(DoorScanViewController.stops(resign, at: .walking))
+        XCTAssertTrue(DoorScanViewController.stops(background, at: .start))
+        XCTAssertTrue(DoorScanViewController.stops(background, at: .walking))
+        XCTAssertFalse(DoorScanViewController.stops(background, at: .review))
+    }
+}
+#endif

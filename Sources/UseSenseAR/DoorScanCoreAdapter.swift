@@ -135,7 +135,7 @@ struct DoorScanWindowAPI {
     func consent(textVersion: String, screenId: String) async throws {
         _ = try await send(try json("/consents", [
             "purpose": "address.door_capture", "action": "granted",
-            "text_version": textVersion, "locale": "en", "screen_id": screenId,
+            "text_version": textVersion, "locale": AddressConsent.locale, "screen_id": screenId,
         ]))
     }
 

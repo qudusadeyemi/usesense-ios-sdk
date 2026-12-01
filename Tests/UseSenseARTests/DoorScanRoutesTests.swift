@@ -1,3 +1,4 @@
+import CoreImage
 import ImageIO
 import XCTest
 @_spi(UseSenseAR) @testable import UseSenseSDK
@@ -82,6 +83,8 @@ final class DoorScanRoutesTests: XCTestCase {
         XCTAssertEqual(consent["purpose"], "address.door_capture")
         XCTAssertEqual(consent["action"], "granted")
         XCTAssertEqual(consent["screen_id"], "ios/address/door-scan-intro")
+        // The same locale as the core's own address consents.
+        XCTAssertEqual(consent["locale"], AddressConsent.locale)
         XCTAssertEqual(log.all[1].url?.path, "/v1/address/windows/win_1/attestation/app-attest-key")
     }
 
@@ -140,6 +143,37 @@ final class DoorScanImageTests: XCTestCase {
         XCTAssertEqual(DoorScanKeyframeEncoder.quality, 0.8)
         XCTAssertTrue(DoorScanKeyframeEncoder.targetSize(width: 640, height: 480) == (640, 480))
     }
+
+    /// The camera image goes straight to 960 px through Core Image, turned
+    /// to the interface orientation, with no Exif.
+    func testCameraImageRenderedStraightTo960() throws {
+        let camera = CIImage(color: CIColor(red: 0.2, green: 0.5, blue: 0.7)).cropped(to: CGRect(x: 0, y: 0, width: 1920, height: 1440))
+        let portrait = try XCTUnwrap(DoorScanKeyframeEncoder.jpeg(camera, orientation: .right))
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(portrait as CFData, nil))
+        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(props[kCGImagePropertyPixelWidth] as? Int, 720)
+        XCTAssertEqual(props[kCGImagePropertyPixelHeight] as? Int, 960)
+        XCTAssertNil(props[kCGImagePropertyExifDictionary])
+        let landscape = try XCTUnwrap(DoorScanKeyframeEncoder.jpeg(camera, orientation: .up))
+        let lp = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(try XCTUnwrap(CGImageSourceCreateWithData(landscape as CFData, nil)), 0, nil) as? [CFString: Any])
+        XCTAssertEqual(lp[kCGImagePropertyPixelWidth] as? Int, 960)
+        XCTAssertEqual(lp[kCGImagePropertyPixelHeight] as? Int, 720)
+        // The review thumbnail comes from the JPEG; nothing larger is kept.
+        let thumb = try XCTUnwrap(DoorScanKeyframeEncoder.thumbnail(portrait))
+        XCTAssertEqual(max(thumb.width, thumb.height), DoorScanKeyframeEncoder.thumbnailEdge)
+    }
+
+    #if canImport(UIKit)
+    /// ARKit's camera image is landscape-right: keyframes turn by the
+    /// interface orientation.
+    func testKeyframeOrientationFollowsTheInterface() {
+        XCTAssertEqual(DoorScanKeyframeEncoder.orientation(for: .portrait), .right)
+        XCTAssertEqual(DoorScanKeyframeEncoder.orientation(for: .portraitUpsideDown), .left)
+        XCTAssertEqual(DoorScanKeyframeEncoder.orientation(for: .landscapeRight), .up)
+        XCTAssertEqual(DoorScanKeyframeEncoder.orientation(for: .landscapeLeft), .down)
+        XCTAssertEqual(DoorScanKeyframeEncoder.orientation(for: .unknown), .right)
+    }
+    #endif
 
     func testDepthSummaryOfAFlatWallAndOfASteppedScene() {
         let w = 64, h = 48

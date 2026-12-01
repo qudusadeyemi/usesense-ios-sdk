@@ -81,6 +81,89 @@ public enum DoorScanSubmission {
     }
 }
 
+/// One finished scan on its way to the server (contract sections 3 to 5).
+/// The keyframes go up once, during or right after the scan; the payload
+/// text, with its scan_id and capability, is made once, on the first send.
+/// "Try again" after a lost response sends that same text again with a
+/// fresh assertion inside the serial gate, and never uploads the keyframes
+/// again. A new scan is a new outbox: a new scan_id and new keyframe ids.
+@MainActor
+public final class DoorScanOutbox {
+    public enum Failure: Error, Equatable {
+        /// The text is over 512 KiB: discarded on the phone.
+        case tooLarge
+    }
+
+    /// Makes the payload text from the scan_id and the uploaded keyframes.
+    public typealias Build = (_ scanId: String, _ keyframes: [DoorScanKeyframe]) -> String
+
+    public static let roles = ["start", "mid", "door"]
+
+    public let scanId: String
+    public let capability: String
+    /// The keyframes' document ids, in role order, once uploaded.
+    public private(set) var documentIds: [String?]
+    /// The payload text, once made.
+    public private(set) var text: String?
+
+    private let core: DoorScanCore
+    private let times: [Int]
+    /// The JPEGs still to upload; each is let go once it is up.
+    private var jpegs: [Data?]
+    private let build: Build
+    private var uploading: Task<[String], Error>?
+
+    /// `keyframes`: start, mid and door, each `(t, jpeg)`.
+    public init(core: DoorScanCore, capability: String, scanId: String = UUID().uuidString.lowercased(),
+                keyframes: [(t: Int, jpeg: Data)], build: @escaping Build) {
+        precondition(keyframes.count == Self.roles.count, "a scan has three keyframes")
+        self.core = core
+        self.capability = capability
+        self.scanId = scanId
+        self.times = keyframes.map(\.t)
+        self.jpegs = keyframes.map(\.jpeg)
+        self.documentIds = Array(repeating: nil, count: keyframes.count)
+        self.build = build
+    }
+
+    /// Uploads the keyframes not yet up, in order; their ids. Calls made
+    /// while an upload runs wait for it; after a failure the next call
+    /// uploads only what is missing.
+    @discardableResult
+    public func upload() async throws -> [String] {
+        if let uploading { return try await uploading.value }
+        let task = Task { try await self.uploadMissing() }
+        uploading = task
+        defer { uploading = nil }
+        return try await task.value
+    }
+
+    private func uploadMissing() async throws -> [String] {
+        for i in documentIds.indices where documentIds[i] == nil {
+            guard let jpeg = jpegs[i] else { continue }
+            documentIds[i] = try await core.uploadKeyframe(jpeg)
+            jpegs[i] = nil
+        }
+        return documentIds.compactMap { $0 }
+    }
+
+    /// Sends the scan, the same text every time.
+    public func send() async throws -> DoorScanAnswer {
+        let ids = try await upload()
+        let text: String
+        if let made = self.text {
+            text = made
+        } else {
+            let keyframes = zip(Self.roles, zip(times, ids)).map { DoorScanKeyframe(role: $0, t: $1.0, documentId: $1.1) }
+            let made = build(scanId, keyframes)
+            guard made.utf8.count <= DoorScanPayload.maxBytes else { throw Failure.tooLarge }
+            self.text = made
+            text = made
+        }
+        return try await DoorScanSubmission.send(core, scanId: scanId, capability: capability, text: text)
+    }
+}
+
 /// The server's `door` object (contract section 4).
 public struct DoorScanAnswer: Equatable {
     public enum Outcome: String {
@@ -116,7 +199,9 @@ public struct DoorScanAnswer: Equatable {
     public var next: Next {
         switch outcome {
         case .accepted, .replaySuspected: return .done
-        case .rescan: return rescanAllowed && retriesLeft > 0 ? .offerRescan : .photos
+        // Another scan only when the server allows one (rescan_allowed is
+        // true only on a rescan with retries left).
+        case .rescan: return rescanAllowed ? .offerRescan : .photos
         case .photosOnly: return .photos
         case nil:
             // No `door` object: the server took the answer without checks.

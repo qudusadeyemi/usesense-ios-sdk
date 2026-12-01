@@ -630,7 +630,7 @@ final class ConsentGate {
 
     /// The copy ships in English only (NT-7), so the locale is the language
     /// the text was shown in.
-    static let locale = "en"
+    public static let locale = "en"
 
     /// The body of POST /v1/sdk/flow-runs/:id/address/consents.
     static func body(_ purpose: Purpose, action: String = "granted") -> [String: Any] {

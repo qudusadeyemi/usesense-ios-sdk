@@ -92,6 +92,36 @@ final class DoorScanRecorderTests: XCTestCase {
         XCTAssertEqual(r.frame(boot: 12.0, wallClock: start, p: [1, 0, 0], q: [0, 0, 0, 1], tracking: .lost, features: 0), .lost)
     }
 
+    /// Limited tracking other than initializing counts toward the 10 s.
+    func testLimitedTrackingCountsTowardTheLostTimerUnlessInitializing() {
+        let r = DoorScanRecorder(limits: DoorScanLimits())
+        walk(r, from: 0, seconds: 1, speed: 1)
+        XCTAssertEqual(r.frame(boot: 1.5, wallClock: start, p: [1, 0, 0], q: [0, 0, 0, 1], tracking: .limited, features: 0), .moveSlowly)
+        XCTAssertEqual(r.frame(boot: 6, wallClock: start, p: [1, 0, 0], q: [0, 0, 0, 1], tracking: .lost, features: 0), .lost)
+        XCTAssertEqual(r.frame(boot: 11.5, wallClock: start, p: [1, 0, 0], q: [0, 0, 0, 1], tracking: .limited, features: 0), .lostTooLong)
+        let initializing = DoorScanRecorder(limits: DoorScanLimits())
+        walk(initializing, from: 0, seconds: 1, speed: 1)
+        XCTAssertEqual(initializing.frame(boot: 1.5, wallClock: start, p: [1, 0, 0], q: [0, 0, 0, 1], tracking: .limited, initializing: true, features: 0), .moveSlowly)
+        XCTAssertEqual(initializing.frame(boot: 12, wallClock: start, p: [1, 0, 0], q: [0, 0, 0, 1], tracking: .limited, initializing: true, features: 0), .moveSlowly)
+    }
+
+    /// The scan starts at keyframe 1: the first frame in normal tracking.
+    /// started_at is that frame's wall clock and t 0 is that frame.
+    func testScanStartsAtTheFirstNormalFrame() {
+        let r = DoorScanRecorder(limits: DoorScanLimits())
+        XCTAssertEqual(r.frame(boot: 5, wallClock: start, p: [0, 0, 0], q: [0, 0, 0, 1], tracking: .limited, initializing: true, features: 0), .starting)
+        XCTAssertEqual(r.frame(boot: 30, wallClock: start.addingTimeInterval(25), p: [0, 0, 0], q: [0, 0, 0, 1], tracking: .lost, features: 0), .starting)
+        XCTAssertFalse(r.started)
+        XCTAssertNil(r.startedAt)
+        XCTAssertTrue(r.poses.isEmpty)
+        let begun = start.addingTimeInterval(26)
+        XCTAssertEqual(r.frame(boot: 31, wallClock: begun, p: [0, 0, 0], q: [0, 0, 0, 1], tracking: .normal, features: 9), .good)
+        XCTAssertTrue(r.started)
+        XCTAssertEqual(r.startedAt, begun)
+        XCTAssertEqual(r.poses.map(\.t), [0])
+        XCTAssertEqual(r.durationMs, 0)
+    }
+
     func testOverLimitsDiscards() {
         let r = DoorScanRecorder(limits: DoorScanLimits(block: ["max_duration_s": 20]))
         walk(r, from: 0, seconds: 20, speed: 1)

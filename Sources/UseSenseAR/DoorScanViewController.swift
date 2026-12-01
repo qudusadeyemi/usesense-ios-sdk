@@ -18,7 +18,17 @@ import UIKit
 import UseSenseSDK
 
 final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessionDelegate, CLLocationManagerDelegate {
-    private enum Stage { case intro, start, walking, review, sending, answer, stopped }
+    enum Stage { case intro, start, walking, review, sending, answer, stopped }
+
+    /// DR-10: leaving the app stops the scan. A permission alert only
+    /// resigns the app, so that stops a walk under way, never the start.
+    static func stops(_ notification: Notification.Name, at stage: Stage) -> Bool {
+        switch notification {
+        case UIApplication.willResignActiveNotification: return stage == .walking
+        case UIApplication.didEnterBackgroundNotification: return stage == .start || stage == .walking
+        default: return false
+        }
+    }
 
     private let core: DoorScanCore
     private var limits: DoorScanLimits
@@ -42,8 +52,14 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
     private var depth: DoorScanDepth = .none
     private var worldAlignment = "gravity"
     private var frameCount = 0
-    private let encodeQueue = DispatchQueue(label: "ai.usesense.ar.keyframes")
-    private let ciContext = CIContext()
+    /// Keyframes are rendered and encoded here, never on the main thread.
+    private let encodeQueue = DispatchQueue(label: "ai.usesense.ar.keyframes", qos: .userInitiated)
+    /// Keyframes being encoded. A mid candidate is skipped while two are,
+    /// so ARKit's camera buffers are never held back.
+    private var encoding = 0
+    /// The finished scan on its way; kept so "Try again" resends it.
+    private var outbox: DoorScanOutbox?
+    private var locationAsked: CheckedContinuation<Void, Never>?
 
     private let location = CLLocationManager()
     private let altimeter = CMAltimeter()
@@ -71,14 +87,19 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    // Portrait only; keyframes turn by the interface orientation.
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
+    override var shouldAutorotate: Bool { false }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         buildOverlay()
         let center = NotificationCenter.default
         // DR-10: foreground only; leaving the app stops the scan.
-        center.addObserver(self, selector: #selector(leftApp), name: UIApplication.willResignActiveNotification, object: nil)
-        center.addObserver(self, selector: #selector(leftApp), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(leftApp(_:)), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(leftApp(_:)), name: UIApplication.didEnterBackgroundNotification, object: nil)
         showIntro()
     }
 
@@ -117,6 +138,9 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
                      primary: ("Take photos instead", { [weak self] in self?.finish() }), secondary: nil)
                 return
             }
+            // Location is asked here, during the intro, so its alert never
+            // lands on a scan that has started.
+            await askLocation()
             startSensors()
             showStart()
         }
@@ -135,6 +159,7 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
         resetScan()
         runSession(reset: true)
         recorder = DoorScanRecorder(limits: limits)
+        outbox = nil
         stage = .walking
         idleTimerWas = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
@@ -154,6 +179,7 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
         door = nil
         depth = .none
         frameCount = 0
+        outbox = nil
     }
 
     /// Discards the scan on the phone (DR-8, DR-10, 10 s lost).
@@ -167,8 +193,8 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
              secondary: ("Take photos instead", { [weak self] in self?.finish() }))
     }
 
-    @objc private func leftApp() {
-        guard stage == .start || stage == .walking else { return }
+    @objc private func leftApp(_ note: Notification) {
+        guard Self.stops(note.name, at: stage) else { return }
         stopScan("The scan stops when you leave the app. Nothing was sent.")
     }
 
@@ -199,22 +225,31 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
         let m = camera.transform
         let q = simd_quatf(m).vector
         let tracking: DoorScanTracking
+        var initializing = false
         switch camera.trackingState {
         case .normal: tracking = .normal
-        case .limited: tracking = .limited
+        case .limited(let reason):
+            tracking = .limited
+            initializing = reason == .initializing
         case .notAvailable: tracking = .lost
         }
+        let wasStarted = recorder.started
         let guidance = recorder.frame(
             boot: frame.timestamp, wallClock: Date(),
             p: [Double(m.columns.3.x), Double(m.columns.3.y), Double(m.columns.3.z)],
             q: [Double(q.x), Double(q.y), Double(q.z), Double(q.w)],
-            tracking: tracking, features: frame.rawFeaturePoints?.points.count ?? 0
+            tracking: tracking, initializing: initializing, features: frame.rawFeaturePoints?.points.count ?? 0
         )
+        if guidance == .starting {
+            guidanceLabel.text = "Hold the phone steady, pointed ahead."
+            return
+        }
         frameCount += 1
         let t = recorder.durationMs
-        if startKeyframe == nil, tracking == .normal { startKeyframe = capture(frame, t: t) }
-        if tracking == .normal, mids.due(path: recorder.pathLengthM), let box = capture(frame, t: t) {
-            mids.add(path: recorder.pathLengthM, box)
+        // Keyframe 1 is the scan's first frame (t 0, started_at).
+        if !wasStarted { startKeyframe = capture(frame, t: t) }
+        if tracking == .normal, encoding < 2, mids.due(path: recorder.pathLengthM) {
+            mids.add(path: recorder.pathLengthM, capture(frame, t: t))
         }
         if frameCount % 10 == 0 { countPlanes(frame) }
         switch guidance {
@@ -222,6 +257,7 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
             return stopScan("The scan went past \(Int(limits.maxPathM)) m or \(Int(limits.maxDurationS)) seconds. Nothing was sent.")
         case .lostTooLong:
             return stopScan("The camera lost track for 10 seconds. Nothing was sent.")
+        case .starting: break
         case .lost: guidanceLabel.text = "Tracking lost. Point the camera at the path ahead."
         case .moveSlowly: guidanceLabel.text = "Move the phone slowly."
         case .slowDown: guidanceLabel.text = "Slow down."
@@ -246,15 +282,21 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
             .min().map(Double.init)
     }
 
-    /// A keyframe from the camera image: copied out of ARKit's buffer at
-    /// once, encoded off the main thread (JPEG, 960 px, q80, no EXIF).
-    private func capture(_ frame: ARFrame, t: Int) -> KeyframeBox? {
-        let image = CIImage(cvPixelBuffer: frame.capturedImage).oriented(.right)
-        guard let cg = ciContext.createCGImage(image, from: image.extent) else { return nil }
+    /// A keyframe from the camera image. Only the pixel buffer goes to the
+    /// encode queue (never the ARFrame), where it is rendered straight to
+    /// 960 px, turned to the interface orientation and encoded (JPEG, q80,
+    /// no EXIF). Only the JPEG is kept.
+    private func capture(_ frame: ARFrame, t: Int) -> KeyframeBox {
+        let buffer = frame.capturedImage
+        let orientation = DoorScanKeyframeEncoder.orientation(for: view.window?.windowScene?.interfaceOrientation ?? .portrait)
         let box = KeyframeBox(t: t)
-        encodeQueue.async {
-            box.jpeg = DoorScanKeyframeEncoder.jpeg(cg)
-            box.thumbnail = UIImage(cgImage: cg)
+        encoding += 1
+        encodeQueue.async { [weak self] in
+            let jpeg = autoreleasepool { DoorScanKeyframeEncoder.jpeg(CIImage(cvPixelBuffer: buffer), orientation: orientation) }
+            DispatchQueue.main.async {
+                box.jpeg = jpeg
+                self?.encoding -= 1
+            }
         }
         return box
     }
@@ -262,7 +304,8 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
     // MARK: Door
 
     private func atDoor() {
-        guard stage == .walking, let recorder, recorder.reachedMinimum, let sceneView, let frame = sceneView.session.currentFrame else { return }
+        guard stage == .walking, let recorder, recorder.reachedMinimum, startKeyframe != nil, let sceneView,
+              let frame = sceneView.session.currentFrame else { return }
         let camera = frame.camera.transform
         let center = CGPoint(x: sceneView.bounds.midX, y: sceneView.bounds.midY)
         if let query = sceneView.raycastQuery(from: center, allowing: .existingPlaneGeometry, alignment: .vertical),
@@ -287,6 +330,8 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
         guard limits.accepts(pathM: recorder.pathLengthM, durationMs: recorder.durationMs) else {
             return stopScan("The walk to your door must be \(Int(limits.minPathM)) to \(Int(limits.maxPathM)) m and \(Int(limits.minDurationS)) to \(Int(limits.maxDurationS)) seconds. Nothing was sent.")
         }
+        // The encodes run in order on the encode queue, so every JPEG is in
+        // place before the review shows.
         encodeQueue.async { [weak self] in DispatchQueue.main.async { self?.showReview() } }
     }
 
@@ -329,17 +374,28 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
     // MARK: Review and send
 
     private func showReview() {
-        guard let startKeyframe, let midKeyframe, let doorKeyframe,
-              startKeyframe.jpeg != nil, midKeyframe.jpeg != nil, doorKeyframe.jpeg != nil else {
+        guard let recorder, let door, let s = startKeyframe?.jpeg, let m = midKeyframe?.jpeg, let d = doorKeyframe?.jpeg,
+              let ts = startKeyframe?.t, let tm = midKeyframe?.t, let td = doorKeyframe?.t else {
             return stopScan("The photos on the way could not be taken. Nothing was sent.")
         }
+        // The scan is finished: one outbox for it, its keyframes uploading
+        // now. The other mid candidates are let go.
+        mids = MidKeyframes<KeyframeBox>()
+        let capability = capability, worldAlignment = worldAlignment, depth = depth
+        let retry = limits.retryIndex(sentHere: sentHere)
+        let box = DoorScanOutbox(core: core, capability: capability, keyframes: [(ts, s), (tm, m), (td, d)]) { scanId, keyframes in
+            recorder.payload(scanId: scanId, capability: capability, worldAlignment: worldAlignment, door: door,
+                             depth: depth, keyframes: keyframes, retry: retry, device: .current).text()
+        }
+        outbox = box
+        Task { @MainActor in try? await box.upload() }
         stage = .review
         sceneView?.isHidden = true
         progress.isHidden = true
         guidanceLabel.text = nil
         thumbnails.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for box in [startKeyframe, midKeyframe, doorKeyframe] {
-            let v = UIImageView(image: box.thumbnail)
+        for jpeg in [s, m, d] {
+            let v = UIImageView(image: DoorScanKeyframeEncoder.thumbnail(jpeg).map { UIImage(cgImage: $0) })
             v.contentMode = .scaleAspectFill
             v.clipsToBounds = true
             v.layer.cornerRadius = 8
@@ -359,31 +415,21 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
         showStart()
     }
 
+    /// Sends the scan in the outbox. "Try again" calls this again: the same
+    /// scan_id, keyframe ids and text, with a fresh assertion.
     private func send() {
-        guard let recorder, let door, let s = startKeyframe?.jpeg, let m = midKeyframe?.jpeg, let d = doorKeyframe?.jpeg,
-              let ts = startKeyframe?.t, let tm = midKeyframe?.t, let td = doorKeyframe?.t else { return }
+        guard let outbox else { return }
         stage = .sending
         thumbnails.isHidden = true
         setBusy("Sending your scan...")
-        let retry = limits.retryIndex(sentHere: sentHere)
         Task { @MainActor in
             do {
-                // Keyframes go up as frontage documents first (contract section 3).
-                let ids = [try await core.uploadKeyframe(s), try await core.uploadKeyframe(m), try await core.uploadKeyframe(d)]
-                let keyframes = [
-                    DoorScanKeyframe(role: "start", t: ts, documentId: ids[0]),
-                    DoorScanKeyframe(role: "mid", t: tm, documentId: ids[1]),
-                    DoorScanKeyframe(role: "door", t: td, documentId: ids[2]),
-                ]
-                let scanId = UUID().uuidString.lowercased()
-                let text = recorder.payload(scanId: scanId, capability: capability, worldAlignment: worldAlignment, door: door,
-                                            depth: depth, keyframes: keyframes, retry: retry, device: .current).text()
-                guard text.utf8.count <= DoorScanPayload.maxBytes else {
-                    return stopScan("This scan is too large to send. Nothing was sent.")
-                }
-                let answer = try await DoorScanSubmission.send(core, scanId: scanId, capability: capability, text: text)
+                let answer = try await outbox.send()
                 sentHere += 1
+                self.outbox = nil
                 handle(answer)
+            } catch DoorScanOutbox.Failure.tooLarge {
+                stopScan("This scan is too large to send. Nothing was sent.")
             } catch {
                 showNotSent(error)
             }
@@ -430,13 +476,29 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
 
     // MARK: Sensors
 
+    /// Asks for location while the intro shows, and waits for the answer.
+    private func askLocation() async {
+        guard Bundle.main.object(forInfoDictionaryKey: "NSLocationWhenInUseUsageDescription") != nil,
+              location.authorizationStatus == .notDetermined else { return }
+        location.delegate = self
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            locationAsked = c
+            location.requestWhenInUseAuthorization()
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard manager.authorizationStatus != .notDetermined, let c = locationAsked else { return }
+        locationAsked = nil
+        c.resume()
+    }
+
     private func startSensors() {
         location.delegate = self
         location.desiredAccuracy = kCLLocationAccuracyBest
         location.distanceFilter = kCLDistanceFilterNone
         location.headingFilter = kCLHeadingFilterNone
         if Bundle.main.object(forInfoDictionaryKey: "NSLocationWhenInUseUsageDescription") != nil {
-            if location.authorizationStatus == .notDetermined { location.requestWhenInUseAuthorization() }
             location.startUpdatingLocation()
         }
         if CLLocationManager.headingAvailable() { location.startUpdatingHeading() }
@@ -539,11 +601,11 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
     @objc private func tapSecondary() { secondaryAction?() }
 }
 
-/// A keyframe being encoded: its time, and the JPEG once ready.
+/// A keyframe being encoded: its time, and the JPEG once ready (the only
+/// image kept).
 final class KeyframeBox {
     let t: Int
     var jpeg: Data?
-    var thumbnail: UIImage?
 
     init(t: Int) { self.t = t }
 }

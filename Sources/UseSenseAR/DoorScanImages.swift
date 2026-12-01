@@ -8,10 +8,11 @@
 //
 
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
-#if canImport(UniformTypeIdentifiers)
-import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
 #endif
 
 public enum DoorScanKeyframeEncoder {
@@ -44,6 +45,54 @@ public enum DoorScanKeyframeEncoder {
         guard CGImageDestinationFinalize(destination) else { return nil }
         return stripMetadata(out as Data)
     }
+
+    /// One Core Image context for every keyframe (making one is costly).
+    static let context = CIContext(options: [.cacheIntermediates: false])
+
+    /// The camera image straight to the keyframe, off the main thread:
+    /// turned to `orientation`, scaled by Core Image so only the 960 px
+    /// image is ever rendered, and encoded at once. The caller keeps the
+    /// JPEG only; the rendered image is let go here.
+    public static func jpeg(_ camera: CIImage, orientation: CGImagePropertyOrientation) -> Data? {
+        let oriented = camera.oriented(orientation)
+        let extent = oriented.extent
+        guard extent.width >= 1, extent.height >= 1, extent.width.isFinite, extent.height.isFinite else { return nil }
+        let size = targetSize(width: Int(extent.width.rounded()), height: Int(extent.height.rounded()))
+        let scaled = oriented
+            .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(size.width) / extent.width, y: CGFloat(size.height) / extent.height))
+        let rect = CGRect(x: 0, y: 0, width: size.width, height: size.height)
+        guard let rendered = context.createCGImage(scaled, from: rect, format: .RGBA8,
+                                                   colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return nil }
+        return jpeg(rendered)
+    }
+
+    /// The long edge of a review thumbnail.
+    public static let thumbnailEdge = 240
+
+    /// A review thumbnail decoded from a keyframe's JPEG, so no full image
+    /// is kept for the review.
+    public static func thumbnail(_ jpeg: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: thumbnailEdge,
+        ] as CFDictionary)
+    }
+
+    #if canImport(UIKit)
+    /// ARKit's camera image is landscape-right whatever the interface
+    /// does: the turn that shows it upright in `interface`.
+    public static func orientation(for interface: UIInterfaceOrientation) -> CGImagePropertyOrientation {
+        switch interface {
+        case .landscapeRight: return .up
+        case .landscapeLeft: return .down
+        case .portraitUpsideDown: return .left
+        default: return .right
+        }
+    }
+    #endif
 
     /// ImageIO still writes a small Exif block (the pixel size). Every APP1
     /// to APP15 and comment segment before the image data is dropped, so no
