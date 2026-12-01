@@ -355,6 +355,7 @@ final class AddressModuleClient: @unchecked Sendable {
             c.queryItems = [URLQueryItem(name: "caps", value: caps.joined(separator: ","))]
             r.url = c.url
         }
+        r.setValue(ClientDevice.header, forHTTPHeaderField: "X-UseSense-Device")
         guard let json = try await send(r), let progress = AddressProgress.decode(json) else {
             throw FlowError(code: .unknown, message: "Malformed progress")
         }

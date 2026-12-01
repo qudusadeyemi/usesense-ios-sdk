@@ -258,12 +258,9 @@ final class ObservationSetupFlow {
 
     /// The `device` block (contract section 3).
     static func deviceInfo() -> [String: Any] {
-        var info = utsname()
-        uname(&info)
-        let model = withUnsafePointer(to: &info.machine) { $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) } }
-        return [
+        [
             "platform": "ios",
-            "model": model,
+            "model": ClientDevice.model,
             "manufacturer": "Apple",
             "os": "iOS",
             "os_version": UIDevice.current.systemVersion,

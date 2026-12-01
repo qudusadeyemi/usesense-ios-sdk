@@ -15,6 +15,27 @@ import UIKit
 /// the capability the server settles the step from the network alone, which is
 /// what older SDKs get. Server contract: docs/sdk/device-trust-protocol.md in
 /// usesense-watchtower.
+/// The phone, sent with the capabilities (`client.device` in run bodies,
+/// `X-UseSense-Device` on the window's progress GET) so the server can apply
+/// its per-model door scan switch (Phase 2b contract, DR-7).
+enum ClientDevice {
+    /// The utsname machine identifier, for example `iPhone15,2`.
+    static let model: String = {
+        var info = utsname()
+        uname(&info)
+        return withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }()
+
+    static var json: [String: String] { ["manufacturer": "Apple", "model": model] }
+    static var header: String { header(model: model) }
+
+    /// `X-UseSense-Device`: `Apple/<model>`, printable ASCII only, trimmed.
+    static func header(model: String) -> String {
+        let printable = String(String.UnicodeScalarView(model.unicodeScalars.filter { (0x20...0x7E).contains($0.value) }))
+        return "Apple/" + printable.trimmingCharacters(in: .whitespaces)
+    }
+}
+
 /// Everything the Flows runner declares to the SDK Runner endpoints, in
 /// `?caps=` and in `client.capabilities`. The server decides what to send from
 /// these strings, never from a version table.

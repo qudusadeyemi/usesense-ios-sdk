@@ -121,6 +121,8 @@ final class AddressDoorRoutesTests: XCTestCase {
         XCTAssertEqual(url.path, "/v1/address/windows/win_1/progress")
         XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
                        [URLQueryItem(name: "caps", value: "door_photo_v1,door_scan_v1")])
+        // The phone, for the per-model door scan switch.
+        XCTAssertEqual(captured.value?.value(forHTTPHeaderField: "X-UseSense-Device"), "Apple/" + ClientDevice.model)
     }
 
     func testFrontageUploadIsMultipartFileAndCaptureMethodCamera() async throws {
