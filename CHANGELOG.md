@@ -7,6 +7,21 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Door scan, optional `UseSenseAR` product and pod (Human at Address
+  Phase 2b).** A guided ARKit walk from the street or gate to the door: camera
+  pose at 10 Hz with tracking state and feature count, planes, GPS at 1 Hz
+  (a mocked fix carries no position), heading and pressure, three keyframes
+  (start, path midpoint, door) and a depth summary (LiDAR scene depth when
+  present). Payload, `scan_attestation` with the shared App Attest key through
+  the same serial gate as check-ins and batches, in-run advance and the
+  window's `door-captures` and `frontage-uploads` routes from the progress
+  screen. Answers `accepted`, `rescan`, `replay_suspected` and `photos_only`,
+  with wording for every server message key. Call `UseSenseAR.register()` at
+  launch. Only `UseSenseAR` links ARKit.
+- **Core: door scan hook.** `door_scan_v1` is announced only with
+  `UseSenseAR` registered on a phone that can scan; the door step offers the
+  scan when the action's `scan` block has retries left and falls back to the
+  Phase 1 photos otherwise. Without `UseSenseAR` nothing changes.
 - **Flows: address steps (`address_capture_v1`).** Country, kind of place, a
   region picker per level of the country profile (read under the run), typed
   fields with live hints from the profile's sanity rules (never a block), shop

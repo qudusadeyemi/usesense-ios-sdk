@@ -12,6 +12,12 @@ let package = Package(
             name: "UseSenseSDK",
             targets: ["UseSenseSDK"]
         ),
+        // Optional door scan (Human at Address Phase 2b). The only product
+        // that links ARKit; call UseSenseAR.register() at launch.
+        .library(
+            name: "UseSenseAR",
+            targets: ["UseSenseAR"]
+        ),
     ],
     targets: [
         .target(
@@ -22,6 +28,22 @@ let package = Package(
             resources: [
                 .process("Resources"),
             ]
+        ),
+        .target(
+            name: "UseSenseAR",
+            dependencies: ["UseSenseSDK"],
+            path: "Sources/UseSenseAR",
+            resources: [
+                .process("Resources"),
+            ],
+            linkerSettings: [
+                .linkedFramework("ARKit"),
+            ]
+        ),
+        .testTarget(
+            name: "UseSenseARTests",
+            dependencies: ["UseSenseAR", "UseSenseSDK"],
+            path: "Tests/UseSenseARTests"
         ),
         .testTarget(
             name: "UseSenseSDKTests",
