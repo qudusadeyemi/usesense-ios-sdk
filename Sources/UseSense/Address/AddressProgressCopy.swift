@@ -188,6 +188,8 @@ enum AddressProgressCopy {
         case "refresh": return FlowCopyResolver.text(help: "address.refresh.title", "It's been a while. Please confirm you still live at \(at).")
         case "check_in": return FlowCopyResolver.text(help: "address.evidence.check_in", "\(token.operatorName.map { $0 + " needs" } ?? "We need") one more thing to confirm your address: a quick check-in there.")
         case "move": return FlowCopyResolver.text(help: "address.move.title", "Still at \(at)?")
+        case "reenter": return FlowCopyResolver.text(help: "address.recapture.title", "\(token.operatorName.map { $0 + " needs" } ?? "We need") you to enter your address again.")
+        case "document": return FlowCopyResolver.text(help: "address.document.title", "\(token.operatorName.map { $0 + " needs" } ?? "We need") a recent bill or other proof of your address. Your photo of it is sent to be checked against the address you gave.")
         case "bill": return FlowCopyResolver.text(help: "address.bill.title", "Your bill shows a different address from where we've seen you. Which is right?")
         case "elsewhere": return FlowCopyResolver.text(help: "address.requested.elsewhere", "\(token.operatorName ?? "The company that asked for this check") needs one more thing, which can't be done in this app yet. Contact them for help.")
         default: return FlowCopyResolver.text(help: "address.dispute.prompt", "If something about your address check is wrong, tell us and we'll look at it again.")

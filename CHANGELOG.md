@@ -39,12 +39,29 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   `.../answers`. The exchange's `requested` routes an evidence or dispute
   link: `check_in` to the claim's check-ins, `which_is_right` to the three
   answers on `.../answers`, a request no longer open to "Nothing more is
-  needed."; `re_enter_address`, `document` and `agent_visit` say to contact
-  the operator (not built here: size budget). The exchange's
+  needed."; `agent_visit` says to contact the operator (the link-side visit
+  screens come later). The exchange's
   `subject_address` and `operator_name` are
   kept with the token so these screens say whose address it is. A claim's
   link is shown even while a window's token is held; the window stays the
   one shown next time.
+- **Re-entering the address (API-11).** `re_enter_address`, and "I've
+  moved" on a claim's token, open the address capture screens with the
+  claim's own `profiles` and `regions` reads, then
+  `POST /v1/address/claims/{id}/recapture` with the `address.claim` consent
+  block for the intro just read. The new claim's token is held; its window,
+  when the Flow asks for one, is shown next. Field errors land on their
+  screens.
+- **Proof of address outside a run.** `document` takes a photo (the camera,
+  or photos without one) and sends it, encoded as the run's document
+  upload, to `POST /v1/address/claims/{id}/documents` as multipart with the
+  `address.document` consent parts. Unreadable or incomplete can be tried
+  again.
+- **Change or cancel an agent visit in a run (AV-21 Booked screen).** While
+  a visit is open (`signals.address.visit`), the waiting and result screens
+  offer "Change or cancel the visit": new days and a band on the visit form
+  (`.../address/visits/{id}/availability`) or cancel (`.../cancel`), with
+  words for `visit_already_booked`.
 - **Copy keys.** Every new string can be overridden through `FlowCopy.help`
   with the contract's keys (`address.dispute.*`, `address.visit.*`,
   `address.move.*`, `address.refresh.title`, `address.evidence.check_in`).

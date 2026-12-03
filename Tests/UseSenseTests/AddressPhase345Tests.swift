@@ -185,6 +185,8 @@ final class AddressDisputeTests: XCTestCase {
 @MainActor
 final class AddressClaimLinkTests: XCTestCase {
     nonisolated let requests = LockedBox<[URLRequest]>()
+    nonisolated(unsafe) var recaptureNext = "check_in"
+    nonisolated(unsafe) var documentStatus = "received"
 
     private func claimToken(_ claim: String = "clm_1") -> AddressToken {
         AddressToken(token: "adt_1", tokenType: "address", windowId: nil, claimId: claim, expiresAt: nil, firstSeenAt: Date(),
@@ -223,6 +225,22 @@ final class AddressClaimLinkTests: XCTestCase {
                     return try reply(200, p)
                 }
                 if path.hasSuffix("/prompts") { return try reply(200, ["prompts": []]) }
+                if path.hasSuffix("/recapture") {
+                    if self.recaptureNext == "invalid" {
+                        return try reply(422, ["error": "x", "code": "invalid_input", "details": ["errors": [["field_key": "street", "message": "Add the street."]]]])
+                    }
+                    let setup: Any = self.recaptureNext == "done" ? NSNull() : ["window_id": "win_r", "observation_token": "obs_r", "route": "check_in"]
+                    return try reply(201, ["claim_id": "clm_new", "previous_claim_id": "clm_1", "status": "open", "replayed": false,
+                                           "address_token": ["token": "adt_new", "expires_at": "2099-01-01T00:00:00Z"],
+                                           "next": ["kind": self.recaptureNext, "reason": NSNull(), "setup": setup]])
+                }
+                if path.hasSuffix("/win_r/progress") {
+                    var p = AddressProgressTests.sample
+                    p["window_id"] = "win_r"
+                    return try reply(200, p)
+                }
+                if path.hasSuffix("/documents") { return try reply(self.documentStatus == "received" ? 201 : 200, ["document_id": "doc_1", "status": self.documentStatus]) }
+                if path.contains("/profiles/") || path.hasSuffix("/regions") { return try reply(200, ["ok": true]) }
                 return try reply(404, ["error": "not found"])
             }
         }
@@ -302,7 +320,7 @@ final class AddressClaimLinkTests: XCTestCase {
     /// NT-MOVE-CHECK: three answers to the claim's answers route.
     func test_theMoveQuestionsAnswersGoToTheAnswersRoute() async throws {
         for (answer, words) in [("still_here", "Thanks. We'll ask you to check in once to confirm."), ("only_away", "Thanks. Nothing more is needed."),
-                                ("moved", "Thanks. We'll ask you for your new address.")] {
+                                ("moved", "Acme Bank needs you to enter your address again.")] {
             requests.set([])
             let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
             store.save(claimToken())
@@ -316,9 +334,9 @@ final class AddressClaimLinkTests: XCTestCase {
             let r = try XCTUnwrap(requests.value?.last)
             XCTAssertEqual(r.url?.path, "/v1/address/claims/clm_1/answers")
             XCTAssertEqual(body(r), ["question": "move_check", "answer": answer])
-            XCTAssertEqual(model.claimTask, "done")
+            XCTAssertEqual(model.claimTask, answer == "moved" ? "reenter" : "done", "I've moved asks for the new address at once")
             XCTAssertEqual(model.shownMessage, words)
-            XCTAssertTrue(model.messageActions.isEmpty)
+            XCTAssertEqual(model.messageActions.map(\.1), answer == "moved" ? ["reenter"] : [])
         }
     }
 
@@ -399,8 +417,9 @@ final class AddressClaimLinkTests: XCTestCase {
     func test_whatWasAskedRoutesTheLink() {
         XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "check_in", "state": "open"]), "check_in")
         XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "which_is_right", "state": NSNull()]), "bill")
-        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "document", "state": "open"]), "elsewhere")
-        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "re_enter_address"]), "elsewhere")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "document", "state": "open"]), "document")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "re_enter_address"]), "reenter")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "agent_visit"]), "elsewhere", "the link-side visit screens are a later pass")
         XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "check_in", "state": "fulfilled"]), "done")
         XCTAssertNil(AddressModuleClient.requestedTask(nil))
     }
@@ -450,11 +469,151 @@ final class AddressClaimLinkTests: XCTestCase {
         XCTAssertEqual(t.purpose, "evidence_request")
     }
 
+    /// API-11: the capture's answer, the `address.claim` grant for the
+    /// intro just read, and the setup extras; the new claim's token is held
+    /// and its window, when the Flow asks for one, is shown.
+    func test_recaptureSendsTheConsent_holdsTheNewClaim_andShowsItsWindow() async throws {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        var t = claimToken()
+        t.requested = "reenter"
+        t.purpose = "evidence_request"
+        store.save(t)
+        let module = module(store: store)
+        let model = AddressProgressModel(module: module)
+        model.prompt = AddressPrompt(notificationId: "n", action: "requested_step", windowId: nil, claimId: "clm_1", exchangeCode: nil)
+        await model.load()
+        XCTAssertEqual(model.messageActions.map(\.1), ["reenter"])
+        XCTAssertEqual(model.shownMessage, "Acme Bank needs you to enter your address again.")
+        let window = try await module.recapture(["country": "NG", "region_ids": ["ng-la", "ng-la-ikj"], "place_type": "home", "entry_mode": "typed", "street": "Allen Avenue"], from: t)
+        let r = try XCTUnwrap(requests.value?.last { $0.url!.path.hasSuffix("/recapture") })
+        XCTAssertEqual(r.url?.path, "/v1/address/claims/clm_1/recapture")
+        let sent = try XCTUnwrap(body(r))
+        XCTAssertEqual(sent["consent"] as? NSDictionary, ["purpose": "address.claim", "text_version": "ios-address-claim-1", "locale": "en", "screen_id": "address.recapture"])
+        XCTAssertEqual(sent["street"] as? String, "Allen Avenue")
+        XCTAssertNotNil((sent["setup"] as? NSDictionary)?["device"])
+        XCTAssertEqual(store.all().first { $0.claimId == "clm_new" && $0.windowId == nil }?.token, "adt_new")
+        XCTAssertEqual(window?.windowId, "win_r")
+        XCTAssertEqual(window?.claimId, "clm_new")
+        await model.recaptured(window: window)
+        XCTAssertEqual(model.progress?.windowId, "win_r")
+        XCTAssertEqual(model.message, "Thanks. We have your new address.")
+    }
+
+    func test_recaptureWithNothingMoreAsked_andItsFieldErrors() async throws {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(claimToken())
+        let module = module(store: store)
+        recaptureNext = "done"
+        let none = try await module.recapture(["country": "NG"], from: claimToken())
+        XCTAssertNil(none)
+        recaptureNext = "invalid"
+        do {
+            _ = try await module.recapture(["country": "NG"], from: claimToken())
+            XCTFail("expected field errors")
+        } catch let e as FlowError {
+            XCTAssertEqual(e.code, .invalidInput)
+            XCTAssertEqual(e.details, ["street": "Add the street."])
+        }
+    }
+
+    /// The capture screen's reads go to the claim's own routes.
+    func test_theReferenceReadsAreTheClaims() async throws {
+        let module = module(store: AddressTokenStore(storage: InMemoryAddressSecretStorage()))
+        let client = module.client(for: claimToken())
+        _ = try await client.claimGet(claimToken(), "/profiles/NG")
+        _ = try await client.claimGet(claimToken(), "/regions", query: [URLQueryItem(name: "country", value: "NG"), URLQueryItem(name: "parent", value: "ng-la")])
+        XCTAssertEqual(requests.value?.map { $0.url!.path }, ["/v1/address/claims/clm_1/profiles/NG", "/v1/address/claims/clm_1/regions"])
+        XCTAssertEqual(requests.value?.last?.url?.query, "country=NG&parent=ng-la")
+        XCTAssertEqual(requests.value?.last?.value(forHTTPHeaderField: "Authorization"), "Bearer adt_1")
+    }
+
+    /// RV-5 document: multipart with the photo, how it was taken, and the
+    /// `address.document` consent parts.
+    func test_theDocumentUploadIsMultipartWithItsConsentParts() async throws {
+        let client = module(store: AddressTokenStore(storage: InMemoryAddressSecretStorage())).client(for: claimToken())
+        let answer = try await client.claimDocument(claimToken(), jpeg: Data([0xFF, 0xD8, 0xFF]), captureMethod: "camera")
+        XCTAssertEqual(answer["status"] as? String, "received")
+        let r = try XCTUnwrap(requests.value?.last)
+        XCTAssertEqual(r.url?.path, "/v1/address/claims/clm_1/documents")
+        XCTAssertTrue(r.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("multipart/form-data; boundary=") ?? false)
+        let text = String(decoding: r.httpBody ?? Data(), as: UTF8.self)
+        for part in ["name=\"captureMethod\"\r\n\r\ncamera", "name=\"consent_purpose\"\r\n\r\naddress.document", "name=\"consent_text_version\"\r\n\r\nios-document-1",
+                     "name=\"consent_locale\"\r\n\r\nen", "name=\"consent_screen_id\"\r\n\r\naddress.document_upload", "name=\"file\"; filename=\"document.jpg\""] {
+            XCTAssertTrue(text.contains(part), part)
+        }
+    }
+
+    func test_aDocumentReceivedIsDone_anUnreadableOneCanBeTriedAgain() async {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        var t = claimToken()
+        t.requested = "document"
+        store.save(t)
+        let module = module(store: store)
+        let model = AddressProgressModel(module: module)
+        model.prompt = AddressPrompt(notificationId: "n", action: "requested_step", windowId: nil, claimId: "clm_1", exchangeCode: nil)
+        await model.load()
+        XCTAssertEqual(model.messageActions.map(\.1), ["document"])
+        XCTAssertTrue(model.shownMessage?.hasPrefix("Acme Bank needs a recent bill or other proof of your address.") ?? false)
+        let client = module.client(for: t)
+        documentStatus = "failed"
+        await model.documentSent { try await client.claimDocument(t, jpeg: Data([1]), captureMethod: "upload") }
+        XCTAssertEqual(model.claimTask, "document")
+        XCTAssertTrue(model.shownMessage?.hasSuffix("We couldn't read that document. Please try again.") ?? false)
+        documentStatus = "received"
+        await model.documentSent { try await client.claimDocument(t, jpeg: Data([1]), captureMethod: "upload") }
+        XCTAssertEqual(model.claimTask, "done")
+        XCTAssertEqual(model.shownMessage, "Thanks. We've received your document.")
+    }
+
     func test_whichFailuresSayWhat() {
         XCTAssertEqual(AddressProgressModel.claimFailed(FlowError(code: .unknown, message: "x", serverCode: "conflict")),
                        "This address is no longer in use, so there is nothing to do here.")
         XCTAssertEqual(AddressProgressModel.claimFailed(FlowError(code: .unknown, message: "x", serverCode: "monitoring_not_active")), "There is nothing to do here now.")
         XCTAssertEqual(AddressProgressModel.claimFailed(URLError(.notConnectedToInternet)), "That did not go through. Check your connection and try again.")
+    }
+}
+
+/// AV-21 Booked screen "Change or cancel" in a run.
+final class VisitChangeTests: XCTestCase {
+    func test_theOpenVisitIsReadFromTheRun() throws {
+        func view(_ status: String) throws -> FlowRunView {
+            try FlowRunView.decode(["flowRun": ["id": "fr_1", "state": "pending", "environment": "production", "pendingAction": NSNull()],
+                                    "stepRuns": [["stepId": "visit", "verdict": "pending", "signals": ["address": ["visit": ["id": "vis_1", "status": status]]]]]])
+        }
+        XCTAssertEqual(try view("awaiting_authorisation").openVisitId, "vis_1")
+        XCTAssertEqual(try view("requested").openVisitId, "vis_1")
+        XCTAssertNil(try view("completed").openVisitId)
+        XCTAssertNil(try view("cancelled").openVisitId)
+    }
+
+    func test_theChangeFormOffersTheNextSevenDaysAndTheBands() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Africa/Lagos")!
+        let spec = VisitCaptureSpec.change(from: Date(timeIntervalSince1970: 1_796_000_000), calendar: cal)
+        let days = spec.fields.filter { $0.key.hasPrefix("visit_day:") }.map { String($0.key.dropFirst(10)) }
+        XCTAssertEqual(days.count, 7)
+        XCTAssertEqual(days.first, "2026-12-01", "from tomorrow, in the given calendar")
+        XCTAssertEqual(spec.fields.last?.key, "visit_band")
+        XCTAssertEqual(spec.fields.last?.options?.map(\.value), ["morning", "afternoon", "evening"])
+        let read = spec.read(values: ["visit_band": "evening"], booleans: ["visit_day:" + days[2]: true])
+        XCTAssertEqual(VisitCaptureSpec.availability(try XCTUnwrap(read.inputs)) as NSDictionary, ["availability": ["days": [days[2]], "band": "evening"]])
+    }
+
+    func test_theRunsVisitRoutes_andTheirWords() async throws {
+        let captured = LockedBox<URLRequest>()
+        let client = FlowsClient(flowRunId: "fr_1", sdkToken: "tok", apiBaseURL: URL(string: "https://api.usesense.ai")!) { request in
+            captured.set(request)
+            return (try JSONSerialization.data(withJSONObject: ["error": "x", "code": "visit_already_booked"]), HTTPURLResponse(url: request.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!)
+        }
+        var failure: Error?
+        do { _ = try await client.visitPost("vis_1", "availability", body: ["availability": ["days": ["2026-12-08"], "band": "morning"]]) } catch { failure = error }
+        XCTAssertEqual(captured.value?.url?.path, "/v1/sdk/flow-runs/fr_1/address/visits/vis_1/availability")
+        XCTAssertEqual(captured.value?.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
+        XCTAssertEqual(VisitCaptureSpec.changeAnswer(failure, cancelled: false),
+                       "The agent already has this visit, so its times can't be changed now. You can still cancel it.")
+        XCTAssertEqual(VisitCaptureSpec.changeAnswer(nil, cancelled: true), "Your visit is cancelled.")
+        XCTAssertEqual(VisitCaptureSpec.changeAnswer(nil, cancelled: false), "Your visit times are changed.")
+        XCTAssertEqual(VisitCaptureSpec.changeAnswer(FlowError(code: .unknown, message: "x", serverCode: "conflict"), cancelled: true), "This visit has already finished.")
     }
 }
 

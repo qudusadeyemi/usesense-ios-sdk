@@ -413,6 +413,10 @@ public struct FlowRunView {
     /// (`stepRuns[].signals.address.claim_id`), which the result screen's
     /// "This is wrong" disputes.
     var disputeClaimId: String? = nil
+    /// AV-21 Booked screen: an agent visit still open in this run
+    /// (`stepRuns[].signals.address.visit.id`), which the person may change
+    /// or cancel.
+    var openVisitId: String? = nil
 
     /// The dashboard branding layer for the run. Every field is optional: a
     /// value the operator never configured is nil, never a built-in default
@@ -463,6 +467,11 @@ public struct FlowRunView {
         view.disputeClaimId = (root["stepRuns"] as? [[String: Any]])?.lazy.compactMap { step -> String? in
             guard let verdict = step["verdict"] as? String, verdict == "review" || verdict == "reject" else { return nil }
             return CheckInCapture.text(((step["signals"] as? [String: Any])?["address"] as? [String: Any])?["claim_id"])
+        }.first
+        view.openVisitId = (root["stepRuns"] as? [[String: Any]])?.lazy.compactMap { step -> String? in
+            let visit = ((step["signals"] as? [String: Any])?["address"] as? [String: Any])?["visit"] as? [String: Any]
+            guard ["awaiting_authorisation", "requested", "accepted", "in_progress"].contains(visit?["status"] as? String ?? "") else { return nil }
+            return CheckInCapture.text(visit?["id"])
         }.first
         return view
     }

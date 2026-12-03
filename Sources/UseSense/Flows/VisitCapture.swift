@@ -38,6 +38,38 @@ public struct VisitCaptureSpec: Sendable, Equatable {
         )
     }
 
+    /// "Change or cancel" (AV-21 Booked screen): the next 7 days from
+    /// tomorrow and the three bands, on the same form.
+    static func change(from now: Date = Date(), calendar: Calendar = .current) -> VisitCaptureSpec {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = calendar
+        f.timeZone = calendar.timeZone
+        f.dateFormat = "yyyy-MM-dd"
+        let days = (1...7).compactMap { calendar.date(byAdding: .day, value: $0, to: now).map(f.string) }
+        let bands = [("morning", "Morning, 9 to 12"), ("afternoon", "Afternoon, 12 to 4"), ("evening", "Evening, 4 to 6")].map { ["value": $0.0, "label": $0.1] }
+        return decode(["visitConfig": ["days": days], "fallback": ["fields": [
+            ["key": "visit_band", "type": "select", "label": FlowCopyResolver.text(help: "address.visit.band", "Usually there in the"), "options": bands],
+        ]]])
+    }
+
+    /// The change route's body from the form's answers.
+    static func availability(_ inputs: [String: Any]) -> [String: Any] {
+        ["availability": ["days": inputs["visit_days"] ?? [], "band": inputs["visit_band"] ?? ""]]
+    }
+
+    /// The words for the change or cancel answer.
+    static func changeAnswer(_ error: Error?, cancelled: Bool) -> String {
+        switch (error as? FlowError)?.serverCode {
+        case nil where error == nil:
+            return cancelled ? FlowCopyResolver.text(help: "address.visit.cancelled", "Your visit is cancelled.")
+                : FlowCopyResolver.text(help: "address.visit.changed", "Your visit times are changed.")
+        case "visit_already_booked": return FlowCopyResolver.text(help: "address.visit.already_booked", "The agent already has this visit, so its times can't be changed now. You can still cancel it.")
+        case "conflict": return FlowCopyResolver.text(help: "address.visit.finished", "This visit has already finished.")
+        default: return "That did not go through. Check your connection and try again."
+        }
+    }
+
     /// "Mon 7 Dec" for a Place date; the raw value when it does not parse.
     static func dayLabel(_ day: String) -> String {
         let f = DateFormatter()

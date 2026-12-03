@@ -391,6 +391,13 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             }
             host.rootView = screen
         }
+        if let visitId = view.openVisitId {
+            screen.onVisit = { [weak self, weak host] in
+                guard let self, let host else { return }
+                self.presentVisitChange(visitId, over: host)
+            }
+            host.rootView = screen
+        }
         host.modalPresentationStyle = .fullScreen
         present(host, animated: true)
     }
@@ -1110,6 +1117,39 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         present(host, animated: true)
     }
 
+    /// AV-21 "Change or cancel": new days and a band on the visit form, or
+    /// cancel, on the run's visit routes. The answer is said on the screen;
+    /// Continue then closes it, and the run is read again.
+    private func presentVisitChange(_ visitId: String, over presenter: UIViewController) {
+        let spec = VisitCaptureSpec.change()
+        let model = FormModel(fields: spec.fields)
+        model.title = FlowCopyResolver.text(help: "address.visit.change", "Change or cancel the visit")
+        model.subtitle = FlowCopyResolver.text(help: "address.visit.change_body", "Tick the days you're usually there, or cancel the visit.")
+        let client = self.client
+        let send = { [weak self, weak model] (suffix: String, body: [String: Any]) in
+            guard let model, !model.isBusy else { return }
+            model.isBusy = true
+            Task { @MainActor in
+                var failure: Error?
+                do { _ = try await client.visitPost(visitId, suffix, body: body) } catch { failure = error }
+                model.statusLine = VisitCaptureSpec.changeAnswer(failure, cancelled: suffix == "cancel")
+                model.statusIsGood = failure == nil
+                model.isBusy = false
+                AccessibilityAnnouncer.announce(model.statusLine ?? "")
+                if failure == nil { await self?.load() }
+            }
+        }
+        model.secondaryAction = FormModel.SecondaryAction(title: FlowCopyResolver.text(help: "address.visit.cancel", "Cancel the visit")) { send("cancel", [:]) }
+        let host = FormScreen.host(model) { [weak model, weak presenter] in
+            guard let model, !model.isBusy else { return }
+            if model.statusIsGood { return presenter?.dismiss(animated: true) ?? () }
+            let read = spec.read(values: model.values, booleans: model.booleans)
+            model.errors = read.errors
+            if let inputs = read.inputs { send("availability", VisitCaptureSpec.availability(inputs)) }
+        }
+        presenter.present(host, animated: true)
+    }
+
     // MARK: - Door photos (door_photo_v1)
 
     private func presentDoorPhoto(spec: DoorPhotoCaptureSpec) {
@@ -1468,6 +1508,19 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 }
             }, for: .touchUpInside)
             stack.addArrangedSubview(s)
+        }
+
+        // AV-21 Booked screen: change or cancel an open agent visit.
+        if let visitId = view_?.openVisitId {
+            let change = UIButton(type: .system)
+            change.setTitle(FlowCopyResolver.text(help: "address.visit.change", "Change or cancel the visit"), for: .normal)
+            change.titleLabel?.font = .preferredFont(forTextStyle: .body)
+            change.titleLabel?.adjustsFontForContentSizeCategory = true
+            change.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                self.presentVisitChange(visitId, over: Self.topPresenter(from: self))
+            }, for: .touchUpInside)
+            stack.addArrangedSubview(change)
         }
 
         contentContainer.addSubview(stack)
@@ -1841,7 +1894,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// rejected outright (`payload_too_large`), which the subject experiences as
     /// an unexplained failure after they have already done the work. Downscale
     /// first, then step quality down until it fits.
-    private static func encodeDocumentForUpload(_ image: UIImage) -> String? {
+    static func encodeDocumentForUpload(_ image: UIImage) -> String? {
         let scaled = downscale(image, maxEdge: documentMaxEdge)
         for quality in [CGFloat(0.85), 0.7, 0.55, 0.4] {
             guard let data = scaled.jpegData(compressionQuality: quality) else { continue }

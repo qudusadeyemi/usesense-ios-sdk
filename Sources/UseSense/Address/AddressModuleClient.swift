@@ -301,7 +301,12 @@ final class AddressModuleClient: @unchecked Sendable {
         // 410 code_invalid (API-20) and window_ended are not the transport's
         // fault: keep the server's code for the screen.
         if http.statusCode == 410 { throw FlowError(code: .tokenInvalid, message: message, serverCode: code) }
-        throw FlowsClient.translate(status: http.statusCode, code: code, message: message)
+        // 422 invalid_input (recapture): details.errors as [field_key: message].
+        var details: [String: String] = [:]
+        for e in (envelope?["details"] as? [String: Any])?["errors"] as? [[String: Any]] ?? [] {
+            if let k = e["field_key"] as? String, let m = e["message"] as? String { details[k] = m }
+        }
+        throw FlowsClient.translate(status: http.statusCode, code: code, message: message, details: details)
     }
 
     /// The same code always gets the same key, so a retry after a lost
@@ -352,7 +357,12 @@ final class AddressModuleClient: @unchecked Sendable {
     static func requestedTask(_ r: [String: Any]?) -> String? {
         guard let kind = r?["kind"] as? String else { return nil }
         if let state = r?["state"] as? String, state != "open" { return "done" }
-        return kind == "check_in" ? kind : kind == "which_is_right" ? "bill" : "elsewhere"
+        switch kind {
+        case "check_in", "document": return kind
+        case "which_is_right": return "bill"
+        case "re_enter_address": return "reenter"
+        default: return "elsewhere"
+        }
     }
 
     private static func windowPath(_ windowId: String, _ suffix: String) -> String {
@@ -468,17 +478,46 @@ final class AddressModuleClient: @unchecked Sendable {
     /// A frontage photo: multipart, the image in part `file` and the field
     /// `captureMethod` (`camera`). Answers `{document_id}`.
     func frontageUpload(token: AddressToken, jpeg: Data, captureMethod: String) async throws -> String {
-        let b = "usesense-" + UUID().uuidString
-        var body = Data("--\(b)\r\nContent-Disposition: form-data; name=\"captureMethod\"\r\n\r\n\(captureMethod)\r\n--\(b)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"frontage.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8)
-        body.append(jpeg)
-        body.append(Data("\r\n--\(b)--\r\n".utf8))
-        var r = try request("POST", Self.windowPath(token.windowId ?? "", "/frontage-uploads"), token: token.token)
-        r.setValue("multipart/form-data; boundary=\(b)", forHTTPHeaderField: "Content-Type")
-        r.httpBody = body
-        guard let id = (try await send(r) as? [String: Any])?["document_id"] as? String else {
+        let answer = try await multipart(Self.windowPath(token.windowId ?? "", "/frontage-uploads"), token: token, jpeg: jpeg, fields: [("captureMethod", captureMethod)], name: "frontage")
+        guard let id = (answer as? [String: Any])?["document_id"] as? String else {
             throw FlowError(code: .unknown, message: "Malformed upload response")
         }
         return id
+    }
+
+    /// A JPEG in part `file` after `fields`, as multipart (the request's
+    /// body sets Content-Length).
+    private func multipart(_ path: String, token: AddressToken, jpeg: Data, fields: [(String, String)], name: String = "document") async throws -> Any? {
+        let b = "usesense-" + UUID().uuidString
+        var body = Data()
+        for (name, value) in fields { body.append(Data("--\(b)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8)) }
+        body.append(Data("--\(b)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(name).jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8))
+        body.append(jpeg)
+        body.append(Data("\r\n--\(b)--\r\n".utf8))
+        var r = try request("POST", path, token: token.token)
+        r.setValue("multipart/form-data; boundary=\(b)", forHTTPHeaderField: "Content-Type")
+        r.httpBody = body
+        return try await send(r)
+    }
+
+    /// Proof of address outside a run (`POST /v1/address/claims/{id}/documents`):
+    /// the photo, how it was taken, and the `address.document` consent parts
+    /// for the words shown before it. `{document_id, status, ...}` back.
+    func claimDocument(_ token: AddressToken, jpeg: Data, captureMethod: String) async throws -> [String: Any] {
+        let fields = [("captureMethod", captureMethod), ("consent_purpose", "address.document"), ("consent_text_version", AddressConsent.document.textVersion),
+                      ("consent_locale", AddressConsent.locale), ("consent_screen_id", AddressConsent.document.screenId)]
+        return (try await multipart(Self.claimPath(token, "/documents"), token: token, jpeg: jpeg, fields: fields) as? [String: Any]) ?? [:]
+    }
+
+    /// The claim's reference reads for the capture screen (recapture):
+    /// `/profiles/{country}` and `/regions`.
+    func claimGet(_ token: AddressToken, _ suffix: String, query: [URLQueryItem] = []) async throws -> Any {
+        var r = try request("GET", Self.claimPath(token, suffix), token: token.token)
+        if !query.isEmpty, var c = r.url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) }) {
+            c.queryItems = query
+            r.url = c.url
+        }
+        return try await send(r) ?? [:]
     }
 
     /// The door answer (the Phase 1 photo body); the reply is
@@ -494,8 +533,12 @@ final class AddressModuleClient: @unchecked Sendable {
     /// `/check-ins` (an evidence request's or a dispute's check-in),
     /// `/answers` (NT-MOVE-CHECK, MN-9) and `/disputes` (15.5).
     func claimPost(_ token: AddressToken, _ suffix: String, _ body: [String: Any]) async throws -> Any? {
+        try await send(try request("POST", Self.claimPath(token, suffix), token: token.token, body: body))
+    }
+
+    private static func claimPath(_ token: AddressToken, _ suffix: String) -> String {
         let id = (token.claimId ?? "").addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? ""
-        return try await send(try request("POST", "/v1/address/claims/\(id)\(suffix)", token: token.token, body: body))
+        return "/v1/address/claims/\(id)\(suffix)"
     }
 
     func stop(token: AddressToken) async throws {

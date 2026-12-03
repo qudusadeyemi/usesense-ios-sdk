@@ -275,6 +275,13 @@ public final class FlowsClient: @unchecked Sendable {
         try await sendAllowingEmpty(try makeRequest(method: "POST", suffix: "/address/disputes", body: body))
     }
 
+    /// AV-21 "Change or cancel": `POST .../address/visits/{visitId}/availability`
+    /// (`{availability: {days, band}}`) or `.../cancel`; the visit must be the run's.
+    func visitPost(_ visitId: String, _ suffix: String, body: [String: Any]) async throws -> Any? {
+        let id = visitId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? visitId
+        return try await sendAllowingEmpty(try makeRequest(method: "POST", suffix: "/address/visits/\(id)/\(suffix)", body: body))
+    }
+
     @_spi(UseSenseAR) public func recordAddressConsent(_ purpose: AddressConsent.Purpose) async throws {
         let request = try makeRequest(method: "POST", suffix: "/address/consents", body: AddressConsent.body(purpose))
         _ = try await sendAllowingEmpty(request)

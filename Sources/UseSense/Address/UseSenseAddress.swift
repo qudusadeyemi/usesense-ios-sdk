@@ -601,7 +601,12 @@ final class AddressModule {
     /// from then on it is an ordinary window, the one shown.
     func openClaimWindow(_ token: AddressToken, refresh: Bool) async throws -> AddressToken {
         let body: [String: Any] = ["device": ObservationSetupFlow.deviceInfo(), "capabilities": ObservationCapability.announced(motionAvailable: false, wifiEntitled: false)]
-        let json = try await client(for: token).claimPost(token, refresh ? "/windows" : "/check-ins", body)
+        return try adoptWindow(try await client(for: token).claimPost(token, refresh ? "/windows" : "/check-ins", body), claim: token)
+    }
+
+    /// A window opened on a claim (its observation setup answer): its token
+    /// is held and it becomes the window shown.
+    func adoptWindow(_ json: Any?, claim token: AddressToken) throws -> AddressToken {
         guard let answer = ObservationSetupAnswer.decode(json, fallbackWindowId: nil, profile: "home") else {
             throw FlowError(code: .unknown, message: "Malformed window")
         }
@@ -612,6 +617,104 @@ final class AddressModule {
         store.save(window)
         store.activate(windowId: id)
         return store.load(windowId: id) ?? window
+    }
+
+    /// Re-entering the address (API-11) on the address capture screens,
+    /// with the claim's own profile and region reads. The new claim's token
+    /// is held; its window, when the Flow asks for one, is shown next.
+    func presentRecapture(over host: UIViewController, model: AddressProgressModel) {
+        guard let token = model.shownToken else { return }
+        let client = self.client(for: token)
+        weak var capture: UIViewController?
+        weak var form: AddressCaptureModel?
+        let m = AddressCaptureModel(
+            spec: AddressCaptureSpec(entryModes: ["typed"], hereNow: .off),
+            asksHereNow: false,
+            sdkVersion: UseSenseAPIClient.sdkVersion,
+            dependencies: AddressCaptureModel.Dependencies(
+                loadProfile: { country in
+                    guard let p = AddressProfile.decode(try await client.claimGet(token, "/profiles/" + country.uppercased())) else { throw FlowError(code: .unknown, message: "Malformed profile") }
+                    return p
+                },
+                loadRegions: { country, parent, query in
+                    var q = [URLQueryItem(name: "country", value: country.uppercased())]
+                    if let parent, !parent.isEmpty { q.append(URLQueryItem(name: "parent", value: parent)) }
+                    if let query, !query.trimmingCharacters(in: .whitespaces).isEmpty { q.append(URLQueryItem(name: "q", value: String(query.prefix(100)))) }
+                    guard let l = AddressRegionListing.decode(try await client.claimGet(token, "/regions", query: q)) else { throw FlowError(code: .unknown, message: "Malformed regions") }
+                    return l
+                },
+                recordConsent: {},
+                submit: { [weak self, weak model] inputs in
+                    Task { @MainActor in
+                        guard let self, let model else { return }
+                        do {
+                            let window = try await self.recapture(inputs, from: token)
+                            capture?.dismiss(animated: true)
+                            await model.recaptured(window: window)
+                        } catch let e as FlowError where e.code == .invalidInput {
+                            form?.applyServerErrors(e.details.isEmpty ? ["recapture": e.message] : e.details)
+                        } catch {
+                            form?.applyServerErrors(["recapture": AddressProgressModel.claimFailed(error)])
+                        }
+                    }
+                },
+                cancel: { capture?.dismiss(animated: true) }
+            )
+        )
+        form = m
+        let vc = UIHostingController(rootView: AddressCaptureScreen(model: m, brandColor: USColors.primary, branding: nil))
+        vc.modalPresentationStyle = .fullScreen
+        capture = vc
+        host.present(vc, animated: true)
+    }
+
+    /// The recapture body (the capture step's answer, the `address.claim`
+    /// grant for the intro the person just read, the setup extras) sent;
+    /// the new claim's token held; its window, if any, adopted.
+    func recapture(_ inputs: [String: Any], from token: AddressToken) async throws -> AddressToken? {
+        var body = inputs
+        body["consent"] = ["purpose": "address.claim", "text_version": AddressConsent.recapture.textVersion, "locale": AddressConsent.locale,
+                           "screen_id": AddressConsent.recapture.screenId]
+        body["setup"] = ["device": ObservationSetupFlow.deviceInfo(), "capabilities": ObservationCapability.announced(motionAvailable: false, wifiEntitled: false)]
+        guard let answer = try await client(for: token).claimPost(token, "/recapture", body) as? [String: Any],
+              let claimId = answer["claim_id"] as? String else { throw FlowError(code: .unknown, message: "Malformed recapture answer") }
+        var held = token
+        if let t = (answer["address_token"] as? [String: Any])?["token"] as? String {
+            held = AddressToken(token: t, tokenType: "address", windowId: nil, claimId: claimId,
+                                expiresAt: AddressProgress.date((answer["address_token"] as? [String: Any])?["expires_at"]),
+                                firstSeenAt: now(), apiBaseURL: token.apiBaseURL, operatorName: token.operatorName, purpose: token.purpose)
+            store.save(held)
+        }
+        let next = answer["next"] as? [String: Any]
+        guard next?["kind"] as? String != "done", let setup = next?["setup"] else { return nil }
+        return try adoptWindow(setup, claim: held)
+    }
+
+    /// Proof of address outside a run: the camera (or photos when there is
+    /// none) through the frontage picker, the same encoding as the run's
+    /// document upload, then the claim's documents route.
+    private var documentPicker: FrontagePickerCoordinator?
+
+    func presentDocument(over host: UIViewController, model: AddressProgressModel) {
+        guard let token = model.shownToken else { return }
+        let picker = UIImagePickerController()
+        picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
+        let coordinator = FrontagePickerCoordinator()
+        coordinator.onPick = { [weak self, weak model] image, method in
+            guard let self, let model else { return }
+            let client = self.client(for: token)
+            Task { @MainActor in
+                await model.documentSent {
+                    guard let jpeg = FlowsRunnerViewController.encodeDocumentForUpload(image).flatMap({ Data(base64Encoded: $0) }) else { return [:] }
+                    return try await client.claimDocument(token, jpeg: jpeg, captureMethod: method)
+                }
+            }
+        }
+        coordinator.onEnd = { [weak self] in self?.documentPicker = nil }
+        documentPicker = coordinator
+        picker.delegate = coordinator
+        picker.presentationController?.delegate = coordinator
+        host.present(picker, animated: true)
     }
 
     /// "This is wrong" (15.5): the five explanations and an optional text
@@ -903,7 +1006,8 @@ final class AddressProgressModel: ObservableObject {
     static func claimFailed(_ e: Error) -> String {
         switch (e as? FlowError)?.serverCode {
         case "conflict": return "This address is no longer in use, so there is nothing to do here."
-        case "monitoring_not_active", "question_not_open", "address_not_enabled": return "There is nothing to do here now."
+        case "monitoring_not_active", "question_not_open", "address_not_enabled", "recapture_not_requested", "document_not_requested": return "There is nothing to do here now."
+        case "recapture_limit_reached", "too_many_uploads": return "This has been tried too many times. Contact the company that asked for this check for help."
         default: return "That did not go through. Check your connection and try again."
         }
     }
@@ -930,6 +1034,8 @@ final class AddressProgressModel: ObservableObject {
                     (FlowCopyResolver.text(help: "address.bill.bill_for_another_place", "The bill is for another place"), "bill_for_another_place"),
                     (FlowCopyResolver.text(help: "address.bill.both_mine", "Both are mine"), "both_mine")]
         case "result"?: return [(FlowCopyResolver.text(help: "address.dispute.action", "This is wrong"), "dispute")]
+        case "reenter"?: return [(FlowCopyResolver.text(help: "address.recapture.action", "Enter my address"), "reenter")]
+        case "document"?: return [(FlowCopyResolver.text(help: "address.document.action", "Add a document"), "document")]
         case "done"?, "elsewhere"?: return []
         default: return [("Try again", "retry")]
         }
@@ -946,6 +1052,10 @@ final class AddressProgressModel: ObservableObject {
             if let presenter { AddressModule.presentDispute(over: presenter, operatorName: token.operatorName) { try await client.claimPost(token, "/disputes", $0) } }
             return
         }
+        if id == "reenter" || id == "document", let presenter {
+            message = nil
+            return id == "reenter" ? module.presentRecapture(over: presenter, model: self) : module.presentDocument(over: presenter, model: self)
+        }
         message = nil
         checkInBusy = true
         defer { checkInBusy = false }
@@ -959,6 +1069,12 @@ final class AddressProgressModel: ObservableObject {
             }
             let move = AddressModule.claimTask(id) == "move"
             _ = try await module.client(for: token).claimPost(token, "/answers", ["question": move ? "move_check" : "bill_home", "answer": id])
+            // "I've moved" on a claim's own token: the new address, now.
+            if id == "moved" && !token.isObservation {
+                claimTask = "reenter"
+                if let presenter { module.presentRecapture(over: presenter, model: self) }
+                return
+            }
             claimTask = "done"
             message = !move
                 ? FlowCopyResolver.text(help: "address.bill.done", "Thanks. We'll use your answer.")
@@ -967,6 +1083,38 @@ final class AddressProgressModel: ObservableObject {
                 : id == "moved"
                 ? FlowCopyResolver.text(help: "address.move.moved_done", "Thanks. We'll ask you for your new address.")
                 : FlowCopyResolver.text(help: "address.move.still_here_done", "Thanks. We'll ask you to check in once to confirm.")
+        } catch {
+            message = Self.claimFailed(error)
+        }
+        announce(message ?? "")
+    }
+
+    /// The new address was taken: its window is shown, or nothing more is
+    /// asked now.
+    func recaptured(window: AddressToken?) async {
+        claimTask = "done"
+        if let window {
+            token = window
+            claimTask = nil
+            await load()
+        }
+        message = FlowCopyResolver.text(help: "address.recapture.done", "Thanks. We have your new address.")
+        announce(message!)
+    }
+
+    /// The document upload's answer: received is done; unreadable or
+    /// incomplete can be tried again.
+    func documentSent(_ send: () async throws -> [String: Any]) async {
+        checkInBusy = true
+        defer { checkInBusy = false }
+        do {
+            let answer = try await send()
+            if answer["status"] as? String == "received" {
+                claimTask = "done"
+                message = FlowCopyResolver.text(help: "address.document.received", "Thanks. We've received your document.")
+            } else {
+                message = FlowCopyResolver.text(help: "address.document.failed", "We couldn't read that document. Please try again.")
+            }
         } catch {
             message = Self.claimFailed(error)
         }
