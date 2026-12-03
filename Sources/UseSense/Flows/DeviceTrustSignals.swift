@@ -52,9 +52,9 @@ enum FlowRunnerCapability {
     /// The door scan (Phase 2b): only with UseSenseAR registered on a phone
     /// that can scan.
     static let doorScanV1 = "door_scan_v1"
-    /// The agent visit screens (Phase 3, AV-21). The same string the
-    /// observation setup announces for visit monitoring, so it goes once.
-    static let visitV1 = ObservationCapability.visit
+    /// The agent visit screens (Phase 3, AV-21). Not `visit_v1`, which is
+    /// the Phase 2 observation capability for visit monitoring.
+    static let agentVisitV1 = "agent_visit_v1"
 
     /// The Info.plist key iOS needs before it will show the when-in-use
     /// location prompt.
@@ -109,7 +109,7 @@ enum FlowRunnerCapability {
         #if canImport(UIKit)
         all.append(addressCaptureV1)
         // The visit screens need no permission: always.
-        all.append(visitV1)
+        all.append(agentVisitV1)
         #if canImport(CoreLocation)
         if host.hasLocationPurposeString && host.hasCameraPurposeString && host.hasFrontCamera {
             all.append(checkInV1)
@@ -123,7 +123,7 @@ enum FlowRunnerCapability {
         // Phase 2: observation, visits, activity when Motion can work,
         // Wi-Fi only with the entitlement (contract section 3).
         if host.canObserve {
-            all.append(contentsOf: ObservationCapability.announced(motionAvailable: host.hasMotion, wifiEntitled: host.wifiEntitled).filter { $0 != visitV1 })
+            all.append(contentsOf: ObservationCapability.announced(motionAvailable: host.hasMotion, wifiEntitled: host.wifiEntitled))
         }
         #endif
         #endif

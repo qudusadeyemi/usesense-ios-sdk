@@ -45,6 +45,11 @@ struct AddressToken: Codable, Equatable {
     /// hours and the reminders scheduled on this phone use it. Nil until a
     /// prompt has said; then the phone's own zone is used.
     var placeTimeZone: String? = nil
+    /// What a claim's link asks, from the exchange's `requested` (Phases 4
+    /// and 5): `check_in`, `bill` (which_is_right), `elsewhere` (a kind this
+    /// SDK does not take: re_enter_address, document, agent_visit), or
+    /// `done` when the request is no longer open. Nil: the link's action.
+    var requested: String? = nil
 
     /// One entry per window; a claim's token, which has no window, by claim.
     var key: String { windowId.map { "window:\($0)" } ?? "claim:\(claimId ?? token)" }

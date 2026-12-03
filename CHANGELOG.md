@@ -21,8 +21,9 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   PIN or a code, the description the agent will use) and what booking
   shares. Booking records `address.agent_visit` through the run's consents
   route before the answer; "Another way" sends `visit_choice: other` alone.
-  The rebooking screen (`rebooking: true`) has its own words. `visit_v1` is
-  announced on every host, once (visit monitoring already used the string).
+  The rebooking screen (`rebooking: true`) has its own words. The screens
+  are announced as `agent_visit_v1` on every host; `visit_v1` keeps its
+  Phase 2 meaning (visit monitoring, with observation only).
   The phone number goes only to the server and is never logged.
 - **"This is wrong" (Phase 4, 15.5).** On the run's result screen when an
   address step resolved review or reject, and from a claim's result link:
@@ -35,7 +36,12 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   (`POST /v1/address/claims/{id}/windows`) and an evidence request a
   check-in window (`.../check-ins`), each then run as an ordinary check-in
   window; NT-MOVE-CHECK asks "Still at ...?" and posts the answer to
-  `.../answers`. The exchange's `subject_address` and `operator_name` are
+  `.../answers`. The exchange's `requested` routes an evidence or dispute
+  link: `check_in` to the claim's check-ins, `which_is_right` to the three
+  answers on `.../answers`, a request no longer open to "Nothing more is
+  needed."; `re_enter_address`, `document` and `agent_visit` say to contact
+  the operator (not built here: size budget). The exchange's
+  `subject_address` and `operator_name` are
   kept with the token so these screens say whose address it is. A claim's
   link is shown even while a window's token is held; the window stays the
   one shown next time.

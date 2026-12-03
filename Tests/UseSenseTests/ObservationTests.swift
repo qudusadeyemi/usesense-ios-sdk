@@ -397,7 +397,7 @@ final class ObservationWireTests: XCTestCase {
         XCTAssertFalse(FlowRunnerCapability.declared(host: host).contains("residency_observation_v1"))
         host.canObserve = true
         XCTAssertEqual(FlowRunnerCapability.declared(host: host).filter { $0.hasSuffix("_v1") && ["residency_observation_v1", "visit_v1", "activity_v1", "radio_wifi_v1"].contains($0) },
-                       ["visit_v1", "residency_observation_v1"], "visit_v1 once: the visit screens and visit monitoring share it")
+                       ["residency_observation_v1", "visit_v1"])
         host.hasMotion = true
         host.wifiEntitled = true
         let caps = FlowRunnerCapability.declared(host: host)

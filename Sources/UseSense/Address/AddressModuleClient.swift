@@ -341,8 +341,17 @@ final class AddressModuleClient: @unchecked Sendable {
             // Whose address this is, so a claim's screen can say so (R12).
             subjectArea: CheckInCapture.text(subject?["area"]),
             subjectRegion: CheckInCapture.text(subject?["region"]),
-            operatorName: CheckInCapture.text(json["operator_name"])
+            operatorName: CheckInCapture.text(json["operator_name"]),
+            placeTimeZone: nil,
+            requested: Self.requestedTask(json["requested"] as? [String: Any])
         )
+    }
+
+    /// The exchange's `requested: {kind, state}` as the claim screen's task.
+    static func requestedTask(_ r: [String: Any]?) -> String? {
+        guard let kind = r?["kind"] as? String else { return nil }
+        if let state = r?["state"] as? String, state != "open" { return "done" }
+        return kind == "check_in" ? kind : kind == "which_is_right" ? "bill" : "elsewhere"
     }
 
     private static func windowPath(_ windowId: String, _ suffix: String) -> String {

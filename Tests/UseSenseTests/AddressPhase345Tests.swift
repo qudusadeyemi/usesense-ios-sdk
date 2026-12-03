@@ -104,13 +104,14 @@ final class VisitCaptureTests: XCTestCase {
         XCTAssertNotNil(s.read(values: ["visit_band": "morning"], booleans: ["visit_day:2026-12-10": true]).inputs, "directions may be left out")
     }
 
-    /// SDK-5: the kind is announced on every host (it needs no permission),
-    /// once, so a host that observes does not send it twice.
-    func test_visitV1IsAnnouncedOnce() {
+    /// SDK-5: the screens are `agent_visit_v1`, on every host (they need no
+    /// permission); `visit_v1` keeps its Phase 2 meaning, with observation only.
+    func test_theVisitScreensAreAgentVisitV1() {
         var host = FlowRunnerCapability.Host(hasLocationPurposeString: false, hasCameraPurposeString: false, hasFrontCamera: false, hasRearCamera: false)
-        XCTAssertTrue(FlowRunnerCapability.declared(host: host).contains("visit_v1"))
+        XCTAssertTrue(FlowRunnerCapability.declared(host: host).contains("agent_visit_v1"))
+        XCTAssertFalse(FlowRunnerCapability.declared(host: host).contains("visit_v1"))
         host.canObserve = true
-        XCTAssertEqual(FlowRunnerCapability.declared(host: host).filter { $0 == "visit_v1" }.count, 1)
+        XCTAssertEqual(FlowRunnerCapability.declared(host: host).filter { $0 == "visit_v1" || $0 == "agent_visit_v1" }, ["agent_visit_v1", "visit_v1"])
     }
 
     @MainActor func test_copyOverridesComeFromTheHelpSlots() throws {
@@ -384,6 +385,61 @@ final class AddressClaimLinkTests: XCTestCase {
         await model.perform("only_away")
         XCTAssertEqual(requests.value?.last?.url?.path, "/v1/address/claims/clm_1/answers")
         XCTAssertEqual(requests.value?.last?.value(forHTTPHeaderField: "Authorization"), "Bearer obs_c", "the window's token is accepted for its claim")
+    }
+
+    /// The exchange's `requested` names the task, and a request no longer
+    /// open asks nothing more.
+    func test_whatWasAskedRoutesTheLink() {
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "check_in", "state": "open"]), "check_in")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "which_is_right", "state": NSNull()]), "bill")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "document", "state": "open"]), "elsewhere")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "re_enter_address"]), "elsewhere")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "check_in", "state": "fulfilled"]), "done")
+        XCTAssertNil(AddressModuleClient.requestedTask(nil))
+    }
+
+    private func load(requested: String) async -> AddressProgressModel {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        var t = claimToken()
+        t.requested = requested
+        store.save(t)
+        let model = AddressProgressModel(module: module(store: store))
+        model.prompt = AddressPrompt(notificationId: "n", action: "requested_step", windowId: nil, claimId: "clm_1", exchangeCode: nil)
+        await model.load()
+        return model
+    }
+
+    func test_aRequestNoLongerOpenSaysNothingMoreIsNeeded() async {
+        let model = await load(requested: "done")
+        XCTAssertEqual(model.shownMessage, "Nothing more is needed.")
+        XCTAssertTrue(model.messageActions.isEmpty)
+    }
+
+    /// which_is_right (TL-16): three answers to the answers route.
+    func test_whichIsRightIsAnsweredOnTheAnswersRoute() async throws {
+        let model = await load(requested: "bill")
+        XCTAssertEqual(model.messageActions.map(\.1), ["live_at_bill_address", "bill_for_another_place", "both_mine"])
+        await model.perform("both_mine")
+        let r = try XCTUnwrap(requests.value?.last)
+        XCTAssertEqual(r.url?.path, "/v1/address/claims/clm_1/answers")
+        XCTAssertEqual(body(r), ["question": "bill_home", "answer": "both_mine"])
+        XCTAssertEqual(model.claimTask, "done")
+    }
+
+    func test_aKindThisSDKDoesNotTakeSaysWhoToContact() async {
+        let model = await load(requested: "elsewhere")
+        XCTAssertEqual(model.shownMessage, "Acme Bank needs one more thing, which can't be done in this app yet. Contact them for help.")
+        XCTAssertTrue(model.messageActions.isEmpty, "never routed to a check-in it did not ask for")
+    }
+
+    func test_theExchangeKeepsWhatWasAsked() async throws {
+        let client = AddressModuleClient(baseURL: URL(string: "https://api.usesense.ai")!) { request in
+            let body: [String: Any] = ["token": "adt_1", "token_type": "address", "claim_id": "clm_1", "purpose": "evidence_request",
+                                       "requested": ["kind": "which_is_right", "request_id": "r1", "state": "open"]]
+            return (try JSONSerialization.data(withJSONObject: body), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let t = try await client.exchange(code: "c", binding: "install-1234", prompt: AddressPrompt(notificationId: "n", action: "requested_step", windowId: nil, claimId: "clm_1", exchangeCode: "c"))
+        XCTAssertEqual(t.requested, "bill")
     }
 
     func test_whichFailuresSayWhat() {

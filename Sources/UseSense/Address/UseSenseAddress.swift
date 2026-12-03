@@ -816,13 +816,14 @@ final class AddressProgressModel: ObservableObject {
         case .ready(let token):
             if token.key != self.token?.key { resetForAnotherCheck() }
             self.token = token
-            if let linkTask { claimTask = linkTask }
+            if let linkTask { claimTask = token.requested ?? linkTask }
             await module.markOpened(prompt, token: token)
         }
         guard let token, token.windowId != nil else {
             // A claim's link: what it asks (Phases 4 and 5).
             if let token, token.claimId != nil {
                 if claimTask == nil { claimTask = "result" }
+                if claimTask == "done" { message = FlowCopyResolver.text(help: "address.requested.done", "Nothing more is needed.") }
                 announce(shownMessage ?? "")
             } else {
                 message = "There is nothing to show here yet."
@@ -922,8 +923,12 @@ final class AddressProgressModel: ObservableObject {
             return [(FlowCopyResolver.text(help: "address.move.still_here", "Yes, still here"), "still_here"),
                     (FlowCopyResolver.text(help: "address.move.moved", "I've moved"), "moved"),
                     (FlowCopyResolver.text(help: "address.move.only_away", "I was only away"), "only_away")]
+        case "bill"?:
+            return [(FlowCopyResolver.text(help: "address.bill.live_at_bill_address", "I live at the bill's address"), "live_at_bill_address"),
+                    (FlowCopyResolver.text(help: "address.bill.bill_for_another_place", "The bill is for another place"), "bill_for_another_place"),
+                    (FlowCopyResolver.text(help: "address.bill.both_mine", "Both are mine"), "both_mine")]
         case "result"?: return [(FlowCopyResolver.text(help: "address.dispute.action", "This is wrong"), "dispute")]
-        case "done"?: return []
+        case "done"?, "elsewhere"?: return []
         default: return [("Try again", "retry")]
         }
     }
@@ -950,9 +955,12 @@ final class AddressProgressModel: ObservableObject {
                 if offersCheckIn { startCheckIn() }
                 return
             }
-            _ = try await module.client(for: token).claimPost(token, "/answers", ["question": "move_check", "answer": id])
+            let move = AddressModule.claimTask(id) == "move"
+            _ = try await module.client(for: token).claimPost(token, "/answers", ["question": move ? "move_check" : "bill_home", "answer": id])
             claimTask = "done"
-            message = id == "only_away"
+            message = !move
+                ? FlowCopyResolver.text(help: "address.bill.done", "Thanks. We'll use your answer.")
+                : id == "only_away"
                 ? FlowCopyResolver.text(help: "address.move.only_away_done", "Thanks. Nothing more is needed.")
                 : id == "moved"
                 ? FlowCopyResolver.text(help: "address.move.moved_done", "Thanks. We'll ask you for your new address.")
