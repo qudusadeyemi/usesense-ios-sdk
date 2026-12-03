@@ -1055,6 +1055,15 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             model.error = fieldErrors.isEmpty ? nil : fieldErrors.values.sorted().joined(separator: " ")
             return
         }
+        // Phase 2b: the scan first when offered, once per step; whatever
+        // it ends with, the step is read again and photos follow if needed.
+        let step = view_?.cursorStepId ?? ""
+        if doorScanStep != step, UseSenseDoorScan.offers(spec.scan), let provider = UseSenseDoorScan.provider {
+            doorScanStep = step
+            hideSpinner()
+            provider.scan(from: self, scan: spec.scan ?? Data(), run: client, window: nil) { [weak self] _ in Task { await self?.load() } }
+            return
+        }
         let model = DoorPhotoModel(spec: spec)
         doorModel = model
         formSurfaceKey = FormSurface.key(for: .captureDoorPhoto(spec: spec), stepId: view_?.cursorStepId)
@@ -1083,6 +1092,9 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         formHost = host
         present(host, animated: true)
     }
+
+    /// The step the door scan already ran for.
+    private var doorScanStep: String?
 
     /// The camera, if it can be used now; otherwise the reason it cannot,
     /// which the door step's intro then offers to continue without.

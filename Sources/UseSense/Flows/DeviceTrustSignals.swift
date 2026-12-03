@@ -15,6 +15,27 @@ import UIKit
 /// the capability the server settles the step from the network alone, which is
 /// what older SDKs get. Server contract: docs/sdk/device-trust-protocol.md in
 /// usesense-watchtower.
+/// The phone, sent with the capabilities (`client.device` in run bodies,
+/// `X-UseSense-Device` on the window's progress GET) so the server can apply
+/// its per-model door scan switch (Phase 2b contract, DR-7).
+enum ClientDevice {
+    /// The utsname machine identifier, for example `iPhone15,2`.
+    static let model: String = {
+        var info = utsname()
+        uname(&info)
+        return withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }()
+
+    static var json: [String: String] { ["manufacturer": "Apple", "model": model] }
+    static var header: String { header(model: model) }
+
+    /// `X-UseSense-Device`: `Apple/<model>`, printable ASCII only, trimmed.
+    static func header(model: String) -> String {
+        let printable = String(String.UnicodeScalarView(model.unicodeScalars.filter { (0x20...0x7E).contains($0.value) }))
+        return "Apple/" + printable.trimmingCharacters(in: .whitespaces)
+    }
+}
+
 /// Everything the Flows runner declares to the SDK Runner endpoints, in
 /// `?caps=` and in `client.capabilities`. The server decides what to send from
 /// these strings, never from a version table.
@@ -28,6 +49,9 @@ enum FlowRunnerCapability {
     static let checkInV1 = "check_in_v1"
     /// The `door` capture kind, photo route (9.6).
     static let doorPhotoV1 = "door_photo_v1"
+    /// The door scan (Phase 2b): only with UseSenseAR registered on a phone
+    /// that can scan.
+    static let doorScanV1 = "door_scan_v1"
 
     /// The Info.plist key iOS needs before it will show the when-in-use
     /// location prompt.
@@ -51,6 +75,8 @@ enum FlowRunnerCapability {
         var hasMotion: Bool = false
         /// The host said it holds the Access Wi-Fi Information entitlement.
         var wifiEntitled: Bool = false
+        /// UseSenseAR is registered and reports `scan` or `scan_depth`.
+        var canScan: Bool = false
     }
 
     /// The kinds that existed before Human at Address: `location_v1` is
@@ -86,6 +112,7 @@ enum FlowRunnerCapability {
         #endif
         if host.hasCameraPurposeString && host.hasRearCamera {
             all.append(doorPhotoV1)
+            if host.canScan { all.append(doorScanV1) }
         }
         #if canImport(CoreLocation)
         // Phase 2: observation, visits, activity when Motion can work,
@@ -128,6 +155,7 @@ enum FlowRunnerCapability {
             hasFrontCamera: front,
             hasRearCamera: rear
         )
+        host.canScan = UseSenseDoorScan.capability != "photo"
         #if canImport(UIKit) && canImport(CoreLocation) && canImport(UserNotifications)
         host.canObserve = ObservationRuntime.isConfigured && ObservationHost.hasPurposeStrings()
         #if canImport(CoreMotion)

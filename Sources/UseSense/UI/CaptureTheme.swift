@@ -285,37 +285,62 @@ struct CaptureTheme: Equatable {
 
 // MARK: - Delivery to the views
 
+/// The capture screens' theme, held once and observed by every capture view.
 /// Bumped whenever the resolvers change, so capture screens re-theme when the
-/// dashboard branding arrives after the first frame.
+/// dashboard branding arrives after the first frame, and when the system
+/// appearance changes under `CaptureThemeRoot`.
+///
+/// Views read `theme` through `@ObservedObject` rather than a SwiftUI
+/// `@Environment` property: SwiftUI's inlined environment getter carries an
+/// os_log string that the linker must put on its own 16 KB page of the
+/// framework (SDK-1).
 final class CaptureBrandStore: ObservableObject {
     static let shared = CaptureBrandStore()
     @Published private(set) var revision = 0
-    @MainActor func bump() { revision &+= 1 }
-}
+    private(set) var systemDark = UITraitCollection.current.userInterfaceStyle == .dark
+    /// The theme for the active brand and the system appearance.
+    private(set) lazy var theme = CaptureTheme.current(systemDark: systemDark)
 
-private struct CaptureThemeKey: EnvironmentKey {
-    static let defaultValue = CaptureTheme.sense
-}
+    @MainActor func bump() {
+        theme = CaptureTheme.current(systemDark: systemDark)
+        revision &+= 1
+    }
 
-extension EnvironmentValues {
-    var captureTheme: CaptureTheme {
-        get { self[CaptureThemeKey.self] }
-        set { self[CaptureThemeKey.self] = newValue }
+    @MainActor func setSystemDark(_ dark: Bool) {
+        guard dark != systemDark else { return }
+        systemDark = dark
+        bump()
+    }
+
+    /// Brings the theme in line with the system appearance at once, while
+    /// the root's environment is resolved and before any capture view reads
+    /// it, so the first frame never shows the other scheme. Observers are
+    /// told on the next turn (publishing inside a view update is not
+    /// allowed). Main thread only.
+    func adopt(systemDark dark: Bool) {
+        guard dark != systemDark else { return }
+        systemDark = dark
+        theme = CaptureTheme.current(systemDark: dark)
+        DispatchQueue.main.async { self.revision &+= 1 }
     }
 }
 
-/// Resolves the theme once at the root of the capture screens and hands it
-/// down. Page system controls (pickers, alerts) follow the page mode.
+/// Resolves the theme at the root of the capture screens. Page system
+/// controls (pickers, alerts) follow the page mode. The system appearance is
+/// read inside `transformEnvironment` (no `@Environment` property), handed
+/// to the store at once and replaced by the page mode, so the first frame
+/// already has the presenting view's scheme.
 struct CaptureThemeRoot<Content: View>: View {
     @ObservedObject private var store = CaptureBrandStore.shared
-    @SwiftUI.Environment(\.colorScheme) private var systemScheme
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let theme = CaptureTheme.current(systemDark: systemScheme == .dark)
+        let store = self.store
         content()
-            .environment(\.captureTheme, theme)
-            .environment(\.colorScheme, theme.colorScheme)
+            .transformEnvironment(\.colorScheme) { scheme in
+                store.adopt(systemDark: scheme == .dark)
+                scheme = store.theme.colorScheme
+            }
     }
 }
 #endif

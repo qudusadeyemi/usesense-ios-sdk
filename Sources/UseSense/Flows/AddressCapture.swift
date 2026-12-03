@@ -607,11 +607,17 @@ final class ConsentGate {
     }
 }
 
-enum AddressConsent {
-    struct Purpose: Equatable {
+@_spi(UseSenseAR) public enum AddressConsent {
+    public struct Purpose: Equatable {
         let key: String
         let textVersion: String
         let screenId: String
+
+        public init(key: String, textVersion: String, screenId: String) {
+            self.key = key
+            self.textVersion = textVersion
+            self.screenId = screenId
+        }
     }
 
     static let claim = Purpose(key: "address.claim", textVersion: "ios-address-claim-1", screenId: "ios/address/claim-intro")
@@ -624,7 +630,7 @@ enum AddressConsent {
 
     /// The copy ships in English only (NT-7), so the locale is the language
     /// the text was shown in.
-    static let locale = "en"
+    public static let locale = "en"
 
     /// The body of POST /v1/sdk/flow-runs/:id/address/consents.
     static func body(_ purpose: Purpose, action: String = "granted") -> [String: Any] {

@@ -154,14 +154,15 @@ public final class FlowsClient: @unchecked Sendable {
     /// client that can take one.
     public func get() async throws -> FlowRunView {
         let caps = capabilities.joined(separator: ",")
-        let request = try makeRequest(method: "GET", suffix: "", query: [URLQueryItem(name: "caps", value: caps)])
+        var request = try makeRequest(method: "GET", suffix: "", query: [URLQueryItem(name: "caps", value: caps)])
+        request.setValue(ClientDevice.header, forHTTPHeaderField: "X-UseSense-Device")
         return try FlowRunView.decode(try await send(request))
     }
 
     public func advance(inputs: [String: Any]) async throws -> FlowRunView {
         let body: [String: Any] = [
             "inputs": inputs,
-            "client": ["capabilities": capabilities],
+            "client": ["capabilities": capabilities, "device": ClientDevice.json],
         ]
         let request = try makeRequest(method: "POST", suffix: "/advance", body: body)
         return try FlowRunView.decode(try await send(request))
@@ -173,7 +174,7 @@ public final class FlowsClient: @unchecked Sendable {
         let body: [String: Any] = [
             "nonce": nonce,
             "channel_integrity": channelIntegrity,
-            "client": ["capabilities": capabilities],
+            "client": ["capabilities": capabilities, "device": ClientDevice.json],
         ]
         let request = try makeRequest(method: "POST", suffix: "/device-signals", body: body)
         return try FlowRunView.decode(try await send(request))
@@ -260,7 +261,7 @@ public final class FlowsClient: @unchecked Sendable {
     /// D1: registers the check-in's App Attest key with the run's
     /// organisation (`{key_id, attestation}`; 200, or 422
     /// attestation_invalid).
-    func registerAppAttestKey(keyId: String, attestation: String) async throws {
+    @_spi(UseSenseAR) public func registerAppAttestKey(keyId: String, attestation: String) async throws {
         let request = try makeRequest(method: "POST", suffix: "/address/attestation/app-attest-key",
                                       body: CheckInAttestation.registrationBody(keyId: keyId, attestation: attestation))
         _ = try await sendAllowingEmpty(request)
@@ -268,7 +269,7 @@ public final class FlowsClient: @unchecked Sendable {
 
     /// Records a consent grant made on our own explanation screen (PR-1,
     /// PR-3). The route answers 204.
-    func recordAddressConsent(_ purpose: AddressConsent.Purpose) async throws {
+    @_spi(UseSenseAR) public func recordAddressConsent(_ purpose: AddressConsent.Purpose) async throws {
         let request = try makeRequest(method: "POST", suffix: "/address/consents", body: AddressConsent.body(purpose))
         _ = try await sendAllowingEmpty(request)
     }

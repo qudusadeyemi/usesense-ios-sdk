@@ -6,7 +6,40 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- **Capture screens read their theme from one observed store** instead of a
+  SwiftUI `@Environment` property in each view. Same theme and the same
+  re-theming on branding or appearance changes; the framework is about 85 KB
+  smaller, because SwiftUI's inlined environment getter put a log string on a
+  16 KB page of its own.
+
 ### Added
+- **Door scan, optional `UseSenseAR` product and pod (Human at Address
+  Phase 2b).** A guided ARKit walk from the street or gate to the door: camera
+  pose at 10 Hz with tracking state and feature count, planes, GPS at 1 Hz
+  (a mocked fix carries no position), heading and pressure, three keyframes
+  (start, path midpoint, door) and a depth summary (LiDAR scene depth when
+  present). Payload, `scan_attestation` with the shared App Attest key through
+  the same serial gate as check-ins and batches, in-run advance and the
+  window's `door-captures` and `frontage-uploads` routes from the progress
+  screen. Answers `accepted`, `rescan`, `replay_suspected` and `photos_only`,
+  with wording for every server message key. Call `UseSenseAR.register()` at
+  launch. Only `UseSenseAR` links ARKit.
+- **Door capture out of a run.** The progress screen offers "Show us your
+  door" when the door is next: frontage photos on the Phase 1 door screens
+  (consent first, multipart `frontage-uploads` with `captureMethod: camera`,
+  the answer to `door-captures`, the server's message key wording), with or
+  without `UseSenseAR`; with it, the scan first when offered and photos after
+  a declined or failed scan. The progress read announces the install's
+  capabilities (`?caps=`), so `door_scan_v1` reaches the server out of a run.
+- **Release:** `UseSenseAR.xcframework` is built and attached next to
+  `UseSenseSDK.xcframework`. `UseSenseAR` is not pushed to CocoaPods Trunk
+  (read-only from 2 December 2026): add it with SwiftPM, the XCFramework, or
+  its podspec from the repository (`:git`/`:tag` or `:path`).
+- **Core: door scan hook.** `door_scan_v1` is announced only with
+  `UseSenseAR` registered on a phone that can scan; the door step offers the
+  scan when the action's `scan` block has retries left and falls back to the
+  Phase 1 photos otherwise. Without `UseSenseAR` nothing changes.
 - **Flows: address steps (`address_capture_v1`).** Country, kind of place, a
   region picker per level of the country profile (read under the run), typed
   fields with live hints from the profile's sanity rules (never a block), shop

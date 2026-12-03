@@ -2,7 +2,7 @@ import XCTest
 import CoreLocation
 import ImageIO
 import UIKit
-@testable import UseSenseSDK
+@_spi(UseSenseAR) @testable import UseSenseSDK
 
 /// The `check_in` kind (check_in_v1): decoding, the burst in the server's
 /// CheckInBurst shape, and the collector that keeps the fixer's readings.

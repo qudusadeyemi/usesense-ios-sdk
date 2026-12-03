@@ -17,6 +17,7 @@ Native iOS SDK for human presence verification. Verify real humans, detect deepf
 | `NSCameraUsageDescription` | Always. Face and document capture, the optional photo of the building on a location step, check-ins and door photos. |
 | `NSLocationWhenInUseUsageDescription` | To use location steps and check-ins in a Flow. See below before you leave it out. |
 | A URL type with your app's own scheme (for example `acmebank`) | To open address check prompts from a message (the address module). The same scheme you pass to `UseSenseAddress.configure(deepLinkScheme:)`. |
+| `NSMotionUsageDescription` | With the optional `UseSenseAR` door scan: the barometer reading taken while the person walks to the door. Without it the scan still runs and sends no pressure. |
 
 See [Location steps](#location-steps) for what the location key does and what
 to write in it.
@@ -394,6 +395,55 @@ step it cannot show; the server sends its fallback instead.
 
 Before any system prompt these steps can raise, the SDK shows its own
 explanation screen and records the person's consent for that purpose.
+
+### Door scan (optional `UseSenseAR`)
+
+Phones with ARKit world tracking can scan the way from the street or gate to
+the door instead of taking frontage photos. The scan ships as a separate
+product so the core SDK does not grow and never links ARKit:
+
+- Swift Package Manager (recommended): add the `UseSenseAR` product from this
+  package as well as `UseSenseSDK`.
+- XCFramework: add `UseSenseAR.xcframework` from the same GitHub release as
+  `UseSenseSDK.xcframework`, embedded next to it.
+- CocoaPods: `UseSenseAR` is not on CocoaPods Trunk (Trunk is read-only from
+  2 December 2026). Take its podspec from this repository at the release tag,
+  or from a local checkout:
+
+  ```ruby
+  pod 'UseSenseAR', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.14.1'
+  # or
+  pod 'UseSenseAR', :path => '../usesense-ios-sdk'
+  ```
+
+  It depends on `UseSenseSDK` of the same version; declare `UseSenseSDK` from
+  the same `:git`/`:tag` (or `:path`) if that version is not on Trunk.
+
+Register it once at launch, next to `UseSenseAddress.configure`:
+
+```swift
+import UseSenseAR
+
+UseSenseAddress.configure(launchOptions: launchOptions, deepLinkScheme: "acmebank")
+UseSenseAR.register()
+```
+
+Without `register()`, or on a phone without world tracking, the SDK reports
+`photo` and takes frontage photos exactly as before. With it, the SDK
+announces `door_scan_v1` and offers the scan when the server sends a `scan`
+block with retries left; any failure, a refusal, or the person's choice falls
+back to photos. The scan uses `NSCameraUsageDescription`,
+`NSLocationWhenInUseUsageDescription` (GPS while walking) and, if present,
+`NSMotionUsageDescription` (pressure). It runs only in the foreground and stops
+if the app is left. Three photos taken on the way (960 px, quality 80, no
+EXIF) and the path are sent; no video leaves the phone. `UseSenseAR` carries
+its own privacy manifest and reads no required-reason API.
+
+Out of a run, the progress screen (`UseSenseAddress.open(from:)`) offers
+"Show us your door" when the door capture is the next action: the scan when
+`UseSenseAR` is registered and the server offers it, and frontage photos
+(one to three from the in-app camera) otherwise, or when the scan is
+declined or fails. Photos need no extra module.
 
 ### Address module (first cut)
 

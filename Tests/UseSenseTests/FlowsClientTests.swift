@@ -190,6 +190,13 @@ final class FlowsDeviceTrustTests: XCTestCase {
         XCTAssertEqual(url.path, "/v1/sdk/flow-runs/fr_1")
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         XCTAssertEqual(items?.first(where: { $0.name == "caps" })?.value, "device_signals_v1")
+        // A body-less run view carries the phone as a header.
+        XCTAssertEqual(captured.value?.value(forHTTPHeaderField: "X-UseSense-Device"), "Apple/" + ClientDevice.model)
+    }
+
+    func test_deviceHeaderIsPrintableASCIITrimmed() {
+        XCTAssertEqual(ClientDevice.header(model: " iPhone15,2\u{7}\u{e9}\n"), "Apple/iPhone15,2")
+        XCTAssertEqual(ClientDevice.header, ClientDevice.header(model: ClientDevice.model))
     }
 
     func test_advance_declaresDeviceSignalsCapability() async throws {
@@ -199,6 +206,23 @@ final class FlowsDeviceTrustTests: XCTestCase {
         let clientInfo = parsed?["client"] as? [String: Any]
         XCTAssertEqual(clientInfo?["capabilities"] as? [String], ["device_signals_v1"])
         XCTAssertNotNil(parsed?["inputs"] as? [String: Any])
+    }
+
+    /// The phone rides with the capabilities, for the server's per-model
+    /// door scan switch (Phase 2b contract, DR-7).
+    func test_advanceAndDeviceSignals_sendClientDevice() async throws {
+        let captured = LockedBox<URLRequest>()
+        let c = client(capture: captured)
+        _ = try await c.advance(inputs: [:])
+        let advance = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: Any]
+        let device = (advance?["client"] as? [String: Any])?["device"] as? [String: String]
+        XCTAssertEqual(device?["manufacturer"], "Apple")
+        XCTAssertEqual(device?["model"], ClientDevice.model)
+        XCTAssertFalse(ClientDevice.model.isEmpty)
+        XCTAssertEqual(Set(device?.keys ?? [:].keys), ["manufacturer", "model"])
+        _ = try await c.submitDeviceSignals(nonce: "dn_1", channelIntegrity: [:])
+        let signals = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: Any]
+        XCTAssertEqual((signals?["client"] as? [String: Any])?["device"] as? [String: String], device)
     }
 
     func test_submitDeviceSignals_postsNonceAndChannelIntegrity() async throws {

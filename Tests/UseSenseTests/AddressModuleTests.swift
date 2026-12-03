@@ -1,6 +1,6 @@
 import XCTest
 import UserNotifications
-@testable import UseSenseSDK
+@_spi(UseSenseAR) @testable import UseSenseSDK
 
 /// The address module, first cut: the token in the Keychain, the routes it
 /// calls with that token, the deep link, the progress copy and the local

@@ -13,7 +13,7 @@ import Compression
 import CoreLocation
 import UserNotifications
 import CryptoKit
-@testable import UseSenseSDK
+@_spi(UseSenseAR) @testable import UseSenseSDK
 
 // MARK: - Fakes
 

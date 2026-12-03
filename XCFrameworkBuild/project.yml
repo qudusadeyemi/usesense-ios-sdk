@@ -89,3 +89,45 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "@executable_path/Frameworks"
           - "@loader_path/Frameworks"
+
+  # Optional door scan (Human at Address Phase 2b): the only framework that
+  # links ARKit. Shipped as UseSenseAR.xcframework next to UseSenseSDK's; an
+  # app that adds it also embeds UseSenseSDK.framework.
+  UseSenseAR:
+    type: framework
+    platform: iOS
+    info:
+      path: Generated/UseSenseAR-Info.plist
+      properties:
+        CFBundleIdentifier: ai.usesense.ar
+        CFBundleName: UseSenseAR
+        CFBundleDisplayName: UseSenseAR
+        CFBundleShortVersionString: "4.14.1"
+        CFBundleVersion: "1"
+        CFBundlePackageType: FMWK
+        CFBundleExecutable: UseSenseAR
+        CFBundleInfoDictionaryVersion: "6.0"
+        NSHumanReadableCopyright: "Copyright © 2026 UseSense. All rights reserved."
+        MinimumOSVersion: "15.0"
+    sources:
+      - path: ../Sources/UseSenseAR
+        excludes:
+          - "Resources/**"
+      - path: ../Sources/UseSenseAR/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    dependencies:
+      - target: UseSenseSDK
+        embed: false
+      - sdk: ARKit.framework
+    settings:
+      base:
+        PRODUCT_NAME: UseSenseAR
+        PRODUCT_MODULE_NAME: UseSenseAR
+        PRODUCT_BUNDLE_IDENTIFIER: ai.usesense.ar
+        MARKETING_VERSION: "4.14.1"
+        CURRENT_PROJECT_VERSION: "1"
+        INSTALL_PATH: "/Library/Frameworks"
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"

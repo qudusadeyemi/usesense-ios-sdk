@@ -133,6 +133,8 @@ struct AddressProgress: Equatable {
         let opensAt: Date?
         let closesAt: Date?
         let availableNow: Bool
+        /// Phase 2b: the door scan block, when the server offers one here.
+        var scan: Data? = nil
     }
 
     let windowId: String
@@ -202,7 +204,8 @@ struct AddressProgress: Equatable {
                 kind: (next["kind"] as? String) ?? "none",
                 opensAt: date(next["opens_at"]),
                 closesAt: date(next["closes_at"]),
-                availableNow: (next["available_now"] as? Bool) ?? false
+                availableNow: (next["available_now"] as? Bool) ?? false,
+                scan: UseSenseDoorScan.block(next["scan"])
             ),
             headlineKey: r["headline_key"] as? String,
             stopCode: r["stop_code"] as? String,
@@ -342,9 +345,17 @@ final class AddressModuleClient: @unchecked Sendable {
         return "/v1/address/windows/\(id)\(suffix)"
     }
 
-    func progress(token: AddressToken) async throws -> AddressProgress {
+    /// `caps`: what this install can do (`?caps=`, as the run's routes),
+    /// so the server offers the door scan only to a phone that announced
+    /// `door_scan_v1` (Phase 2b contract section 6).
+    func progress(token: AddressToken, caps: [String] = FlowRunnerCapability.current) async throws -> AddressProgress {
         guard let windowId = token.windowId else { throw FlowError(code: .unknown, message: "No window") }
-        let r = try request("GET", Self.windowPath(windowId, "/progress"), token: token.token)
+        var r = try request("GET", Self.windowPath(windowId, "/progress"), token: token.token)
+        if var c = r.url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) }) {
+            c.queryItems = [URLQueryItem(name: "caps", value: caps.joined(separator: ","))]
+            r.url = c.url
+        }
+        r.setValue(ClientDevice.header, forHTTPHeaderField: "X-UseSense-Device")
         guard let json = try await send(r), let progress = AddressProgress.decode(json) else {
             throw FlowError(code: .unknown, message: "Malformed progress")
         }
@@ -435,6 +446,30 @@ final class AddressModuleClient: @unchecked Sendable {
     func grant(token: AddressToken, purpose: AddressConsent.Purpose) async throws {
         guard let windowId = token.windowId else { return }
         _ = try await send(try request("POST", Self.windowPath(windowId, "/consents"), token: token.token, body: AddressConsent.body(purpose)))
+    }
+
+    // MARK: Door capture out of a run (Phase 2b contract section 6)
+
+    /// A frontage photo: multipart, the image in part `file` and the field
+    /// `captureMethod` (`camera`). Answers `{document_id}`.
+    func frontageUpload(token: AddressToken, jpeg: Data, captureMethod: String) async throws -> String {
+        let b = "usesense-" + UUID().uuidString
+        var body = Data("--\(b)\r\nContent-Disposition: form-data; name=\"captureMethod\"\r\n\r\n\(captureMethod)\r\n--\(b)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"frontage.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8)
+        body.append(jpeg)
+        body.append(Data("\r\n--\(b)--\r\n".utf8))
+        var r = try request("POST", Self.windowPath(token.windowId ?? "", "/frontage-uploads"), token: token.token)
+        r.setValue("multipart/form-data; boundary=\(b)", forHTTPHeaderField: "Content-Type")
+        r.httpBody = body
+        guard let id = (try await send(r) as? [String: Any])?["document_id"] as? String else {
+            throw FlowError(code: .unknown, message: "Malformed upload response")
+        }
+        return id
+    }
+
+    /// The door answer (the Phase 1 photo body); the reply is
+    /// `{outcome, checks, message_key, rescan_allowed, retries_left}`.
+    func doorCapture(token: AddressToken, body: [String: Any]) async throws -> [String: Any] {
+        (try await send(try request("POST", Self.windowPath(token.windowId ?? "", "/door-captures"), token: token.token, body: body)) as? [String: Any]) ?? [:]
     }
 
     func stop(token: AddressToken) async throws {
