@@ -263,6 +263,9 @@ public enum PendingAction: Sendable, Equatable {
     /// Background observation setup (HaA Phase 2 contract section 1). Sent
     /// only to a client that declared `residency_observation_v1`.
     case captureObservation(spec: ObservationActionSpec)
+    /// The agent visit screens (HaA spec 12.2, AV-21). Sent only to a
+    /// client that declared `visit_v1`.
+    case captureVisit(spec: VisitCaptureSpec)
     /// Device Trust with no camera: post the device's signals with `nonce`.
     case captureDevice(toolId: String?, nonce: String?)
     case info(InfoAction)
@@ -331,6 +334,8 @@ public enum PendingAction: Sendable, Equatable {
                 return .captureDoorPhoto(spec: DoorPhotoCaptureSpec.decode(raw))
             case "observation":
                 return .captureObservation(spec: ObservationActionSpec.decode(raw))
+            case "visit":
+                return .captureVisit(spec: VisitCaptureSpec.decode(raw))
             default:
                 throw FlowError(code: .unsupportedAction, message: "Unknown capture variant: \(capture)")
             }
@@ -404,6 +409,10 @@ public struct FlowRunView {
     var checkIn: CheckInResult? = nil
     /// Phase 2b: a door scan's answer, `door` at the top level.
     public internal(set) var door: [String: Any]? = nil
+    /// Phase 4: the claim an address step resolved `review` or `reject` on
+    /// (`stepRuns[].signals.address.claim_id`), which the result screen's
+    /// "This is wrong" disputes.
+    var disputeClaimId: String? = nil
 
     /// The dashboard branding layer for the run. Every field is optional: a
     /// value the operator never configured is nil, never a built-in default
@@ -451,6 +460,10 @@ public struct FlowRunView {
         var view = FlowRunView(id: id, state: state, outcome: outcome, cursorStepId: cursor, environment: environment, pendingAction: action, branding: branding)
         view.checkIn = CheckInResult.decode(root["check_in"])
         view.door = root["door"] as? [String: Any]
+        view.disputeClaimId = (root["stepRuns"] as? [[String: Any]])?.lazy.compactMap { step -> String? in
+            guard let verdict = step["verdict"] as? String, verdict == "review" || verdict == "reject" else { return nil }
+            return CheckInCapture.text(((step["signals"] as? [String: Any])?["address"] as? [String: Any])?["claim_id"])
+        }.first
         return view
     }
 }

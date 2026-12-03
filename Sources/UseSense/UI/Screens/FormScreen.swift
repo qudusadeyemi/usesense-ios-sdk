@@ -289,6 +289,14 @@ public struct FormScreen: View {
     }
 }
 
+extension FormScreen {
+    /// The form in a hosting controller, built in one place so its generic
+    /// code exists once for every caller (SDK-1).
+    @MainActor static func host(_ model: FormModel, branding: USBrandingHeader? = nil, onContinue: @escaping () -> Void) -> UIViewController {
+        UIHostingController(rootView: FormScreen(model: model, branding: branding, onContinue: onContinue))
+    }
+}
+
 #if DEBUG
 #Preview("Form — Light") { FormScreen(model: PreviewSamples.formModel(), onContinue: {}) }
 #Preview("Form — Dark") { FormScreen(model: PreviewSamples.formModel(), onContinue: {}).preferredColorScheme(.dark) }

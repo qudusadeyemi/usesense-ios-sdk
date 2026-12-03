@@ -59,6 +59,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     #endif
     /// The address capture surface's answers, while it is on screen.
     private var addressModel: AddressCaptureModel?
+    /// The visit screens' answers, while they are on screen.
+    private var visitModel: FormModel?
     /// The door photo surface's photos, while it is on screen.
     private var doorModel: DoorPhotoModel?
     /// Delegate of the door camera while it is up.
@@ -328,6 +330,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             presentDoorPhoto(spec: spec)
         case .captureObservation(let spec):
             presentObservation(spec: spec)
+        case .captureVisit(let spec):
+            presentVisit(spec: spec)
         case .captureDevice(_, let nonce):
             runDeviceStep(nonce: nonce)
         case .info(let info):
@@ -367,11 +371,26 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         }
         let result = view.settledResult
         let doneTitle = FlowCopyResolver.text(\.buttons?.continue, default: "Done")
-        let host = UIHostingController(rootView: FlowResultView(kind: kind, continueTitle: doneTitle, onContinue: { [weak self] in
+        var screen = FlowResultView(kind: kind, continueTitle: doneTitle, onContinue: { [weak self] in
             guard let self else { return }
             // Tear down the result surface, then the runner, then report.
             self.dismiss(animated: true) { self.finish(.success(result)) }
-        }, branding: brandingHeader))
+        }, branding: brandingHeader)
+        let host = UIHostingController(rootView: screen)
+        // Phase 4: "This is wrong" on an address step's review or reject.
+        if let claimId = view.disputeClaimId {
+            let client = self.client
+            let name = view.branding?.displayName
+            screen.onWrong = { [weak host] in
+                guard let host else { return }
+                AddressModule.presentDispute(over: host, operatorName: name) { body in
+                    var b = body
+                    b["claim_id"] = claimId
+                    return try await client.openDispute(b)
+                }
+            }
+            host.rootView = screen
+        }
         host.modalPresentationStyle = .fullScreen
         present(host, animated: true)
     }
@@ -512,6 +531,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         formModel = nil
         addressModel = nil
         doorModel = nil
+        visitModel = nil
         formHost = nil
         formSurfaceKey = nil
         endLocationCapture()
@@ -731,6 +751,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         formModel = nil
         addressModel = nil
         doorModel = nil
+        visitModel = nil
         formHost = nil
         formSurfaceKey = nil
         if presentedViewController != nil {
@@ -743,7 +764,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// True while a surface that holds the customer's answers is presented
     /// (form, location, address, door photos). See `FormSurface`.
     private var surfaceIsUp: Bool {
-        formModel != nil || addressModel != nil || doorModel != nil
+        formModel != nil || addressModel != nil || doorModel != nil || visitModel != nil
     }
 
     /// Records a consent grant made on our own screen (PR-1). Never blocks
@@ -1047,6 +1068,48 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         #endif
     }
 
+    // MARK: - Agent visit (visit_v1)
+
+    /// One screen (AV-21): when you're usually there, what to expect and
+    /// what booking shares, on the form screen. Booking records the
+    /// `address.agent_visit` grant through the run's consents route before
+    /// the answer; "Another way" sends the choice alone.
+    private func presentVisit(spec: VisitCaptureSpec) {
+        if let model = visitModel {
+            model.errors = fieldErrors
+            model.isBusy = false
+            return
+        }
+        let model = FormModel(fields: spec.fields, serverErrors: fieldErrors)
+        model.title = spec.title
+        model.subtitle = spec.subtitle
+        visitModel = model
+        formSurfaceKey = FormSurface.key(for: .captureVisit(spec: spec), stepId: view_?.cursorStepId)
+        let host = FormScreen.host(model, branding: brandingHeader) { [weak self, weak model] in
+            guard let self, let model, !model.isBusy else { return }
+            let read = spec.read(values: model.values, booleans: model.booleans)
+            model.errors = read.errors
+            guard let inputs = read.inputs else { return }
+            model.isBusy = true
+            model.statusLine = nil
+            Task { @MainActor in
+                if inputs["visit_choice"] as? String != "other" {
+                    self.consentGate.start(spec.consent)
+                    guard await self.consentGate.ensure(spec.consent) else {
+                        model.isBusy = false
+                        model.statusLine = Self.consentNotSaved
+                        return
+                    }
+                }
+                await self.advance(inputs: inputs)
+                if self.visitModel === model { model.isBusy = false }
+            }
+        }
+        host.modalPresentationStyle = .fullScreen
+        formHost = host
+        present(host, animated: true)
+    }
+
     // MARK: - Door photos (door_photo_v1)
 
     private func presentDoorPhoto(spec: DoorPhotoCaptureSpec) {
@@ -1258,9 +1321,9 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         let model = FormModel(fields: fields, serverErrors: fieldErrors)
         formModel = model
         formSurfaceKey = FormSurface.key(for: .captureForm(fields: fields), stepId: view_?.cursorStepId)
-        let host = UIHostingController(rootView: FormScreen(model: model, brandColor: USColors.primary, branding: brandingHeader) { [weak self] in
+        let host = FormScreen.host(model, branding: brandingHeader) { [weak self] in
             self?.submitForm()
-        })
+        }
         host.modalPresentationStyle = .fullScreen
         formHost = host
         present(host, animated: true)

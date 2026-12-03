@@ -14,6 +14,34 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   16 KB page of its own.
 
 ### Added
+- **Agent visit screens, capture kind `visit` (`visit_v1`, Human at Address
+  Phase 3, AV-21).** One screen on the form: the days the person is usually
+  there (several may be ticked), the time of day, a phone number when the
+  run holds none, optional directions, what to expect (ID, never money, a
+  PIN or a code, the description the agent will use) and what booking
+  shares. Booking records `address.agent_visit` through the run's consents
+  route before the answer; "Another way" sends `visit_choice: other` alone.
+  The rebooking screen (`rebooking: true`) has its own words. `visit_v1` is
+  announced on every host, once (visit monitoring already used the string).
+  The phone number goes only to the server and is never logged.
+- **"This is wrong" (Phase 4, 15.5).** On the run's result screen when an
+  address step resolved review or reject, and from a claim's result link:
+  the five explanations and an optional note (500 characters), sent to
+  `POST /v1/sdk/flow-runs/{id}/address/disputes` or, from a link,
+  `POST /v1/address/claims/{id}/disputes`, with the contract's words for
+  201, `dispute_open` and `dispute_limit_reached`.
+- **A claim's links outside a window (Phases 4 and 5).** The progress screen
+  now acts on a claim's address token: NT-REFRESH opens the refresh window
+  (`POST /v1/address/claims/{id}/windows`) and an evidence request a
+  check-in window (`.../check-ins`), each then run as an ordinary check-in
+  window; NT-MOVE-CHECK asks "Still at ...?" and posts the answer to
+  `.../answers`. The exchange's `subject_address` and `operator_name` are
+  kept with the token so these screens say whose address it is. A claim's
+  link is shown even while a window's token is held; the window stays the
+  one shown next time.
+- **Copy keys.** Every new string can be overridden through `FlowCopy.help`
+  with the contract's keys (`address.dispute.*`, `address.visit.*`,
+  `address.move.*`, `address.refresh.title`, `address.evidence.check_in`).
 - **Door scan, optional `UseSenseAR` product and pod (Human at Address
   Phase 2b).** A guided ARKit walk from the street or gate to the door: camera
   pose at 10 Hz with tracking state and feature count, planes, GPS at 1 Hz

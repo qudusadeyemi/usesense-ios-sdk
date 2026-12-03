@@ -290,8 +290,10 @@ final class AddressModule {
             if let windowId = incoming.windowId { store.activate(windowId: windowId) }
             return .ready(incoming)
         }
-        // A claim's address token never takes over from a window's token.
-        if active.isObservation && !incoming.isObservation { return .ready(active) }
+        // A claim's link shows its claim (Phases 4 and 5: refresh, move
+        // check, evidence, dispute), without taking over from the window's
+        // token, which stays the one shown next time.
+        if !incoming.isObservation { return .ready(incoming) }
         return .needsSwitch(current: active, incoming: incoming)
     }
 
@@ -387,6 +389,7 @@ final class AddressModule {
             guard let self, let host, let model else { return }
             self.presentDoorCapture(over: host, model: model)
         }
+        model.presenter = host
         FlowsRunnerViewController.topPresenter(from: presenter).present(host, animated: true)
         pendingPrompt = nil
         Task { await model.load() }
@@ -577,6 +580,73 @@ final class AddressModule {
         }
     }
 
+    // MARK: Claim prompts outside a window (Phases 4 and 5, API-11)
+
+    /// What a claim's link asks, from its action: NT-REFRESH (`check_in`)
+    /// a refresh, NT-MOVE-CHECK's answers the move question, an evidence
+    /// request (`requested_step`) a check-in, anything else (a result, a
+    /// dispute's update) the chance to say it is wrong.
+    nonisolated static func claimTask(_ action: String?) -> String {
+        switch action {
+        case "check_in": return "refresh"
+        case "still_here", "moved", "only_away": return "move"
+        case "requested_step": return "check_in"
+        default: return "result"
+        }
+    }
+
+    /// Opens the claim's window (the monitoring refresh on `windows`, else
+    /// a check-in on `check-ins`, Phase 2 setup body without consents or
+    /// permissions, so the check-in route) and holds its observation token:
+    /// from then on it is an ordinary window, the one shown.
+    func openClaimWindow(_ token: AddressToken, refresh: Bool) async throws -> AddressToken {
+        let body: [String: Any] = ["device": ObservationSetupFlow.deviceInfo(), "capabilities": ObservationCapability.announced(motionAvailable: false, wifiEntitled: false)]
+        let json = try await client(for: token).claimPost(token, refresh ? "/windows" : "/check-ins", body)
+        guard let answer = ObservationSetupAnswer.decode(json, fallbackWindowId: nil, profile: "home") else {
+            throw FlowError(code: .unknown, message: "Malformed window")
+        }
+        let id = answer.window.windowId
+        let window = AddressToken(token: answer.token, tokenType: "observation", windowId: id, claimId: token.claimId, expiresAt: answer.tokenExpiresAt,
+                                  firstSeenAt: now(), apiBaseURL: token.apiBaseURL, subjectArea: token.subjectArea,
+                                  subjectRegion: token.subjectRegion, operatorName: token.operatorName)
+        store.save(window)
+        store.activate(windowId: id)
+        return store.load(windowId: id) ?? window
+    }
+
+    /// "This is wrong" (15.5): the five explanations and an optional text
+    /// of up to 500 characters on the shared form screen, as a sheet
+    /// (swiping it away sends nothing). The answer is said on the screen;
+    /// Continue then closes it.
+    static func presentDispute(over presenter: UIViewController, operatorName: String?, send: @escaping ([String: Any]) async throws -> Any?) {
+        let options = zip(AddressProgressCopy.disputeKeys, AddressProgressCopy.disputeWords).map { ["value": $0, "label": FlowCopyResolver.text(help: "address.dispute.option." + $0, $1)] }
+        let model = FormModel(fields: [
+            FormField.decode(["key": "explanation", "type": "select", "label": FlowCopyResolver.text(help: "address.dispute.title", "What's wrong?"), "options": options]),
+            FormField.decode(["key": "statement", "label": FlowCopyResolver.text(help: "address.dispute.statement", "Tell us more (optional)"), "required": false]),
+        ])
+        model.title = FlowCopyResolver.text(help: "address.dispute.action", "This is wrong")
+        let vc = FormScreen.host(model) { [weak model, weak presenter] in
+            guard let model, !model.isBusy else { return }
+            if model.statusLine != nil && model.statusIsGood { return presenter?.dismiss(animated: true) ?? () }
+            guard let body = AddressProgressCopy.disputeBody(model.values) else {
+                model.errors = ["explanation": FlowCopyResolver.text(help: "address.dispute.pick", "Choose what's wrong.")]
+                return
+            }
+            model.errors = [:]
+            model.isBusy = true
+            Task { @MainActor in
+                var answer: Any?
+                var failure: Error?
+                do { answer = try await send(body) } catch { failure = error }
+                model.statusLine = AddressProgressCopy.disputeAnswer(answer, error: failure, operatorName: operatorName)
+                model.statusIsGood = failure == nil || ["dispute_open", "dispute_limit_reached"].contains((failure as? FlowError)?.serverCode ?? "")
+                model.isBusy = false
+                AccessibilityAnnouncer.announce(model.statusLine ?? "")
+            }
+        }
+        presenter.present(vc, animated: true)
+    }
+
     /// The existing face capture against a session the caller minted, as
     /// the Flows runner builds it (no result screen of its own).
     static func captureViewController(
@@ -654,6 +724,12 @@ final class AddressProgressModel: ObservableObject {
     var close: () -> Void = {}
     var startCheckIn: () -> Void = {}
     var startDoorCapture: () -> Void = {}
+    /// The progress screen, for the dispute sheet.
+    weak var presenter: UIViewController?
+    /// Phases 4 and 5: what a claim's link asks (no window, or a move
+    /// check): `refresh`, `check_in`, `move`, `result`, or `done` once
+    /// answered.
+    @Published private(set) var claimTask: String?
     /// Phase 2b: the door is the next action (photos always, the scan when
     /// offered), and its scan block, set with `progress`.
     private(set) var doorNext = false
@@ -718,7 +794,15 @@ final class AddressProgressModel: ObservableObject {
         defer { loading = false }
         let prompt = self.prompt
         self.prompt = nil
-        switch await module.resolve(prompt: prompt) {
+        let linkTask = prompt.map { AddressModule.claimTask($0.action) }
+        // A claim's screen stays on its claim when read again.
+        let resolution: AddressModule.TokenResolution
+        if prompt == nil, let held = token, !held.isObservation {
+            resolution = .ready(held)
+        } else {
+            resolution = await module.resolve(prompt: prompt)
+        }
+        switch resolution {
         case .failure(let e):
             message = Self.failureMessage(e)
             announce(message!)
@@ -732,12 +816,21 @@ final class AddressProgressModel: ObservableObject {
         case .ready(let token):
             if token.key != self.token?.key { resetForAnotherCheck() }
             self.token = token
+            if let linkTask { claimTask = linkTask }
             await module.markOpened(prompt, token: token)
         }
         guard let token, token.windowId != nil else {
-            message = "There is nothing to show here yet."
+            // A claim's link: what it asks (Phases 4 and 5).
+            if let token, token.claimId != nil {
+                if claimTask == nil { claimTask = "result" }
+                announce(shownMessage ?? "")
+            } else {
+                message = "There is nothing to show here yet."
+            }
             return
         }
+        // A window's move question (RE-6) is answered on the claim.
+        if claimTask != "move" || token.claimId == nil { claimTask = nil }
         do {
             let p = try await module.client(for: token).progress(token: token)
             doorNext = p.nextAction.kind == "door_capture" && !p.isEnded
@@ -802,7 +895,76 @@ final class AddressProgressModel: ObservableObject {
         await load()
     }
 
+    // MARK: A claim's link (Phases 4 and 5)
+
+    static func claimFailed(_ e: Error) -> String {
+        switch (e as? FlowError)?.serverCode {
+        case "conflict": return "This address is no longer in use, so there is nothing to do here."
+        case "monitoring_not_active", "question_not_open", "address_not_enabled": return "There is nothing to do here now."
+        default: return "That did not go through. Check your connection and try again."
+        }
+    }
+
+    /// What the screen says above its buttons: a claim's question, then a
+    /// failure or an answer's outcome.
+    var shownMessage: String? {
+        let line = claimTask == "done" ? nil : claimTask.flatMap { t in token.map { AddressProgressCopy.claimLine(t, token: $0) } }
+        let all = [line, message].compactMap { $0 }
+        return all.isEmpty ? nil : all.joined(separator: "\n\n")
+    }
+
+    /// The buttons under the message, (words, id): a claim's answers, Try
+    /// again under a failure, nothing under an outcome.
+    var messageActions: [(String, String)] {
+        switch claimTask {
+        case "refresh"?, "check_in"?: return [("Check in now", "check_in")]
+        case "move"?:
+            return [(FlowCopyResolver.text(help: "address.move.still_here", "Yes, still here"), "still_here"),
+                    (FlowCopyResolver.text(help: "address.move.moved", "I've moved"), "moved"),
+                    (FlowCopyResolver.text(help: "address.move.only_away", "I was only away"), "only_away")]
+        case "result"?: return [(FlowCopyResolver.text(help: "address.dispute.action", "This is wrong"), "dispute")]
+        case "done"?: return []
+        default: return [("Try again", "retry")]
+        }
+    }
+
+    /// A button under the message. "Check in now" opens the claim's window
+    /// and starts the check-in at once when one is open; NT-MOVE-CHECK's
+    /// answers go to the claim's answers route.
+    func perform(_ id: String) async {
+        guard let token, id != "retry" else { return await load() }
+        if id == "dispute" {
+            // The address-token route; a window's observation token works too.
+            let client = module.client(for: token)
+            if let presenter { AddressModule.presentDispute(over: presenter, operatorName: token.operatorName) { try await client.claimPost(token, "/disputes", $0) } }
+            return
+        }
+        message = nil
+        checkInBusy = true
+        defer { checkInBusy = false }
+        do {
+            if id == "check_in" {
+                self.token = try await module.openClaimWindow(token, refresh: claimTask == "refresh")
+                claimTask = nil
+                await load()
+                if offersCheckIn { startCheckIn() }
+                return
+            }
+            _ = try await module.client(for: token).claimPost(token, "/answers", ["question": "move_check", "answer": id])
+            claimTask = "done"
+            message = id == "only_away"
+                ? FlowCopyResolver.text(help: "address.move.only_away_done", "Thanks. Nothing more is needed.")
+                : id == "moved"
+                ? FlowCopyResolver.text(help: "address.move.moved_done", "Thanks. We'll ask you for your new address.")
+                : FlowCopyResolver.text(help: "address.move.still_here_done", "Thanks. We'll ask you to check in once to confirm.")
+        } catch {
+            message = Self.claimFailed(error)
+        }
+        announce(message ?? "")
+    }
+
     private func resetForAnotherCheck() {
+        claimTask = nil
         progress = nil
         prompts = []
         checkInMessage = nil
@@ -918,9 +1080,14 @@ struct AddressProgressScreen: View {
                             .accessibilityElement(children: .combine)
                     }
                     if let request = model.switchRequest { switchCard(request) }
-                    if let message = model.message {
-                        Text(message).font(.usBody(15)).foregroundColor(USColors.foreground)
-                        USButton("Try again", variant: .secondary, size: .small, fullWidth: false) { Task { await model.load() } }
+                    // A failure with Try again, or what a claim's link asks
+                    // with its answers (Phases 4 and 5).
+                    if let message = model.shownMessage {
+                        Text(message).font(.usBody(15)).foregroundColor(USColors.foreground).fixedSize(horizontal: false, vertical: true)
+                        let actions = model.messageActions
+                        ForEach(actions.indices, id: \.self) { i in
+                            USButton(actions[i].0, variant: .secondary, size: .small, fullWidth: false, isLoading: model.checkInBusy) { Task { await model.perform(actions[i].1) } }
+                        }
                     }
                     if let p = model.progress, model.switchRequest == nil { progress(p) }
                     if model.progress != nil { reminders }

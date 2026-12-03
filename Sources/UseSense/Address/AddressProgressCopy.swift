@@ -177,4 +177,50 @@ enum AddressProgressCopy {
         default: return "Not asked"
         }
     }
+
+    /// What a claim's link asks (17.2: NT-REFRESH, NT-EVIDENCE-REQUEST,
+    /// NT-MOVE-CHECK; 15.5), with the short address and the operator's name
+    /// as far as the exchange said. `task` is `refresh`, `check_in`, `move`
+    /// or `result`.
+    static func claimLine(_ task: String, token: AddressToken) -> String {
+        let at = place(area: token.subjectArea, region: token.subjectRegion) ?? "your address"
+        switch task {
+        case "refresh": return FlowCopyResolver.text(help: "address.refresh.title", "It's been a while. Please confirm you still live at \(at).")
+        case "check_in": return FlowCopyResolver.text(help: "address.evidence.check_in", "\(token.operatorName.map { $0 + " needs" } ?? "We need") one more thing to confirm your address: a quick check-in there.")
+        case "move": return FlowCopyResolver.text(help: "address.move.title", "Still at \(at)?")
+        default: return FlowCopyResolver.text(help: "address.dispute.prompt", "If something about your address check is wrong, tell us and we'll look at it again.")
+        }
+    }
+
+    /// "This is wrong" (15.5): the five explanations, their words, and the
+    /// words for each answer.
+    static let disputeKeys = ["i_live_there", "bill_is_mine", "i_was_travelling", "address_typed_wrong", "other"]
+    static let disputeWords = ["I do live there", "That bill is mine", "I was travelling", "The address was typed wrong", "Something else"]
+
+    /// `{explanation, statement?}` from the picker; the run route adds
+    /// `claim_id`. A blank statement is left out, a long one cut to 500.
+    /// Nil until an explanation is chosen.
+    static func disputeBody(_ values: [String: String]) -> [String: Any]? {
+        guard let explanation = values["explanation"], !explanation.isEmpty else { return nil }
+        var body: [String: Any] = ["explanation": explanation]
+        let statement = (values["statement"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !statement.isEmpty { body["statement"] = String(statement.prefix(500)) }
+        return body
+    }
+
+    /// After a 201: the next step comes as a message when the reviewer
+    /// needs something (`requested_evidence`). A refusal that ends the
+    /// matter is said too; anything else can be tried again.
+    static func disputeAnswer(_ answer: Any?, error: Error?, operatorName: String?) -> String {
+        switch (error as? FlowError)?.serverCode {
+        case nil where error == nil:
+            let sent = FlowCopyResolver.text(help: "address.dispute.sent", "We're looking at it again.")
+            guard let asked = (answer as? [String: Any])?["requested_evidence"] as? [Any], !asked.isEmpty else { return sent }
+            return sent + " " + FlowCopyResolver.text(help: "address.dispute.next_step", "We'll send you a message with the next step.")
+        case "dispute_open": return FlowCopyResolver.text(help: "address.dispute.already_open", "We're already looking at this.")
+        case "dispute_limit_reached":
+            return FlowCopyResolver.text(help: "address.dispute.limit", "You've asked us to look again 3 times. Contact \(operatorName ?? "the company that asked for this check") for help.")
+        default: return "That did not go through. Check your connection and try again."
+        }
+    }
 }

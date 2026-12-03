@@ -360,13 +360,13 @@ final class AddressCapabilityTests: XCTestCase {
     func test_everythingDeclared_whenTheHostCanDoEverything() {
         XCTAssertEqual(
             FlowRunnerCapability.declared(host: host()),
-            ["device_signals_v1", "location_v1", "address_capture_v1", "check_in_v1", "door_photo_v1"]
+            ["device_signals_v1", "location_v1", "address_capture_v1", "visit_v1", "check_in_v1", "door_photo_v1"]
         )
     }
 
     func test_addressNeedsNoPermission() {
         let caps = FlowRunnerCapability.declared(host: host(location: false, camera: false, front: false, rear: false))
-        XCTAssertEqual(caps, ["device_signals_v1", "address_capture_v1"])
+        XCTAssertEqual(caps, ["device_signals_v1", "address_capture_v1", "visit_v1"])
     }
 
     func test_checkInNeedsLocationCameraAndAFrontCamera() {

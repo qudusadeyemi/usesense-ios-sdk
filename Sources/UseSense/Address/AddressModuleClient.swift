@@ -328,6 +328,7 @@ final class AddressModuleClient: @unchecked Sendable {
             throw FlowError(code: .unknown, message: "Malformed token exchange response")
         }
         let type = json["token_type"] as? String
+        let subject = json["subject_address"] as? [String: Any]
         return AddressToken(
             token: token,
             tokenType: type,
@@ -336,7 +337,11 @@ final class AddressModuleClient: @unchecked Sendable {
             claimId: (json["claim_id"] as? String) ?? prompt.claimId,
             expiresAt: AddressProgress.date(json["expires_at"]),
             firstSeenAt: now,
-            apiBaseURL: baseURL.absoluteString
+            apiBaseURL: baseURL.absoluteString,
+            // Whose address this is, so a claim's screen can say so (R12).
+            subjectArea: CheckInCapture.text(subject?["area"]),
+            subjectRegion: CheckInCapture.text(subject?["region"]),
+            operatorName: CheckInCapture.text(json["operator_name"])
         )
     }
 
@@ -470,6 +475,17 @@ final class AddressModuleClient: @unchecked Sendable {
     /// `{outcome, checks, message_key, rescan_allowed, retries_left}`.
     func doorCapture(token: AddressToken, body: [String: Any]) async throws -> [String: Any] {
         (try await send(try request("POST", Self.windowPath(token.windowId ?? "", "/door-captures"), token: token.token, body: body)) as? [String: Any]) ?? [:]
+    }
+
+    // MARK: A claim outside a window (16.9, API-11)
+
+    /// A write on the token's claim, `/v1/address/claims/{id}{suffix}`:
+    /// `/windows` (the refresh a monitoring prompt starts, MN-5),
+    /// `/check-ins` (an evidence request's or a dispute's check-in),
+    /// `/answers` (NT-MOVE-CHECK, MN-9) and `/disputes` (15.5).
+    func claimPost(_ token: AddressToken, _ suffix: String, _ body: [String: Any]) async throws -> Any? {
+        let id = (token.claimId ?? "").addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? ""
+        return try await send(try request("POST", "/v1/address/claims/\(id)\(suffix)", token: token.token, body: body))
     }
 
     func stop(token: AddressToken) async throws {
