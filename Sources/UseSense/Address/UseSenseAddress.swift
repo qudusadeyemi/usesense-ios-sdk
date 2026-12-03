@@ -690,10 +690,23 @@ final class AddressModule {
         return try adoptWindow(setup, claim: held)
     }
 
+    /// AV-21 from a link (RV-5 `agent_visit`): the booking form (days from
+    /// tomorrow, the band, the phone when we may not hold it, directions,
+    /// what to expect and what booking shares), then `POST .../visits` with
+    /// the consent block and one Idempotency-Key per answer.
+    func presentVisitBooking(over host: UIViewController, model: AddressProgressModel) {
+        guard let token = model.shownToken else { return }
+        let client = self.client(for: token)
+        let dismiss = { [weak host] in host?.dismiss(animated: true) ?? () }
+        let sheet = VisitChangeSheet.make(canChange: nil, send: { try await client.claimPost(token, "/visits", $1, idempotencyKey: AddressModuleClient.answerKey($1)) },
+                                          done: { [weak model] in model?.booked($0, $1, dismiss: dismiss) ?? false }, dismiss: dismiss)
+        host.present(FormScreen.host(sheet.model, onContinue: sheet.onContinue), animated: true)
+    }
+
     /// Proof of address outside a run: the camera (or photos when there is
     /// none) through the frontage picker, the same encoding as the run's
     /// document upload, then the claim's documents route.
-    private var documentPicker: FrontagePickerCoordinator?
+    private static var documentPicker: FrontagePickerCoordinator?
 
     func presentDocument(over host: UIViewController, model: AddressProgressModel) {
         guard let token = model.shownToken else { return }
@@ -710,8 +723,8 @@ final class AddressModule {
                 }
             }
         }
-        coordinator.onEnd = { [weak self] in self?.documentPicker = nil }
-        documentPicker = coordinator
+        coordinator.onEnd = { Self.documentPicker = nil }
+        Self.documentPicker = coordinator
         picker.delegate = coordinator
         picker.presentationController?.delegate = coordinator
         host.present(picker, animated: true)
@@ -919,7 +932,7 @@ final class AddressProgressModel: ObservableObject {
         case .ready(let token):
             if token.key != self.token?.key { resetForAnotherCheck() }
             self.token = token
-            if let linkTask { claimTask = token.requested ?? linkTask }
+            if let linkTask { claimTask = token.requested ?? (prompt?.visitId != nil ? "booked" : linkTask) }
             await module.markOpened(prompt, token: token)
         }
         guard let token, token.windowId != nil else {
@@ -1005,9 +1018,9 @@ final class AddressProgressModel: ObservableObject {
 
     static func claimFailed(_ e: Error) -> String {
         switch (e as? FlowError)?.serverCode {
-        case "conflict": return "This address is no longer in use, so there is nothing to do here."
+        case "conflict": return "This address is no longer in use."
         case "monitoring_not_active", "question_not_open", "address_not_enabled", "recapture_not_requested", "document_not_requested": return "There is nothing to do here now."
-        case "recapture_limit_reached", "too_many_uploads": return "This has been tried too many times. Contact the company that asked for this check for help."
+        case "recapture_limit_reached", "too_many_uploads": return "This has been tried too many times."
         default: return "That did not go through. Check your connection and try again."
         }
     }
@@ -1034,6 +1047,8 @@ final class AddressProgressModel: ObservableObject {
                     (FlowCopyResolver.text(help: "address.bill.bill_for_another_place", "The bill is for another place"), "bill_for_another_place"),
                     (FlowCopyResolver.text(help: "address.bill.both_mine", "Both are mine"), "both_mine")]
         case "result"?: return [(FlowCopyResolver.text(help: "address.dispute.action", "This is wrong"), "dispute")]
+        case "visit"?: return [(FlowCopyResolver.text(help: "address.visit.book_action", "Book a visit"), "visit")]
+        case "booked"?: return [(FlowCopyResolver.text(help: "address.visit.change", "Change or cancel the visit"), "change")]
         case "reenter"?: return [(FlowCopyResolver.text(help: "address.recapture.action", "Enter my address"), "reenter")]
         case "document"?: return [(FlowCopyResolver.text(help: "address.document.action", "Add a document"), "document")]
         case "done"?, "elsewhere"?: return []
@@ -1052,10 +1067,12 @@ final class AddressProgressModel: ObservableObject {
             if let presenter { AddressModule.presentDispute(over: presenter, operatorName: token.operatorName) { try await client.claimPost(token, "/disputes", $0) } }
             return
         }
-        if id == "reenter" || id == "document", let presenter {
+        if id == "reenter" || id == "document" || id == "visit", let presenter {
             message = nil
+            if id == "visit" { return module.presentVisitBooking(over: presenter, model: self) }
             return id == "reenter" ? module.presentRecapture(over: presenter, model: self) : module.presentDocument(over: presenter, model: self)
         }
+        if id == "change" { return await openVisitChange(token) }
         message = nil
         checkInBusy = true
         defer { checkInBusy = false }
@@ -1100,6 +1117,45 @@ final class AddressProgressModel: ObservableObject {
         }
         message = FlowCopyResolver.text(help: "address.recapture.done", "Thanks. We have your new address.")
         announce(message!)
+    }
+
+    /// AV-21 Booked screen from a link: the claim's current visit, then
+    /// "Change or cancel" on the claim's visit routes.
+    func openVisitChange(_ token: AddressToken) async {
+        let client = module.client(for: token)
+        var current: [String: Any]?
+        do { current = try await client.claimGet(token, "/visits/current") as? [String: Any] } catch {
+            // 404 not_found: no visit to change.
+            if (error as? FlowError)?.serverCode != "not_found" {
+                message = Self.claimFailed(error)
+                return announce(message!)
+            }
+        }
+        guard let id = current?["visit_id"] as? String, let presenter else { return visitAnswered(nil) }
+        let sheet = VisitChangeSheet.make(canChange: current?["can_change"] as? Bool ?? false,
+                                          send: { try await client.claimPost(token, "/visits/\(id)/\($0)", $1) }, done: { _, _ in false },
+                                          dismiss: { [weak presenter] in presenter?.dismiss(animated: true) })
+        presenter.present(FormScreen.host(sheet.model, onContinue: sheet.onContinue), animated: true)
+    }
+
+    /// The booking route's answer: booked (or a visit already open, 409
+    /// conflict), or nothing more needed (409 visit_not_requested); any
+    /// other refusal is said on the form.
+    func booked(_ answer: Any?, _ failure: Error?, dismiss: () -> Void) -> Bool {
+        let code = (failure as? FlowError)?.serverCode
+        guard failure == nil || code == "visit_not_requested" || code == "conflict" else { return false }
+        dismiss()
+        visitAnswered(code == "visit_not_requested" ? nil : (answer as? [String: Any])?["status"] as? String ?? "requested")
+        return true
+    }
+
+    /// The booking's answer: booked, or nothing more needed (409
+    /// visit_not_requested, no visit to change).
+    func visitAnswered(_ status: String?) {
+        claimTask = status == nil ? "done" : "booked"
+        message = status == nil ? FlowCopyResolver.text(help: "address.requested.done", "Nothing more is needed.")
+            : status == "awaiting_authorisation" ? FlowCopyResolver.text(help: "address.visit.awaiting", "Your visit is waiting for approval.") : nil
+        announce(shownMessage ?? "")
     }
 
     /// The document upload's answer: received is done; unreadable or

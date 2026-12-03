@@ -59,8 +59,6 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     #endif
     /// The address capture surface's answers, while it is on screen.
     private var addressModel: AddressCaptureModel?
-    /// The visit screens' answers, while they are on screen.
-    private var visitModel: FormModel?
     /// The door photo surface's photos, while it is on screen.
     private var doorModel: DoorPhotoModel?
     /// Delegate of the door camera while it is up.
@@ -538,7 +536,6 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         formModel = nil
         addressModel = nil
         doorModel = nil
-        visitModel = nil
         formHost = nil
         formSurfaceKey = nil
         endLocationCapture()
@@ -758,7 +755,6 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         formModel = nil
         addressModel = nil
         doorModel = nil
-        visitModel = nil
         formHost = nil
         formSurfaceKey = nil
         if presentedViewController != nil {
@@ -771,7 +767,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// True while a surface that holds the customer's answers is presented
     /// (form, location, address, door photos). See `FormSurface`.
     private var surfaceIsUp: Bool {
-        formModel != nil || addressModel != nil || doorModel != nil || visitModel != nil
+        formModel != nil || addressModel != nil || doorModel != nil
     }
 
     /// Records a consent grant made on our own screen (PR-1). Never blocks
@@ -1082,7 +1078,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// `address.agent_visit` grant through the run's consents route before
     /// the answer; "Another way" sends the choice alone.
     private func presentVisit(spec: VisitCaptureSpec) {
-        if let model = visitModel {
+        // The visit form is held as `formModel` (one form surface at a time).
+        if let model = formModel {
             model.errors = fieldErrors
             model.isBusy = false
             return
@@ -1090,7 +1087,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         let model = FormModel(fields: spec.fields, serverErrors: fieldErrors)
         model.title = spec.title
         model.subtitle = spec.subtitle
-        visitModel = model
+        formModel = model
         formSurfaceKey = FormSurface.key(for: .captureVisit(spec: spec), stepId: view_?.cursorStepId)
         let host = FormScreen.host(model, branding: brandingHeader) { [weak self, weak model] in
             guard let self, let model, !model.isBusy else { return }
@@ -1109,7 +1106,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                     }
                 }
                 await self.advance(inputs: inputs)
-                if self.visitModel === model { model.isBusy = false }
+                if self.formModel === model { model.isBusy = false }
             }
         }
         host.modalPresentationStyle = .fullScreen
@@ -1117,37 +1114,16 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         present(host, animated: true)
     }
 
-    /// AV-21 "Change or cancel": new days and a band on the visit form, or
-    /// cancel, on the run's visit routes. The answer is said on the screen;
-    /// Continue then closes it, and the run is read again.
+    /// AV-21 "Change or cancel" on the run's visit routes; the run is read
+    /// again after a change.
     private func presentVisitChange(_ visitId: String, over presenter: UIViewController) {
-        let spec = VisitCaptureSpec.change()
-        let model = FormModel(fields: spec.fields)
-        model.title = FlowCopyResolver.text(help: "address.visit.change", "Change or cancel the visit")
-        model.subtitle = FlowCopyResolver.text(help: "address.visit.change_body", "Tick the days you're usually there, or cancel the visit.")
         let client = self.client
-        let send = { [weak self, weak model] (suffix: String, body: [String: Any]) in
-            guard let model, !model.isBusy else { return }
-            model.isBusy = true
-            Task { @MainActor in
-                var failure: Error?
-                do { _ = try await client.visitPost(visitId, suffix, body: body) } catch { failure = error }
-                model.statusLine = VisitCaptureSpec.changeAnswer(failure, cancelled: suffix == "cancel")
-                model.statusIsGood = failure == nil
-                model.isBusy = false
-                AccessibilityAnnouncer.announce(model.statusLine ?? "")
-                if failure == nil { await self?.load() }
-            }
-        }
-        model.secondaryAction = FormModel.SecondaryAction(title: FlowCopyResolver.text(help: "address.visit.cancel", "Cancel the visit")) { send("cancel", [:]) }
-        let host = FormScreen.host(model) { [weak model, weak presenter] in
-            guard let model, !model.isBusy else { return }
-            if model.statusIsGood { return presenter?.dismiss(animated: true) ?? () }
-            let read = spec.read(values: model.values, booleans: model.booleans)
-            model.errors = read.errors
-            if let inputs = read.inputs { send("availability", VisitCaptureSpec.availability(inputs)) }
-        }
-        presenter.present(host, animated: true)
+        let sheet = VisitChangeSheet.make(canChange: true, send: { try await client.visitPost(visitId, $0, body: $1) },
+                                          done: { [weak self] _, failure in
+                                              if failure == nil { Task { await self?.load() } }
+                                              return false
+                                          }, dismiss: { [weak presenter] in presenter?.dismiss(animated: true) })
+        presenter.present(FormScreen.host(sheet.model, onContinue: sheet.onContinue), animated: true)
     }
 
     // MARK: - Door photos (door_photo_v1)

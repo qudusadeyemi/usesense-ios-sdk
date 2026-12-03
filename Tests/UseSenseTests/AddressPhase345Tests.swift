@@ -187,6 +187,7 @@ final class AddressClaimLinkTests: XCTestCase {
     nonisolated let requests = LockedBox<[URLRequest]>()
     nonisolated(unsafe) var recaptureNext = "check_in"
     nonisolated(unsafe) var documentStatus = "received"
+    nonisolated(unsafe) var currentVisit = true
 
     private func claimToken(_ claim: String = "clm_1") -> AddressToken {
         AddressToken(token: "adt_1", tokenType: "address", windowId: nil, claimId: claim, expiresAt: nil, firstSeenAt: Date(),
@@ -238,6 +239,9 @@ final class AddressClaimLinkTests: XCTestCase {
                     var p = AddressProgressTests.sample
                     p["window_id"] = "win_r"
                     return try reply(200, p)
+                }
+                if path.hasSuffix("/visits/current") {
+                    return self.currentVisit ? try reply(200, ["visit_id": "vis_9", "status": "requested", "can_change": false]) : try reply(404, ["error": "none", "code": "not_found"])
                 }
                 if path.hasSuffix("/documents") { return try reply(self.documentStatus == "received" ? 201 : 200, ["document_id": "doc_1", "status": self.documentStatus]) }
                 if path.contains("/profiles/") || path.hasSuffix("/regions") { return try reply(200, ["ok": true]) }
@@ -419,7 +423,8 @@ final class AddressClaimLinkTests: XCTestCase {
         XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "which_is_right", "state": NSNull()]), "bill")
         XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "document", "state": "open"]), "document")
         XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "re_enter_address"]), "reenter")
-        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "agent_visit"]), "elsewhere", "the link-side visit screens are a later pass")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "agent_visit"]), "visit")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "something_new"]), "elsewhere", "a kind this SDK does not know")
         XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "check_in", "state": "fulfilled"]), "done")
         XCTAssertNil(AddressModuleClient.requestedTask(nil))
     }
@@ -553,7 +558,7 @@ final class AddressClaimLinkTests: XCTestCase {
         model.prompt = AddressPrompt(notificationId: "n", action: "requested_step", windowId: nil, claimId: "clm_1", exchangeCode: nil)
         await model.load()
         XCTAssertEqual(model.messageActions.map(\.1), ["document"])
-        XCTAssertTrue(model.shownMessage?.hasPrefix("Acme Bank needs a recent bill or other proof of your address.") ?? false)
+        XCTAssertTrue(model.shownMessage?.hasPrefix("Acme Bank needs a recent bill or other proof of address.") ?? false)
         let client = module.client(for: t)
         documentStatus = "failed"
         await model.documentSent { try await client.claimDocument(t, jpeg: Data([1]), captureMethod: "upload") }
@@ -565,9 +570,60 @@ final class AddressClaimLinkTests: XCTestCase {
         XCTAssertEqual(model.shownMessage, "Thanks. We've received your document.")
     }
 
+    /// RV-5 agent_visit from a link: the exchange's requested routes to
+    /// booking, or to the Booked screen when a visit exists (or `v=`).
+    func test_anAgentVisitLinkBooksOrOpensTheBookedVisit() async throws {
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "agent_visit", "state": "open"]), "visit")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "agent_visit", "state": "open", "visit_id": "vis_9"]), "booked")
+        XCTAssertEqual(AddressModuleClient.requestedTask(["kind": "agent_visit", "state": "fulfilled", "visit_id": "vis_9"]), "done")
+        XCTAssertEqual(AddressPrompt.parse(URL(string: "acmebank://prompt?n=n1&a=view_details&c=clm_1&v=vis_9&code=x")!, scheme: "acmebank")?.visitId, "vis_9")
+
+        let model = await load(requested: "visit")
+        XCTAssertEqual(model.messageActions.map(\.1), ["visit"])
+        XCTAssertEqual(model.shownMessage, "Acme Bank would like an agent to visit your address.")
+        model.visitAnswered("awaiting_authorisation")
+        XCTAssertEqual(model.claimTask, "booked")
+        XCTAssertEqual(model.messageActions.map(\.1), ["change"])
+        XCTAssertTrue(model.shownMessage?.hasSuffix("Your visit is waiting for approval.") ?? false)
+        model.visitAnswered(nil)
+        XCTAssertEqual(model.shownMessage, "Nothing more is needed.", "409 visit_not_requested")
+
+        // A v= link without requested opens the Booked state.
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        store.save(claimToken())
+        let linked = AddressProgressModel(module: module(store: store))
+        linked.prompt = AddressPrompt(notificationId: "n", action: "view_details", windowId: nil, claimId: "clm_1", exchangeCode: nil, visitId: "vis_9")
+        await linked.load()
+        XCTAssertEqual(linked.claimTask, "booked")
+        // No current visit: nothing more is needed.
+        currentVisit = false
+        await linked.perform("change")
+        XCTAssertEqual(requests.value?.last?.url?.path, "/v1/address/claims/clm_1/visits/current")
+        XCTAssertEqual(linked.shownMessage, "Nothing more is needed.")
+    }
+
+    func test_theBookingBodyHasTheConsentAndOneKeyPerAnswer() throws {
+        let spec = VisitCaptureSpec.change(booking: true)
+        XCTAssertEqual(spec.fields.suffix(3).map(\.key), ["visit_band", "visit_phone", "visit_directions"])
+        XCTAssertTrue(spec.subtitle.contains("Booking a visit shares"))
+        let day = try XCTUnwrap(spec.fields.first?.key)
+        let noPhone = try XCTUnwrap(spec.read(values: ["visit_band": "morning"], booleans: [day: true]).inputs, "the phone may be left out")
+        let body = spec.bookingBody(noPhone)
+        XCTAssertNil(body["contact_phone"])
+        XCTAssertEqual(body["consent"] as? NSDictionary, ["purpose": "address.agent_visit", "text_version": "visit_consent_v1", "locale": "en", "screen_id": "visit.availability"])
+        XCTAssertEqual((body["availability"] as? [String: Any])?["band"] as? String, "morning")
+        let withPhone = spec.bookingBody(try XCTUnwrap(spec.read(values: ["visit_band": "morning", "visit_phone": "08031234567", "visit_directions": "Blue gate"], booleans: [day: true]).inputs))
+        XCTAssertEqual(withPhone["contact_phone"] as? String, "08031234567")
+        XCTAssertEqual(withPhone["directions"] as? String, "Blue gate")
+        XCTAssertNotNil(spec.read(values: ["visit_band": "morning", "visit_phone": "12"], booleans: [day: true]).errors["visit_phone"], "a phone given must be one")
+        XCTAssertEqual(AddressModuleClient.answerKey(body), AddressModuleClient.answerKey(body), "the same answer, the same key")
+        XCTAssertNotEqual(AddressModuleClient.answerKey(body), AddressModuleClient.answerKey(withPhone))
+        XCTAssertTrue(AddressModuleClient.answerKey(body).hasPrefix("visit-"))
+    }
+
     func test_whichFailuresSayWhat() {
         XCTAssertEqual(AddressProgressModel.claimFailed(FlowError(code: .unknown, message: "x", serverCode: "conflict")),
-                       "This address is no longer in use, so there is nothing to do here.")
+                       "This address is no longer in use.")
         XCTAssertEqual(AddressProgressModel.claimFailed(FlowError(code: .unknown, message: "x", serverCode: "monitoring_not_active")), "There is nothing to do here now.")
         XCTAssertEqual(AddressProgressModel.claimFailed(URLError(.notConnectedToInternet)), "That did not go through. Check your connection and try again.")
     }
@@ -610,10 +666,43 @@ final class VisitChangeTests: XCTestCase {
         XCTAssertEqual(captured.value?.url?.path, "/v1/sdk/flow-runs/fr_1/address/visits/vis_1/availability")
         XCTAssertEqual(captured.value?.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
         XCTAssertEqual(VisitCaptureSpec.changeAnswer(failure, cancelled: false),
-                       "The agent already has this visit, so its times can't be changed now. You can still cancel it.")
+                       "The agent has this visit now. You can still cancel it.")
         XCTAssertEqual(VisitCaptureSpec.changeAnswer(nil, cancelled: true), "Your visit is cancelled.")
         XCTAssertEqual(VisitCaptureSpec.changeAnswer(nil, cancelled: false), "Your visit times are changed.")
-        XCTAssertEqual(VisitCaptureSpec.changeAnswer(FlowError(code: .unknown, message: "x", serverCode: "conflict"), cancelled: true), "This visit has already finished.")
+        XCTAssertEqual(VisitCaptureSpec.changeAnswer(FlowError(code: .unknown, message: "x", serverCode: "conflict"), cancelled: true), "This visit has finished.")
+    }
+}
+
+/// Cancelling may still be charged: one inline confirmation, on the same
+/// screen, before the cancel route; a change only while it can change.
+@MainActor
+final class VisitChangeSheetTests: XCTestCase {
+    func test_cancelTakesOneInlineConfirmation() async throws {
+        let sent = LockedBox<[String]>()
+        let sheet = VisitChangeSheet.make(canChange: false, send: { suffix, _ in sent.set((sent.value ?? []) + [suffix]); return nil }, done: { _, _ in false }, dismiss: {})
+        XCTAssertTrue(sheet.model.fields.isEmpty, "no times to change once the agent has the visit")
+        XCTAssertEqual(sheet.model.secondaryAction?.title, "Cancel the visit")
+        sheet.model.secondaryAction?.perform()
+        XCTAssertNil(sent.value, "nothing is sent on the first tap")
+        XCTAssertEqual(sheet.model.secondaryAction?.title, "Yes, cancel the visit")
+        XCTAssertTrue(sheet.model.statusLine?.hasPrefix("Cancelling may still be charged") ?? false)
+        sheet.model.secondaryAction?.perform()
+        for _ in 0..<50 where sheet.model.isBusy || sent.value == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(sent.value, ["cancel"])
+        XCTAssertEqual(sheet.model.statusLine, "Your visit is cancelled.")
+        XCTAssertNil(sheet.model.secondaryAction)
+    }
+
+    func test_aChangeSendsTheNewTimes() async throws {
+        let sent = LockedBox<[String: Any]>()
+        let sheet = VisitChangeSheet.make(canChange: true, send: { suffix, body in XCTAssertEqual(suffix, "availability"); sent.set(body); return nil }, done: { _, _ in false }, dismiss: {})
+        let day = try XCTUnwrap(sheet.model.fields.first?.key)
+        sheet.model.booleans[day] = true
+        sheet.model.values["visit_band"] = "afternoon"
+        sheet.onContinue()
+        for _ in 0..<50 where sent.value == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual((sent.value?["availability"] as? [String: Any])?["band"] as? String, "afternoon")
     }
 }
 

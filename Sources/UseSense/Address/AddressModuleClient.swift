@@ -75,6 +75,8 @@ struct AddressPrompt: Equatable {
     /// The scheme the link arrived on, lowercased. The exchange carries it
     /// (D2: a code is bound to the scheme it was issued under).
     var scheme: String? = nil
+    /// `v=`: the agent visit a NT-VISIT-* link is about.
+    var visitId: String? = nil
 
     /// A link on the host's scheme. Nil for any other scheme (including
     /// any scheme at all when none is configured), another host, or a link
@@ -99,7 +101,7 @@ struct AddressPrompt: Equatable {
         }
         let prompt = AddressPrompt(
             notificationId: value("n"), action: value("a"), windowId: value("w"), claimId: value("c"), exchangeCode: value("code"),
-            scheme: scheme
+            scheme: scheme, visitId: value("v")
         )
         // A link that names nothing is not ours to act on.
         if prompt.notificationId == nil && prompt.windowId == nil && prompt.claimId == nil && prompt.exchangeCode == nil { return nil }
@@ -357,7 +359,9 @@ final class AddressModuleClient: @unchecked Sendable {
     static func requestedTask(_ r: [String: Any]?) -> String? {
         guard let kind = r?["kind"] as? String else { return nil }
         if let state = r?["state"] as? String, state != "open" { return "done" }
+        if r?["visit_id"] is String { return "booked" }
         switch kind {
+        case "agent_visit": return "visit"
         case "check_in", "document": return kind
         case "which_is_right": return "bill"
         case "re_enter_address": return "reenter"
@@ -532,8 +536,14 @@ final class AddressModuleClient: @unchecked Sendable {
     /// `/windows` (the refresh a monitoring prompt starts, MN-5),
     /// `/check-ins` (an evidence request's or a dispute's check-in),
     /// `/answers` (NT-MOVE-CHECK, MN-9) and `/disputes` (15.5).
-    func claimPost(_ token: AddressToken, _ suffix: String, _ body: [String: Any]) async throws -> Any? {
-        try await send(try request("POST", Self.claimPath(token, suffix), token: token.token, body: body))
+    func claimPost(_ token: AddressToken, _ suffix: String, _ body: [String: Any], idempotencyKey: String? = nil) async throws -> Any? {
+        try await send(try request("POST", Self.claimPath(token, suffix), token: token.token, body: body, idempotencyKey: idempotencyKey))
+    }
+
+    /// One key per answer: the same answer sent again (a lost response) is
+    /// the same booking; a changed answer is a new one.
+    static func answerKey(_ body: [String: Any]) -> String {
+        "visit-" + exchangeIdempotencyKey("\(body["availability"] ?? "")|\(body["contact_phone"] ?? "")|\(body["directions"] ?? "")").dropFirst(9)
     }
 
     private static func claimPath(_ token: AddressToken, _ suffix: String) -> String {

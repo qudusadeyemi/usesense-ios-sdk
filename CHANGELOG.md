@@ -39,8 +39,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   `.../answers`. The exchange's `requested` routes an evidence or dispute
   link: `check_in` to the claim's check-ins, `which_is_right` to the three
   answers on `.../answers`, a request no longer open to "Nothing more is
-  needed."; `agent_visit` says to contact the operator (the link-side visit
-  screens come later). The exchange's
+  needed."; `agent_visit` books from the link (below). The exchange's
   `subject_address` and `operator_name` are
   kept with the token so these screens say whose address it is. A claim's
   link is shown even while a window's token is held; the window stays the
@@ -61,7 +60,16 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   a visit is open (`signals.address.visit`), the waiting and result screens
   offer "Change or cancel the visit": new days and a band on the visit form
   (`.../address/visits/{id}/availability`) or cancel (`.../cancel`), with
-  words for `visit_already_booked`.
+  words for `visit_already_booked`. Cancelling may still be charged, so it
+  takes one inline confirmation on the same screen.
+- **Agent visit from a link.** An open `agent_visit` request shows the
+  booking form (days from tomorrow, band, phone if new, directions, what to
+  expect and what booking shares) and sends `POST /v1/address/claims/{id}/visits`
+  with the `address.agent_visit` consent block and one Idempotency-Key per
+  answer. A link with `requested.visit_id` or `v=` opens the booked state
+  from `GET .../visits/current` with "Change or cancel" on the claim's
+  routes (new times only while `can_change`). `visit_not_requested`, no
+  current visit, or a request no longer open: "Nothing more is needed."
 - **Copy keys.** Every new string can be overridden through `FlowCopy.help`
   with the contract's keys (`address.dispute.*`, `address.visit.*`,
   `address.move.*`, `address.refresh.title`, `address.evidence.check_in`).
