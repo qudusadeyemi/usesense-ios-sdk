@@ -66,6 +66,8 @@ final class DoorPhotoModel: ObservableObject {
         let id = UUID()
         let thumbnail: UIImage
         let photo: DoorPhotoCapture.Photo
+        /// What the vision check saw (DR-16).
+        var seen: String? = nil
     }
 
     let spec: DoorPhotoCaptureSpec
@@ -101,6 +103,9 @@ final class DoorPhotoModel: ObservableObject {
         self.taken.append(taken)
         setStatus("Photo \(self.taken.count) added.", good: true)
     }
+
+    /// The server set the photos aside (door outcome `retake`).
+    func clear() { taken = [] }
 
     func remove(_ id: UUID) {
         taken.removeAll { $0.id == id }
@@ -171,7 +176,7 @@ struct DoorPhotoScreen: View {
                                 .frame(width: 72, height: 72)
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                                 .accessibilityLabel("Photo \(index + 1)")
-                            Text("Photo \(index + 1)").font(.usBody(15)).foregroundColor(USColors.foreground)
+                            Text("Photo \(index + 1)" + (item.seen.map { ". " + $0 } ?? "")).font(.usBody(15)).foregroundColor(USColors.foreground)
                             Spacer()
                             Button("Remove") { model.remove(item.id) }
                                 .font(.usBody(14))

@@ -304,6 +304,9 @@ public final class FlowsClient: @unchecked Sendable {
         /// would be wrong ("too_large", "incomplete"): only the server knows
         /// the limit that was exceeded, or that the bytes arrived cut short.
         public let message: String?
+        /// The address vision check's `vision` (frontage photos), in words
+        /// for the review screen (DR-16).
+        var seen: String? = nil
     }
 
     /// - Parameter captureMethod: how the subject supplied the document --
@@ -333,7 +336,8 @@ public final class FlowsClient: @unchecked Sendable {
             documentId: documentId,
             status: status,
             reason: json["reason"] as? String,
-            message: json["message"] as? String
+            message: json["message"] as? String,
+            seen: DoorPhotoCapture.seen(json["vision"])
         )
     }
 }

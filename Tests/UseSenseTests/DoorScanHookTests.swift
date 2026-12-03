@@ -128,7 +128,8 @@ final class AddressDoorRoutesTests: XCTestCase {
     func testFrontageUploadIsMultipartFileAndCaptureMethodCamera() async throws {
         let captured = LockedBox<URLRequest>()
         let id = try await client(body: ["document_id": "doc_1"], captured: captured).frontageUpload(token: token, jpeg: Data([0xFF, 0xD8]), captureMethod: "camera")
-        XCTAssertEqual(id, "doc_1")
+        XCTAssertEqual(id.id, "doc_1")
+        XCTAssertNil(id.seen, "no vision answer, nothing said")
         let r = try XCTUnwrap(captured.value)
         XCTAssertEqual(r.url?.path, "/v1/address/windows/win_1/frontage-uploads")
         XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer obs_secret")

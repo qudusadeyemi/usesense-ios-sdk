@@ -27,12 +27,14 @@ enum AddressDoorWords {
         case "door.scan_accepted": return "Your door is saved. Thank you."
         case "door.scan_received": return "Thank you. We've received your scan."
         case "door.scan_photos_only": return "Please take photos of your door instead."
+        case "door.retake.shop_front": return FlowCopyResolver.text(help: "door.retake.shop_front", "We need a photo of the shop front. Please take it again from outside the shop.")
         default: return "Thank you. Your door capture was received."
         }
     }
 
     /// Refusals of the door answer or an upload out of a run.
     static func refusal(_ e: FlowError) -> String {
+        if let words = DoorPhotoCapture.visionRefusal(e) { return words }
         switch e.serverCode {
         case "consent_required": return "We couldn't save your consent. Please try again."
         case "door_not_pending": return "Your door doesn't need to be captured now."
@@ -164,12 +166,12 @@ final class AddressDoorPhotos {
         burst?.start(timeoutMs: remainingMs, accuracyTargetM: nil)
         let (client, token, model, consent) = (client, token, model, consent)
         Task { @MainActor in
-            var documentId: String?
+            var uploaded: (id: String, seen: String?)?
             var failure = "That photo did not upload. Please take it again."
             // The grant is answered before the first upload (Phase 1).
             if await consent.ensure(AddressConsent.doorCapture) {
                 do {
-                    documentId = try await client.frontageUpload(token: token, jpeg: jpeg, captureMethod: "camera")
+                    uploaded = try await client.frontageUpload(token: token, jpeg: jpeg, captureMethod: "camera")
                 } catch let e as FlowError {
                     if e.serverCode == "consent_required" { consent.forget(AddressConsent.doorCapture) }
                     failure = AddressDoorWords.refusal(e)
@@ -185,10 +187,11 @@ final class AddressDoorPhotos {
             }
             let readings = DoorPhotoCapture.readings(seen + (burst?.log ?? []), shutterAt: shutterAt)
             model.uploading = false
-            guard let documentId else { return model.setStatus(failure, good: false) }
+            guard let uploaded else { return model.setStatus(failure, good: false) }
             model.add(DoorPhotoModel.Taken(
                 thumbnail: thumbnail,
-                photo: DoorPhotoCapture.Photo(documentId: documentId, capturedAt: shutterAt, burstId: burstId, readings: readings, burstEndedAt: endedAt)
+                photo: DoorPhotoCapture.Photo(documentId: uploaded.id, capturedAt: shutterAt, burstId: burstId, readings: readings, burstEndedAt: endedAt),
+                seen: uploaded.seen
             ))
         }
     }
@@ -209,6 +212,13 @@ final class AddressDoorPhotos {
             }
             do {
                 let answer = try await client.doorCapture(token: token, body: inputs)
+                // Shop (DR-19): the photos were set aside; the person takes new ones.
+                guard answer["outcome"] as? String != "retake" else {
+                    model.clear()
+                    model.error = AddressDoorWords.message(answer["message_key"] as? String ?? "door.retake.shop_front")
+                    model.isBusy = false
+                    return
+                }
                 close(AddressDoorWords.message(answer["message_key"] as? String))
             } catch let e as FlowError where e.serverCode == "door_not_pending" || e.serverCode == "window_ended" || AddressModule.endsToken(e) {
                 close(AddressDoorWords.refusal(e))

@@ -80,6 +80,27 @@ enum DoorPhotoCapture {
         "We note your location when each photo is taken.",
     ]
 
+    /// DR-16 on the review screen: what the address vision check saw, from
+    /// the upload's `vision {class, blurred, ...}`; that faces and number
+    /// plates were blurred only when the service says it blurred the photo.
+    static func seen(_ vision: Any?) -> String? {
+        guard let v = vision as? [String: Any], let label = v["class"] as? String else { return nil }
+        let words = ["dwelling_front": "a house front", "shop_front": "a shop front", "gate": "a gate", "street": "a street",
+                     "interior": "an inside room", "screen": "a screen"][label] ?? "something else"
+        return "We saw " + words + "." + (v["blurred"] as? Bool == true ? " Faces and number plates were blurred." : "")
+    }
+
+    /// The vision refusals of an upload (422, 503), as retake or try-again
+    /// words; nil for any other failure.
+    static func visionRefusal(_ error: Error?) -> String? {
+        switch (error as? FlowError)?.serverCode {
+        case "not_checked:frontage_blur": return FlowCopyResolver.text(help: "door.retake.blur_failed", "We couldn't check that photo. Please take it again.")
+        case "interior_image": return FlowCopyResolver.text(help: "door.retake.interior", "That photo looks like it was taken inside. Take it from outside, showing the front of the building.")
+        case "vision_unavailable": return FlowCopyResolver.text(help: "door.vision_unavailable", "We can't check photos right now. Please try again in a few minutes.")
+        default: return nil
+        }
+    }
+
     /// DR-16: the in-camera framing guidance.
     static let guidance = "Step back so the door and any signboard fit in the picture."
 

@@ -481,12 +481,12 @@ final class AddressModuleClient: @unchecked Sendable {
 
     /// A frontage photo: multipart, the image in part `file` and the field
     /// `captureMethod` (`camera`). Answers `{document_id}`.
-    func frontageUpload(token: AddressToken, jpeg: Data, captureMethod: String) async throws -> String {
-        let answer = try await multipart(Self.windowPath(token.windowId ?? "", "/frontage-uploads"), token: token, jpeg: jpeg, fields: [("captureMethod", captureMethod)], name: "frontage")
-        guard let id = (answer as? [String: Any])?["document_id"] as? String else {
+    func frontageUpload(token: AddressToken, jpeg: Data, captureMethod: String) async throws -> (id: String, seen: String?) {
+        let answer = try await multipart(Self.windowPath(token.windowId ?? "", "/frontage-uploads"), token: token, jpeg: jpeg, fields: [("captureMethod", captureMethod)], name: "frontage") as? [String: Any]
+        guard let id = answer?["document_id"] as? String else {
             throw FlowError(code: .unknown, message: "Malformed upload response")
         }
-        return id
+        return (id, DoorPhotoCapture.seen(answer?["vision"]))
     }
 
     /// A JPEG in part `file` after `fields`, as multipart (the request's

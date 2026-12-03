@@ -1270,14 +1270,15 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         #endif
         let client = self.client
         Task { [weak self, weak model] in
-            let result: FlowsClient.UploadDocumentResponse?
+            var result: FlowsClient.UploadDocumentResponse?
+            var failure: Error?
             do {
                 result = try await client.uploadDocument(
                     data: base64, mimeType: "image/jpeg", side: "single",
                     documentType: DoorPhotoCapture.documentType, captureMethod: "camera"
                 )
             } catch {
-                result = nil
+                failure = error
             }
             var readings: [LocationReading] = []
             var burstEndedAt = shutterAt.addingTimeInterval(DoorPhotoCapture.burstWindowS)
@@ -1292,12 +1293,13 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             guard let self, let model, self.doorModel === model else { return }
             model.uploading = false
             guard let result, result.status != "failed" else {
-                model.setStatus(result?.message ?? "That photo did not upload. Please take it again.", good: false)
+                model.setStatus(DoorPhotoCapture.visionRefusal(failure) ?? result?.message ?? "That photo did not upload. Please take it again.", good: false)
                 return
             }
             model.add(DoorPhotoModel.Taken(
                 thumbnail: thumbnail,
-                photo: DoorPhotoCapture.Photo(documentId: result.documentId, capturedAt: shutterAt, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt)
+                photo: DoorPhotoCapture.Photo(documentId: result.documentId, capturedAt: shutterAt, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
+                seen: result.seen
             ))
         }
     }
