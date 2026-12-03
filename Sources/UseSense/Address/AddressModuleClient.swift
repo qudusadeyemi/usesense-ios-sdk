@@ -343,7 +343,8 @@ final class AddressModuleClient: @unchecked Sendable {
             subjectRegion: CheckInCapture.text(subject?["region"]),
             operatorName: CheckInCapture.text(json["operator_name"]),
             placeTimeZone: nil,
-            requested: Self.requestedTask(json["requested"] as? [String: Any])
+            requested: Self.requestedTask(json["requested"] as? [String: Any]),
+            purpose: json["purpose"] as? String
         )
     }
 

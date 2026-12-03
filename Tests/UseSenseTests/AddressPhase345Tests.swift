@@ -334,10 +334,17 @@ final class AddressClaimLinkTests: XCTestCase {
         XCTAssertEqual(model.messageActions.count, 3)
     }
 
-    /// A result or a dispute's update: "This is wrong", on the claim.
-    func test_aResultLinkOffersThisIsWrong() async {
+    /// A dispute's update: "This is wrong", on the claim; any other token's
+    /// result link asks nothing more (the route takes dispute tokens only).
+    func test_aResultLinkOffersThisIsWrong_onlyWithADisputeToken() async {
+        let other = await load(requested: nil, action: "open_result")
+        XCTAssertEqual(other.claimTask, "done")
+        XCTAssertEqual(other.shownMessage, "Nothing more is needed.")
+        XCTAssertTrue(other.messageActions.isEmpty)
         let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
-        store.save(claimToken())
+        var t = claimToken()
+        t.purpose = "dispute"
+        store.save(t)
         let model = AddressProgressModel(module: module(store: store))
         model.prompt = AddressPrompt(notificationId: "n", action: "open_result", windowId: nil, claimId: "clm_1", exchangeCode: nil)
         await model.load()
@@ -398,13 +405,13 @@ final class AddressClaimLinkTests: XCTestCase {
         XCTAssertNil(AddressModuleClient.requestedTask(nil))
     }
 
-    private func load(requested: String) async -> AddressProgressModel {
+    private func load(requested: String?, action: String = "requested_step") async -> AddressProgressModel {
         let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
         var t = claimToken()
         t.requested = requested
         store.save(t)
         let model = AddressProgressModel(module: module(store: store))
-        model.prompt = AddressPrompt(notificationId: "n", action: "requested_step", windowId: nil, claimId: "clm_1", exchangeCode: nil)
+        model.prompt = AddressPrompt(notificationId: "n", action: action, windowId: nil, claimId: "clm_1", exchangeCode: nil)
         await model.load()
         return model
     }
@@ -440,6 +447,7 @@ final class AddressClaimLinkTests: XCTestCase {
         }
         let t = try await client.exchange(code: "c", binding: "install-1234", prompt: AddressPrompt(notificationId: "n", action: "requested_step", windowId: nil, claimId: "clm_1", exchangeCode: "c"))
         XCTAssertEqual(t.requested, "bill")
+        XCTAssertEqual(t.purpose, "evidence_request")
     }
 
     func test_whichFailuresSayWhat() {

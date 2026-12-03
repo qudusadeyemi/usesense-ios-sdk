@@ -50,6 +50,10 @@ struct AddressToken: Codable, Equatable {
     /// SDK does not take: re_enter_address, document, agent_visit), or
     /// `done` when the request is no longer open. Nil: the link's action.
     var requested: String? = nil
+    /// The exchange's `purpose` for a claim's token (`evidence_request`,
+    /// `dispute`, `monitoring`, `operator`). Only a `dispute` token may
+    /// open a dispute on the claim's route.
+    var purpose: String? = nil
 
     /// One entry per window; a claim's token, which has no window, by claim.
     var key: String { windowId.map { "window:\($0)" } ?? "claim:\(claimId ?? token)" }

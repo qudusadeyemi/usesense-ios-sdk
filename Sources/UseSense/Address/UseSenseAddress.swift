@@ -823,6 +823,8 @@ final class AddressProgressModel: ObservableObject {
             // A claim's link: what it asks (Phases 4 and 5).
             if let token, token.claimId != nil {
                 if claimTask == nil { claimTask = "result" }
+                // Only a dispute's token may say "This is wrong" on the claim.
+                if claimTask == "result" && token.purpose != "dispute" { claimTask = "done" }
                 if claimTask == "done" { message = FlowCopyResolver.text(help: "address.requested.done", "Nothing more is needed.") }
                 announce(shownMessage ?? "")
             } else {
