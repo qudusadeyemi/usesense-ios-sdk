@@ -623,6 +623,10 @@ final class ConsentGate {
     static let claim = Purpose(key: "address.claim", textVersion: "ios-address-claim-1", screenId: "ios/address/claim-intro")
     static let checkIn = Purpose(key: "address.check_in", textVersion: "ios-check-in-1", screenId: "ios/address/check-in-intro")
     static let doorCapture = Purpose(key: "address.door_capture", textVersion: "ios-door-capture-2", screenId: "ios/address/door-intro")
+    /// Phases 4 and 5 outside a run: a proof of address photo, and a new
+    /// address (each new claim takes its own `address.claim` grant).
+    static let document = Purpose(key: "address.document", textVersion: "ios-document-1", screenId: "address.document_upload")
+    static let recapture = Purpose(key: "address.claim", textVersion: "ios-address-claim-1", screenId: "address.recapture")
     /// Phase 2 purposes (setup asks them with the server's text versions;
     /// these are what the progress screen withdraws).
     static let backgroundLocation = Purpose(key: "address.background_location", textVersion: "ios-background-location-1", screenId: "ios/address/observation-explain")

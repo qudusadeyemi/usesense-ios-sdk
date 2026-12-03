@@ -60,6 +60,12 @@ public enum FlowCopyResolver {
         return trimmed.isEmpty ? fallback : trimmed
     }
 
+    /// A help slot keyed by a contract copy key (the address module's
+    /// `address.*` keys), else the built-in English.
+    static func text(help key: String, _ fallback: String) -> String {
+        help(key) ?? fallback
+    }
+
     /// Look up a free-form help slot by id, or nil if unset/blank.
     public static func help(_ slot: String) -> String? {
         guard let value = current?.help?[slot] else { return nil }

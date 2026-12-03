@@ -11,7 +11,7 @@ import Foundation
 /// already presenting, so a new surface presented over the old one would
 /// never appear, and the old one would be dismissed onto a blank runner.
 enum FormSurface {
-    enum Kind: Equatable { case form, location, address, door }
+    enum Kind: Equatable { case form, location, address, door, visit }
 
     /// Identifies the step a surface was built for. The field keys are part
     /// of it so two different steps are still told apart when the server
@@ -49,6 +49,9 @@ enum FormSurface {
             return Key(kind: .address, stepId: stepId, fieldKeys: [])
         case .captureDoorPhoto:
             return Key(kind: .door, stepId: stepId, fieldKeys: [])
+        case .captureVisit(let spec):
+            // A rebooking is another screen from the first booking.
+            return Key(kind: .visit, stepId: stepId, fieldKeys: spec.rebooking ? ["rebooking"] : [])
         default:
             return nil
         }

@@ -52,6 +52,9 @@ enum FlowRunnerCapability {
     /// The door scan (Phase 2b): only with UseSenseAR registered on a phone
     /// that can scan.
     static let doorScanV1 = "door_scan_v1"
+    /// The agent visit screens (Phase 3, AV-21). Not `visit_v1`, which is
+    /// the Phase 2 observation capability for visit monitoring.
+    static let agentVisitV1 = "agent_visit_v1"
 
     /// The Info.plist key iOS needs before it will show the when-in-use
     /// location prompt.
@@ -105,6 +108,8 @@ enum FlowRunnerCapability {
         var all = declared(hasLocationPurposeString: host.hasLocationPurposeString)
         #if canImport(UIKit)
         all.append(addressCaptureV1)
+        // The visit screens need no permission: always.
+        all.append(agentVisitV1)
         #if canImport(CoreLocation)
         if host.hasLocationPurposeString && host.hasCameraPurposeString && host.hasFrontCamera {
             all.append(checkInV1)

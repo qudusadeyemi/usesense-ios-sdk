@@ -75,6 +75,8 @@ struct AddressPrompt: Equatable {
     /// The scheme the link arrived on, lowercased. The exchange carries it
     /// (D2: a code is bound to the scheme it was issued under).
     var scheme: String? = nil
+    /// `v=`: the agent visit a NT-VISIT-* link is about.
+    var visitId: String? = nil
 
     /// A link on the host's scheme. Nil for any other scheme (including
     /// any scheme at all when none is configured), another host, or a link
@@ -99,7 +101,7 @@ struct AddressPrompt: Equatable {
         }
         let prompt = AddressPrompt(
             notificationId: value("n"), action: value("a"), windowId: value("w"), claimId: value("c"), exchangeCode: value("code"),
-            scheme: scheme
+            scheme: scheme, visitId: value("v")
         )
         // A link that names nothing is not ours to act on.
         if prompt.notificationId == nil && prompt.windowId == nil && prompt.claimId == nil && prompt.exchangeCode == nil { return nil }
@@ -301,7 +303,12 @@ final class AddressModuleClient: @unchecked Sendable {
         // 410 code_invalid (API-20) and window_ended are not the transport's
         // fault: keep the server's code for the screen.
         if http.statusCode == 410 { throw FlowError(code: .tokenInvalid, message: message, serverCode: code) }
-        throw FlowsClient.translate(status: http.statusCode, code: code, message: message)
+        // 422 invalid_input (recapture): details.errors as [field_key: message].
+        var details: [String: String] = [:]
+        for e in (envelope?["details"] as? [String: Any])?["errors"] as? [[String: Any]] ?? [] {
+            if let k = e["field_key"] as? String, let m = e["message"] as? String { details[k] = m }
+        }
+        throw FlowsClient.translate(status: http.statusCode, code: code, message: message, details: details)
     }
 
     /// The same code always gets the same key, so a retry after a lost
@@ -328,6 +335,7 @@ final class AddressModuleClient: @unchecked Sendable {
             throw FlowError(code: .unknown, message: "Malformed token exchange response")
         }
         let type = json["token_type"] as? String
+        let subject = json["subject_address"] as? [String: Any]
         return AddressToken(
             token: token,
             tokenType: type,
@@ -336,8 +344,29 @@ final class AddressModuleClient: @unchecked Sendable {
             claimId: (json["claim_id"] as? String) ?? prompt.claimId,
             expiresAt: AddressProgress.date(json["expires_at"]),
             firstSeenAt: now,
-            apiBaseURL: baseURL.absoluteString
+            apiBaseURL: baseURL.absoluteString,
+            // Whose address this is, so a claim's screen can say so (R12).
+            subjectArea: CheckInCapture.text(subject?["area"]),
+            subjectRegion: CheckInCapture.text(subject?["region"]),
+            operatorName: CheckInCapture.text(json["operator_name"]),
+            placeTimeZone: nil,
+            requested: Self.requestedTask(json["requested"] as? [String: Any]),
+            purpose: json["purpose"] as? String
         )
+    }
+
+    /// The exchange's `requested: {kind, state}` as the claim screen's task.
+    static func requestedTask(_ r: [String: Any]?) -> String? {
+        guard let kind = r?["kind"] as? String else { return nil }
+        if let state = r?["state"] as? String, state != "open" { return "done" }
+        if r?["visit_id"] is String { return "booked" }
+        switch kind {
+        case "agent_visit": return "visit"
+        case "check_in", "document": return kind
+        case "which_is_right": return "bill"
+        case "re_enter_address": return "reenter"
+        default: return "elsewhere"
+        }
     }
 
     private static func windowPath(_ windowId: String, _ suffix: String) -> String {
@@ -453,23 +482,73 @@ final class AddressModuleClient: @unchecked Sendable {
     /// A frontage photo: multipart, the image in part `file` and the field
     /// `captureMethod` (`camera`). Answers `{document_id}`.
     func frontageUpload(token: AddressToken, jpeg: Data, captureMethod: String) async throws -> String {
-        let b = "usesense-" + UUID().uuidString
-        var body = Data("--\(b)\r\nContent-Disposition: form-data; name=\"captureMethod\"\r\n\r\n\(captureMethod)\r\n--\(b)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"frontage.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8)
-        body.append(jpeg)
-        body.append(Data("\r\n--\(b)--\r\n".utf8))
-        var r = try request("POST", Self.windowPath(token.windowId ?? "", "/frontage-uploads"), token: token.token)
-        r.setValue("multipart/form-data; boundary=\(b)", forHTTPHeaderField: "Content-Type")
-        r.httpBody = body
-        guard let id = (try await send(r) as? [String: Any])?["document_id"] as? String else {
+        let answer = try await multipart(Self.windowPath(token.windowId ?? "", "/frontage-uploads"), token: token, jpeg: jpeg, fields: [("captureMethod", captureMethod)], name: "frontage")
+        guard let id = (answer as? [String: Any])?["document_id"] as? String else {
             throw FlowError(code: .unknown, message: "Malformed upload response")
         }
         return id
+    }
+
+    /// A JPEG in part `file` after `fields`, as multipart (the request's
+    /// body sets Content-Length).
+    private func multipart(_ path: String, token: AddressToken, jpeg: Data, fields: [(String, String)], name: String = "document") async throws -> Any? {
+        let b = "usesense-" + UUID().uuidString
+        var body = Data()
+        for (name, value) in fields { body.append(Data("--\(b)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8)) }
+        body.append(Data("--\(b)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(name).jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8))
+        body.append(jpeg)
+        body.append(Data("\r\n--\(b)--\r\n".utf8))
+        var r = try request("POST", path, token: token.token)
+        r.setValue("multipart/form-data; boundary=\(b)", forHTTPHeaderField: "Content-Type")
+        r.httpBody = body
+        return try await send(r)
+    }
+
+    /// Proof of address outside a run (`POST /v1/address/claims/{id}/documents`):
+    /// the photo, how it was taken, and the `address.document` consent parts
+    /// for the words shown before it. `{document_id, status, ...}` back.
+    func claimDocument(_ token: AddressToken, jpeg: Data, captureMethod: String) async throws -> [String: Any] {
+        let fields = [("captureMethod", captureMethod), ("consent_purpose", "address.document"), ("consent_text_version", AddressConsent.document.textVersion),
+                      ("consent_locale", AddressConsent.locale), ("consent_screen_id", AddressConsent.document.screenId)]
+        return (try await multipart(Self.claimPath(token, "/documents"), token: token, jpeg: jpeg, fields: fields) as? [String: Any]) ?? [:]
+    }
+
+    /// The claim's reference reads for the capture screen (recapture):
+    /// `/profiles/{country}` and `/regions`.
+    func claimGet(_ token: AddressToken, _ suffix: String, query: [URLQueryItem] = []) async throws -> Any {
+        var r = try request("GET", Self.claimPath(token, suffix), token: token.token)
+        if !query.isEmpty, var c = r.url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) }) {
+            c.queryItems = query
+            r.url = c.url
+        }
+        return try await send(r) ?? [:]
     }
 
     /// The door answer (the Phase 1 photo body); the reply is
     /// `{outcome, checks, message_key, rescan_allowed, retries_left}`.
     func doorCapture(token: AddressToken, body: [String: Any]) async throws -> [String: Any] {
         (try await send(try request("POST", Self.windowPath(token.windowId ?? "", "/door-captures"), token: token.token, body: body)) as? [String: Any]) ?? [:]
+    }
+
+    // MARK: A claim outside a window (16.9, API-11)
+
+    /// A write on the token's claim, `/v1/address/claims/{id}{suffix}`:
+    /// `/windows` (the refresh a monitoring prompt starts, MN-5),
+    /// `/check-ins` (an evidence request's or a dispute's check-in),
+    /// `/answers` (NT-MOVE-CHECK, MN-9) and `/disputes` (15.5).
+    func claimPost(_ token: AddressToken, _ suffix: String, _ body: [String: Any], idempotencyKey: String? = nil) async throws -> Any? {
+        try await send(try request("POST", Self.claimPath(token, suffix), token: token.token, body: body, idempotencyKey: idempotencyKey))
+    }
+
+    /// One key per answer: the same answer sent again (a lost response) is
+    /// the same booking; a changed answer is a new one.
+    static func answerKey(_ body: [String: Any]) -> String {
+        "visit-" + exchangeIdempotencyKey("\(body["availability"] ?? "")|\(body["contact_phone"] ?? "")|\(body["directions"] ?? "")").dropFirst(9)
+    }
+
+    private static func claimPath(_ token: AddressToken, _ suffix: String) -> String {
+        let id = (token.claimId ?? "").addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? ""
+        return "/v1/address/claims/\(id)\(suffix)"
     }
 
     func stop(token: AddressToken) async throws {

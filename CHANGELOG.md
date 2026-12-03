@@ -14,6 +14,65 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   16 KB page of its own.
 
 ### Added
+- **Agent visit screens, capture kind `visit` (`visit_v1`, Human at Address
+  Phase 3, AV-21).** One screen on the form: the days the person is usually
+  there (several may be ticked), the time of day, a phone number when the
+  run holds none, optional directions, what to expect (ID, never money, a
+  PIN or a code, the description the agent will use) and what booking
+  shares. Booking records `address.agent_visit` through the run's consents
+  route before the answer; "Another way" sends `visit_choice: other` alone.
+  The rebooking screen (`rebooking: true`) has its own words. The screens
+  are announced as `agent_visit_v1` on every host; `visit_v1` keeps its
+  Phase 2 meaning (visit monitoring, with observation only).
+  The phone number goes only to the server and is never logged.
+- **"This is wrong" (Phase 4, 15.5).** On the run's result screen when an
+  address step resolved review or reject, and from a claim's result link:
+  the five explanations and an optional note (500 characters), sent to
+  `POST /v1/sdk/flow-runs/{id}/address/disputes` or, from a link,
+  `POST /v1/address/claims/{id}/disputes`, with the contract's words for
+  201, `dispute_open` and `dispute_limit_reached`.
+- **A claim's links outside a window (Phases 4 and 5).** The progress screen
+  now acts on a claim's address token: NT-REFRESH opens the refresh window
+  (`POST /v1/address/claims/{id}/windows`) and an evidence request a
+  check-in window (`.../check-ins`), each then run as an ordinary check-in
+  window; NT-MOVE-CHECK asks "Still at ...?" and posts the answer to
+  `.../answers`. The exchange's `requested` routes an evidence or dispute
+  link: `check_in` to the claim's check-ins, `which_is_right` to the three
+  answers on `.../answers`, a request no longer open to "Nothing more is
+  needed."; `agent_visit` books from the link (below). The exchange's
+  `subject_address` and `operator_name` are
+  kept with the token so these screens say whose address it is. A claim's
+  link is shown even while a window's token is held; the window stays the
+  one shown next time.
+- **Re-entering the address (API-11).** `re_enter_address`, and "I've
+  moved" on a claim's token, open the address capture screens with the
+  claim's own `profiles` and `regions` reads, then
+  `POST /v1/address/claims/{id}/recapture` with the `address.claim` consent
+  block for the intro just read. The new claim's token is held; its window,
+  when the Flow asks for one, is shown next. Field errors land on their
+  screens.
+- **Proof of address outside a run.** `document` takes a photo (the camera,
+  or photos without one) and sends it, encoded as the run's document
+  upload, to `POST /v1/address/claims/{id}/documents` as multipart with the
+  `address.document` consent parts. Unreadable or incomplete can be tried
+  again.
+- **Change or cancel an agent visit in a run (AV-21 Booked screen).** While
+  a visit is open (`signals.address.visit`), the waiting and result screens
+  offer "Change or cancel the visit": new days and a band on the visit form
+  (`.../address/visits/{id}/availability`) or cancel (`.../cancel`), with
+  words for `visit_already_booked`. Cancelling may still be charged, so it
+  takes one inline confirmation on the same screen.
+- **Agent visit from a link.** An open `agent_visit` request shows the
+  booking form (days from tomorrow, band, phone if new, directions, what to
+  expect and what booking shares) and sends `POST /v1/address/claims/{id}/visits`
+  with the `address.agent_visit` consent block and one Idempotency-Key per
+  answer. A link with `requested.visit_id` or `v=` opens the booked state
+  from `GET .../visits/current` with "Change or cancel" on the claim's
+  routes (new times only while `can_change`). `visit_not_requested`, no
+  current visit, or a request no longer open: "Nothing more is needed."
+- **Copy keys.** Every new string can be overridden through `FlowCopy.help`
+  with the contract's keys (`address.dispute.*`, `address.visit.*`,
+  `address.move.*`, `address.refresh.title`, `address.evidence.check_in`).
 - **Door scan, optional `UseSenseAR` product and pod (Human at Address
   Phase 2b).** A guided ARKit walk from the street or gate to the door: camera
   pose at 10 Hz with tracking state and feature count, planes, GPS at 1 Hz

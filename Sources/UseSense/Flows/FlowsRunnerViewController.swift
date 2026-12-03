@@ -328,6 +328,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             presentDoorPhoto(spec: spec)
         case .captureObservation(let spec):
             presentObservation(spec: spec)
+        case .captureVisit(let spec):
+            presentVisit(spec: spec)
         case .captureDevice(_, let nonce):
             runDeviceStep(nonce: nonce)
         case .info(let info):
@@ -367,11 +369,33 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         }
         let result = view.settledResult
         let doneTitle = FlowCopyResolver.text(\.buttons?.continue, default: "Done")
-        let host = UIHostingController(rootView: FlowResultView(kind: kind, continueTitle: doneTitle, onContinue: { [weak self] in
+        var screen = FlowResultView(kind: kind, continueTitle: doneTitle, onContinue: { [weak self] in
             guard let self else { return }
             // Tear down the result surface, then the runner, then report.
             self.dismiss(animated: true) { self.finish(.success(result)) }
-        }, branding: brandingHeader))
+        }, branding: brandingHeader)
+        let host = UIHostingController(rootView: screen)
+        // Phase 4: "This is wrong" on an address step's review or reject.
+        if let claimId = view.disputeClaimId {
+            let client = self.client
+            let name = view.branding?.displayName
+            screen.onWrong = { [weak host] in
+                guard let host else { return }
+                AddressModule.presentDispute(over: host, operatorName: name) { body in
+                    var b = body
+                    b["claim_id"] = claimId
+                    return try await client.openDispute(b)
+                }
+            }
+            host.rootView = screen
+        }
+        if let visitId = view.openVisitId {
+            screen.onVisit = { [weak self, weak host] in
+                guard let self, let host else { return }
+                self.presentVisitChange(visitId, over: host)
+            }
+            host.rootView = screen
+        }
         host.modalPresentationStyle = .fullScreen
         present(host, animated: true)
     }
@@ -1047,6 +1071,61 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         #endif
     }
 
+    // MARK: - Agent visit (visit_v1)
+
+    /// One screen (AV-21): when you're usually there, what to expect and
+    /// what booking shares, on the form screen. Booking records the
+    /// `address.agent_visit` grant through the run's consents route before
+    /// the answer; "Another way" sends the choice alone.
+    private func presentVisit(spec: VisitCaptureSpec) {
+        // The visit form is held as `formModel` (one form surface at a time).
+        if let model = formModel {
+            model.errors = fieldErrors
+            model.isBusy = false
+            return
+        }
+        let model = FormModel(fields: spec.fields, serverErrors: fieldErrors)
+        model.title = spec.title
+        model.subtitle = spec.subtitle
+        formModel = model
+        formSurfaceKey = FormSurface.key(for: .captureVisit(spec: spec), stepId: view_?.cursorStepId)
+        let host = FormScreen.host(model, branding: brandingHeader) { [weak self, weak model] in
+            guard let self, let model, !model.isBusy else { return }
+            let read = spec.read(values: model.values, booleans: model.booleans)
+            model.errors = read.errors
+            guard let inputs = read.inputs else { return }
+            model.isBusy = true
+            model.statusLine = nil
+            Task { @MainActor in
+                if inputs["visit_choice"] as? String != "other" {
+                    self.consentGate.start(spec.consent)
+                    guard await self.consentGate.ensure(spec.consent) else {
+                        model.isBusy = false
+                        model.statusLine = Self.consentNotSaved
+                        return
+                    }
+                }
+                await self.advance(inputs: inputs)
+                if self.formModel === model { model.isBusy = false }
+            }
+        }
+        host.modalPresentationStyle = .fullScreen
+        formHost = host
+        present(host, animated: true)
+    }
+
+    /// AV-21 "Change or cancel" on the run's visit routes; the run is read
+    /// again after a change.
+    private func presentVisitChange(_ visitId: String, over presenter: UIViewController) {
+        let client = self.client
+        let sheet = VisitChangeSheet.make(canChange: true, send: { try await client.visitPost(visitId, $0, body: $1) },
+                                          done: { [weak self] _, failure in
+                                              if failure == nil { Task { await self?.load() } }
+                                              return false
+                                          }, dismiss: { [weak presenter] in presenter?.dismiss(animated: true) })
+        presenter.present(FormScreen.host(sheet.model, onContinue: sheet.onContinue), animated: true)
+    }
+
     // MARK: - Door photos (door_photo_v1)
 
     private func presentDoorPhoto(spec: DoorPhotoCaptureSpec) {
@@ -1258,9 +1337,9 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         let model = FormModel(fields: fields, serverErrors: fieldErrors)
         formModel = model
         formSurfaceKey = FormSurface.key(for: .captureForm(fields: fields), stepId: view_?.cursorStepId)
-        let host = UIHostingController(rootView: FormScreen(model: model, brandColor: USColors.primary, branding: brandingHeader) { [weak self] in
+        let host = FormScreen.host(model, branding: brandingHeader) { [weak self] in
             self?.submitForm()
-        })
+        }
         host.modalPresentationStyle = .fullScreen
         formHost = host
         present(host, animated: true)
@@ -1405,6 +1484,19 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 }
             }, for: .touchUpInside)
             stack.addArrangedSubview(s)
+        }
+
+        // AV-21 Booked screen: change or cancel an open agent visit.
+        if let visitId = view_?.openVisitId {
+            let change = UIButton(type: .system)
+            change.setTitle(FlowCopyResolver.text(help: "address.visit.change", "Change or cancel the visit"), for: .normal)
+            change.titleLabel?.font = .preferredFont(forTextStyle: .body)
+            change.titleLabel?.adjustsFontForContentSizeCategory = true
+            change.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                self.presentVisitChange(visitId, over: Self.topPresenter(from: self))
+            }, for: .touchUpInside)
+            stack.addArrangedSubview(change)
         }
 
         contentContainer.addSubview(stack)
@@ -1778,7 +1870,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// rejected outright (`payload_too_large`), which the subject experiences as
     /// an unexplained failure after they have already done the work. Downscale
     /// first, then step quality down until it fits.
-    private static func encodeDocumentForUpload(_ image: UIImage) -> String? {
+    static func encodeDocumentForUpload(_ image: UIImage) -> String? {
         let scaled = downscale(image, maxEdge: documentMaxEdge)
         for quality in [CGFloat(0.85), 0.7, 0.55, 0.4] {
             guard let data = scaled.jpegData(compressionQuality: quality) else { continue }

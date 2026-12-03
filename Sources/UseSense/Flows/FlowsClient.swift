@@ -269,6 +269,19 @@ public final class FlowsClient: @unchecked Sendable {
 
     /// Records a consent grant made on our own explanation screen (PR-1,
     /// PR-3). The route answers 204.
+    /// "This is wrong" on the result screen (Phase 4 contract): `{claim_id,
+    /// explanation, statement?}`; the claim must be one the run wrote.
+    func openDispute(_ body: [String: Any]) async throws -> Any? {
+        try await sendAllowingEmpty(try makeRequest(method: "POST", suffix: "/address/disputes", body: body))
+    }
+
+    /// AV-21 "Change or cancel": `POST .../address/visits/{visitId}/availability`
+    /// (`{availability: {days, band}}`) or `.../cancel`; the visit must be the run's.
+    func visitPost(_ visitId: String, _ suffix: String, body: [String: Any]) async throws -> Any? {
+        let id = visitId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? visitId
+        return try await sendAllowingEmpty(try makeRequest(method: "POST", suffix: "/address/visits/\(id)/\(suffix)", body: body))
+    }
+
     @_spi(UseSenseAR) public func recordAddressConsent(_ purpose: AddressConsent.Purpose) async throws {
         let request = try makeRequest(method: "POST", suffix: "/address/consents", body: AddressConsent.body(purpose))
         _ = try await sendAllowingEmpty(request)

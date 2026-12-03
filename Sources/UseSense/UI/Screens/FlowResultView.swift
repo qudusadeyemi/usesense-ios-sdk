@@ -13,6 +13,11 @@ public struct FlowResultView: View {
     private let continueTitle: String?
     private let onContinue: (() -> Void)?
     private let branding: USBrandingHeader?
+    /// Phase 4: "This is wrong" under Continue, when an address step
+    /// resolved review or reject.
+    var onWrong: (() -> Void)? = nil
+    /// AV-21: "Change or cancel the visit" while an agent visit is open.
+    var onVisit: (() -> Void)? = nil
 
     public init(
         kind: Kind,
@@ -45,8 +50,16 @@ public struct FlowResultView: View {
             }
             .frame(maxWidth: .infinity)
         } footer: {
-            if let continueTitle, let onContinue {
-                USButton(continueTitle, variant: .primary, size: .large, action: onContinue)
+            VStack(spacing: 8) {
+                if let continueTitle, let onContinue {
+                    USButton(continueTitle, variant: .primary, size: .large, action: onContinue)
+                }
+                if let onVisit {
+                    USButton(FlowCopyResolver.text(help: "address.visit.change", "Change or cancel the visit"), variant: .ghost, action: onVisit)
+                }
+                if let onWrong {
+                    USButton(FlowCopyResolver.text(help: "address.dispute.action", "This is wrong"), variant: .ghost, action: onWrong)
+                }
             }
         }
     }
