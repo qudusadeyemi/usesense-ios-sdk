@@ -1,5 +1,6 @@
 import XCTest
-@_spi(UseSenseAR) import UseSenseSDK
+import UseSenseSDK
+@_spi(UseSenseAR) import UseSenseAddress
 @testable import UseSenseAR
 
 /// A core that records the order of calls.

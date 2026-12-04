@@ -1,5 +1,5 @@
 import XCTest
-@testable import UseSenseSDK
+@_spi(UseSenseAddress) @testable import UseSenseSDK
 
 /// The fail-safe contract: every async wait is bounded, a capture always ends
 /// in a terminal state with a stable code, and an omission in an optional

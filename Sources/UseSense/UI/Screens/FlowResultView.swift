@@ -15,9 +15,9 @@ public struct FlowResultView: View {
     private let branding: USBrandingHeader?
     /// Phase 4: "This is wrong" under Continue, when an address step
     /// resolved review or reject.
-    var onWrong: (() -> Void)? = nil
+    @_spi(UseSenseAddress) public var onWrong: (() -> Void)? = nil
     /// AV-21: "Change or cancel the visit" while an agent visit is open.
-    var onVisit: (() -> Void)? = nil
+    @_spi(UseSenseAddress) public var onVisit: (() -> Void)? = nil
 
     public init(
         kind: Kind,

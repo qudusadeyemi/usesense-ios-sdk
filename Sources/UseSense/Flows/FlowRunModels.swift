@@ -58,7 +58,7 @@ public struct FormField: Sendable, Equatable {
         public let label: String
     }
 
-    static func decode(_ any: Any) -> FormField {
+    @_spi(UseSenseAddress) public static func decode(_ any: Any) -> FormField {
         if let s = any as? String {
             return FormField(key: s, type: .text, label: nil, hint: nil, placeholder: nil,
                              required: true, initial: nil, validators: nil, options: nil, allowedCountries: nil)
@@ -175,68 +175,6 @@ public struct IdTypeSpec: Sendable, Equatable {
     }
 }
 
-/// Everything a location capture step asks for.
-///
-/// Every field is optional and decoding never throws: a client that meets an
-/// unknown field must ignore it and render sensible defaults, because the
-/// alternative on a frozen contract is a crash mid-verification.
-public struct LocationCaptureSpec: Sendable, Equatable {
-    public let toolId: String?
-    /// Which rung the step asks for. A ceiling the server holds; the client
-    /// reports only what it performed and never echoes this.
-    public let rung: CaptureRung?
-    /// Advisory, never a gate. We take the best fix inside the wait budget and
-    /// report the accuracy actually achieved. Treating it as a requirement
-    /// would hang in exactly the markets this exists for, where positioning
-    /// error from wireless and cell sources runs 20 to 50 m.
-    public let accuracyTargetM: Double?
-    public let maxWaitMs: Int
-    /// The step needs a photo of the building front. The surface asks for it
-    /// once and still lets the person continue without it.
-    public let requireFrontagePhoto: Bool
-    /// Decoded and not acted on: this SDK does not attest a position yet, so
-    /// every fix goes up with `attested: false` whatever this says.
-    public let requireAttestation: Bool
-    /// Descriptors collected alongside the position. Same shape as a form
-    /// capture's fields.
-    public let descriptorFields: [FormField]
-
-    public init(
-        toolId: String? = nil,
-        rung: CaptureRung? = nil,
-        accuracyTargetM: Double? = nil,
-        maxWaitMs: Int = 20_000,
-        requireFrontagePhoto: Bool = false,
-        requireAttestation: Bool = false,
-        descriptorFields: [FormField] = []
-    ) {
-        self.toolId = toolId
-        self.rung = rung
-        self.accuracyTargetM = accuracyTargetM
-        self.maxWaitMs = maxWaitMs
-        self.requireFrontagePhoto = requireFrontagePhoto
-        self.requireAttestation = requireAttestation
-        self.descriptorFields = descriptorFields
-    }
-
-    static func decode(_ raw: [String: Any]) -> LocationCaptureSpec {
-        let rungRaw = raw["locationRung"] as? String
-        let fields = (raw["descriptorFields"] as? [Any] ?? []).map(FormField.decode)
-        return LocationCaptureSpec(
-            toolId: raw["toolId"] as? String,
-            // An unrecognised rung is ignored rather than fatal. The server
-            // takes the weaker of its own ceiling and whatever we report, so
-            // falling back to nil here costs nothing and cannot overstate.
-            rung: rungRaw.flatMap(CaptureRung.init(rawValue:)),
-            accuracyTargetM: (raw["locationAccuracyTargetM"] as? NSNumber)?.doubleValue,
-            maxWaitMs: (raw["locationMaxWaitMs"] as? NSNumber)?.intValue ?? 20_000,
-            requireFrontagePhoto: (raw["requireFrontagePhoto"] as? Bool) ?? false,
-            requireAttestation: (raw["requireAttestation"] as? Bool) ?? false,
-            descriptorFields: fields
-        )
-    }
-}
-
 /// The action the server parked at. The runner reads it and renders the
 /// matching native surface. A kind this SDK version does not know decodes as
 /// `.unsupported` (the rest of the view still decodes) and the runner shows a
@@ -246,26 +184,12 @@ public enum PendingAction: Sendable, Equatable {
     case captureFace(toolId: String?)
     case captureDocument(category: String, documentTypes: [String], issuingCountries: [String], camera: String?, captureMethods: [String])
     case captureForm(fields: [FormField])
-    /// Location capture (frozen contract: location-capture-contract.md in
-    /// usesense-watchtower). The server sends it only to a client that
-    /// declared `location_v1`.
-    case captureLocation(spec: LocationCaptureSpec)
     case captureIdNumber(idTypes: [IdTypeSpec])
-    /// Address capture (HaA spec 7.1): typed entry with region pickers. Sent
-    /// only to a client that declared `address_capture_v1`.
-    case captureAddress(spec: AddressCaptureSpec)
-    /// A check-in (HaA spec 8.9): a location burst and a selfie. Sent only to
-    /// a client that declared `check_in_v1`.
-    case captureCheckIn(spec: CheckInCaptureSpec)
-    /// Door capture by frontage photos (HaA spec 9.6). Sent only to a client
-    /// that declared `door_photo_v1`.
-    case captureDoorPhoto(spec: DoorPhotoCaptureSpec)
-    /// Background observation setup (HaA Phase 2 contract section 1). Sent
-    /// only to a client that declared `residency_observation_v1`.
-    case captureObservation(spec: ObservationActionSpec)
-    /// The agent visit screens (HaA spec 12.2, AV-21). Sent only to a
-    /// client that declared `visit_v1`.
-    case captureVisit(spec: VisitCaptureSpec)
+    /// A step an optional module renders (`FlowStepExtension`): `kind` is
+    /// `capture:<variant>` or a top-level kind, `action` the raw action as
+    /// JSON. Decoded only when a registered extension claims the kind;
+    /// otherwise the action is `.unsupported`, as for any unknown kind.
+    case extended(kind: String, action: Data)
     /// Device Trust with no camera: post the device's signals with `nonce`.
     case captureDevice(toolId: String?, nonce: String?)
     case info(InfoAction)
@@ -319,29 +243,15 @@ public enum PendingAction: Sendable, Equatable {
             case "form":
                 let rawFields = raw["fields"] as? [Any] ?? []
                 return .captureForm(fields: rawFields.map(FormField.decode))
-            case "location":
-                return .captureLocation(spec: LocationCaptureSpec.decode(raw))
             case "id_number":
                 let rawTypes = raw["idTypes"] as? [[String: Any]] ?? []
                 return .captureIdNumber(idTypes: rawTypes.compactMap(IdTypeSpec.decode))
             case "device":
                 return .captureDevice(toolId: raw["toolId"] as? String, nonce: raw["nonce"] as? String)
-            case "address":
-                return .captureAddress(spec: AddressCaptureSpec.decode(raw))
-            case "check_in":
-                return .captureCheckIn(spec: CheckInCaptureSpec.decode(raw))
-            case "door":
-                return .captureDoorPhoto(spec: DoorPhotoCaptureSpec.decode(raw))
-            case "observation":
-                return .captureObservation(spec: ObservationActionSpec.decode(raw))
-            case "visit":
-                return .captureVisit(spec: VisitCaptureSpec.decode(raw))
             default:
+                if let extended = extended("capture:\(capture)", raw) { return extended }
                 throw FlowError(code: .unsupportedAction, message: "Unknown capture variant: \(capture)")
             }
-        case "observation":
-            // The contract's shape: `{kind: "observation", step_id, window_id, observationConfig}`.
-            return .captureObservation(spec: ObservationActionSpec.decode(raw))
         case "info":
             return .info(try InfoAction.decode(raw))
         case "redirect_to_consent":
@@ -352,8 +262,16 @@ public enum PendingAction: Sendable, Equatable {
         case "await_review":
             return .awaitReview(stepId: raw["stepId"] as? String, instructions: raw["instructions"] as? String)
         default:
+            if let extended = extended(kind, raw) { return extended }
             throw FlowError(code: .unsupportedAction, message: "Unknown pendingAction.kind: \(kind)")
         }
+    }
+
+    /// `.extended` when a registered `FlowStepExtension` renders `kind`.
+    private static func extended(_ kind: String, _ raw: [String: Any]) -> PendingAction? {
+        guard FlowStepExtensions.renders(kind),
+              let data = try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys]) else { return nil }
+        return .extended(kind: kind, action: data)
     }
 }
 
@@ -404,19 +322,9 @@ public struct FlowRunView {
     public let environment: String
     public let pendingAction: PendingAction?
     public let branding: Branding?
-    /// A check-in's result, at the top level of the advance response
-    /// (`check_in: {result, unit_date?, message_key}`).
-    var checkIn: CheckInResult? = nil
-    /// Phase 2b: a door scan's answer, `door` at the top level.
-    public internal(set) var door: [String: Any]? = nil
-    /// Phase 4: the claim an address step resolved `review` or `reject` on
-    /// (`stepRuns[].signals.address.claim_id`), which the result screen's
-    /// "This is wrong" disputes.
-    var disputeClaimId: String? = nil
-    /// AV-21 Booked screen: an agent visit still open in this run
-    /// (`stepRuns[].signals.address.visit.id`), which the person may change
-    /// or cancel.
-    var openVisitId: String? = nil
+    /// The whole response, for an optional module's own top-level fields
+    /// (`FlowStepExtension`).
+    @_spi(UseSenseAddress) public internal(set) var json: [String: Any] = [:]
 
     /// The dashboard branding layer for the run. Every field is optional: a
     /// value the operator never configured is nil, never a built-in default
@@ -462,17 +370,7 @@ public struct FlowRunView {
             )
         }
         var view = FlowRunView(id: id, state: state, outcome: outcome, cursorStepId: cursor, environment: environment, pendingAction: action, branding: branding)
-        view.checkIn = CheckInResult.decode(root["check_in"])
-        view.door = root["door"] as? [String: Any]
-        view.disputeClaimId = (root["stepRuns"] as? [[String: Any]])?.lazy.compactMap { step -> String? in
-            guard let verdict = step["verdict"] as? String, verdict == "review" || verdict == "reject" else { return nil }
-            return CheckInCapture.text(((step["signals"] as? [String: Any])?["address"] as? [String: Any])?["claim_id"])
-        }.first
-        view.openVisitId = (root["stepRuns"] as? [[String: Any]])?.lazy.compactMap { step -> String? in
-            let visit = ((step["signals"] as? [String: Any])?["address"] as? [String: Any])?["visit"] as? [String: Any]
-            guard ["awaiting_authorisation", "requested", "accepted", "in_progress"].contains(visit?["status"] as? String ?? "") else { return nil }
-            return CheckInCapture.text(visit?["id"])
-        }.first
+        view.json = root
         return view
     }
 }
@@ -526,8 +424,16 @@ public struct FlowRunResult: Sendable, Equatable {
     /// True when the run handed back after background observation setup
     /// (HaA SDK-39): state `pending`, the server's outcome
     /// `awaiting_observation`. The check goes on over the next few nights;
-    /// `UseSenseAddress.status()` and `open(from:)` show its progress.
+    /// `AddressCheck.status()` and `open(from:)` (UseSenseAddress) show its
+    /// progress.
     public var awaitingObservation: Bool = false
+
+    @_spi(UseSenseAddress) public init(flowRunId: String, state: FlowRunState, outcome: FlowOutcome?, awaitingObservation: Bool = false) {
+        self.flowRunId = flowRunId
+        self.state = state
+        self.outcome = outcome
+        self.awaitingObservation = awaitingObservation
+    }
 }
 
 /// Options for `UseSenseFlows.run(...)`. flowRunId + sdkToken come from the

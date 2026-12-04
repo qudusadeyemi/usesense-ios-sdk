@@ -12,6 +12,14 @@ let package = Package(
             name: "UseSenseSDK",
             targets: ["UseSenseSDK"]
         ),
+        // Optional Human at Address: address capture, check-ins, door
+        // photos, visits and background observation. Links CoreLocation,
+        // MapKit, BackgroundTasks and UserNotifications; call
+        // AddressCheck.register() (or AddressCheck.configure) at launch.
+        .library(
+            name: "UseSenseAddress",
+            targets: ["UseSenseAddress"]
+        ),
         // Optional door scan (Human at Address Phase 2b). The only product
         // that links ARKit; call UseSenseAR.register() at launch.
         .library(
@@ -30,8 +38,16 @@ let package = Package(
             ]
         ),
         .target(
-            name: "UseSenseAR",
+            name: "UseSenseAddress",
             dependencies: ["UseSenseSDK"],
+            path: "Sources/UseSenseAddress",
+            resources: [
+                .process("Resources"),
+            ]
+        ),
+        .target(
+            name: "UseSenseAR",
+            dependencies: ["UseSenseAddress", "UseSenseSDK"],
             path: "Sources/UseSenseAR",
             resources: [
                 .process("Resources"),
@@ -41,8 +57,13 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "UseSenseAddressTests",
+            dependencies: ["UseSenseAddress", "UseSenseSDK"],
+            path: "Tests/UseSenseAddressTests"
+        ),
+        .testTarget(
             name: "UseSenseARTests",
-            dependencies: ["UseSenseAR", "UseSenseSDK"],
+            dependencies: ["UseSenseAR", "UseSenseAddress", "UseSenseSDK"],
             path: "Tests/UseSenseARTests"
         ),
         .testTarget(

@@ -1,5 +1,5 @@
 import XCTest
-@testable import UseSenseSDK
+@_spi(UseSenseAddress) @testable import UseSenseSDK
 
 /// Tests the SDK-Runner HTTP client. Two things are load-bearing:
 ///
@@ -176,10 +176,10 @@ final class FlowsDeviceTrustTests: XCTestCase {
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
             return (data, response)
         }
-        // Pinned: the default also depends on the host app's Info.plist (see
-        // FlowRunnerCapabilityTests), and the simulator's test host has a
-        // location purpose string.
-        client.capabilities = FlowRunnerCapability.declared(hasLocationPurposeString: false)
+        // Pinned: the default also depends on which extensions are
+        // registered (the address module adds its own; see
+        // FlowStepExtensionTests).
+        client.capabilities = ["device_signals_v1"]
         return client
     }
 
@@ -331,68 +331,5 @@ final class FlowsDeviceBindingTests: XCTestCase {
         let without = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: Any]
         XCTAssertNil(without?["device_binding"])
         XCTAssertEqual(without?["toolId"] as? String, "face_liveness_enrollment")
-    }
-}
-
-/// `location_v1`: declared only by an install that can take a position, and
-/// sent the same two ways `device_signals_v1` is.
-final class FlowRunnerCapabilityTests: XCTestCase {
-    private let baseURL = URL(string: "https://api.usesense.ai")!
-
-    func test_declaresLocation_whenTheHostHasThePurposeString() {
-        XCTAssertEqual(
-            FlowRunnerCapability.declared(hasLocationPurposeString: true),
-            ["device_signals_v1", "location_v1"]
-        )
-    }
-
-    func test_doesNotDeclareLocation_withoutThePurposeString() {
-        // iOS never shows the prompt without the key, so the server must not
-        // send this install a location capture.
-        XCTAssertEqual(FlowRunnerCapability.declared(hasLocationPurposeString: false), ["device_signals_v1"])
-    }
-
-    func test_purposeStringCheck_readsTheBundle() {
-        // The test bundle itself has no location purpose string.
-        XCTAssertFalse(FlowRunnerCapability.hasLocationPurposeString(in: Bundle(for: FlowRunnerCapabilityTests.self)))
-        XCTAssertEqual(FlowRunnerCapability.locationPurposeStringKey, "NSLocationWhenInUseUsageDescription")
-    }
-
-    func test_aNewClientDeclaresWhatItsHostAppSupports() {
-        let client = FlowsClient(flowRunId: "fr_1", sdkToken: "t", apiBaseURL: baseURL) { _ in throw URLError(.cancelled) }
-        XCTAssertEqual(client.capabilities, FlowRunnerCapability.current)
-        XCTAssertEqual(
-            client.capabilities.contains("location_v1"),
-            FlowRunnerCapability.hasLocationPurposeString(in: .main)
-        )
-        XCTAssertTrue(client.capabilities.contains("device_signals_v1"))
-    }
-
-    func test_capabilitiesGoOutInCapsAndInClientCapabilities() async throws {
-        let captured = LockedBox<URLRequest>()
-        let payload: [String: Any] = [
-            "flowRun": [
-                "id": "fr_1", "state": "in_progress", "outcome": NSNull(), "cursorStepId": "address",
-                "environment": "production", "pendingAction": NSNull(),
-            ],
-            "definitionSteps": [], "stepRuns": [], "branding": NSNull(),
-        ]
-        let client = FlowsClient(flowRunId: "fr_1", sdkToken: "t", apiBaseURL: baseURL) { request in
-            captured.set(request)
-            let data = try JSONSerialization.data(withJSONObject: payload)
-            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        }
-        client.capabilities = FlowRunnerCapability.declared(hasLocationPurposeString: true)
-
-        _ = try await client.get()
-        let items = URLComponents(url: captured.value!.url!, resolvingAgainstBaseURL: false)?.queryItems
-        XCTAssertEqual(items?.first(where: { $0.name == "caps" })?.value, "device_signals_v1,location_v1")
-
-        _ = try await client.advance(inputs: ["latitude": 6.4281])
-        let parsed = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: Any]
-        XCTAssertEqual(
-            (parsed?["client"] as? [String: Any])?["capabilities"] as? [String],
-            ["device_signals_v1", "location_v1"]
-        )
     }
 }

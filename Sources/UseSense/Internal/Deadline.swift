@@ -8,10 +8,10 @@ import Foundation
 /// App Attest call, a URLSession transfer that is mid-retry -- held the caller
 /// for as long as it liked. Here the caller is resumed by whichever finishes
 /// first and the slow operation is cancelled and left to wind down on its own.
-enum Deadline {
+@_spi(UseSenseAddress) public enum Deadline {
     /// Returns the operation's value, or nil if it did not finish within
     /// `seconds` (or the calling task was cancelled first).
-    static func run<T>(
+    public static func run<T>(
         seconds: TimeInterval,
         _ operation: @escaping @Sendable () async -> T
     ) async -> T? {

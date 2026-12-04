@@ -3,7 +3,6 @@ import UIKit
 import SwiftUI
 import SafariServices
 import VisionKit
-import AVFoundation
 
 /// Drives a Flow Run end to end. One state machine; one of four surfaces
 /// rendered per parked action (face / document / form / consent). Mirrors the
@@ -16,11 +15,11 @@ import AVFoundation
 /// session-injection seam is the focused follow-up; today the runner
 /// surfaces FlowError.unsupportedAction for face steps with a clear hint.
 final class FlowsRunnerViewController: UIViewController, UIImagePickerControllerDelegate, UINavigationControllerDelegate, VNDocumentCameraViewControllerDelegate {
-    private let client: FlowsClient
-    private let options: RunFlowOptions
+    fileprivate let client: FlowsClient
+    fileprivate let options: RunFlowOptions
     private let completion: (Result<FlowRunResult, FlowError>) -> Void
 
-    private var view_: FlowRunView?
+    fileprivate var view_: FlowRunView?
     /// Branded loader (FlowLoadingView) hosted over the runner: between steps and
     /// during document upload. Typed so its message can be updated in place.
     private var loadingHost: UIHostingController<FlowLoadingView>?
@@ -28,41 +27,15 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     private var safari: SFSafariViewController?
     /// Per-field server validation errors from the last advance(). Keyed on
     /// FormField.key. Cleared on the next successful advance.
-    private var fieldErrors: [String: String] = [:]
+    fileprivate var fieldErrors: [String: String] = [:]
     /// Tracks whether we have opened the info action's external URL so the
     /// primary CTA changes copy and the next tap advances.
     private var infoOpenURLPresented = false
     /// The branded form surface, while a captureForm step is on screen. Reused
     /// across server invalid_input re-renders so the subject's input is preserved.
     private var formModel: FormModel?
-    /// Location capture state. Held on the controller rather than in the form
-    /// model so the position and the descriptors stay separable: they are
-    /// different evidence classes and the scorer weighs them apart.
-    private var locationSpec: LocationCaptureSpec?
-    private var locationFix: LocationFix?
-    /// The step's frontage photo upload. One per location step, cancelled when
-    /// the step ends, so a late upload cannot write onto the next step.
-    private var frontageUpload: FrontagePhotoUpload?
-    /// Delegate of the frontage picker while it is up (the picker holds its
-    /// delegate weakly). Separate from the document picker's delegate.
-    private var frontagePicker: FrontagePickerCoordinator?
-    /// Continue has already asked once for a required frontage photo.
-    private var frontageAsked = false
     /// Which step the form surface on screen was built for. See `FormSurface`.
-    private var formSurfaceKey: FormSurface.Key?
-    #if canImport(CoreLocation)
-    private var locationFixer: LocationFixer?
-    /// The check-in's burst, running while the face capture is up.
-    private var checkInCollector: LocationBurstCollector?
-    /// The door camera's burst, one per camera session.
-    private var doorCollector: LocationBurstCollector?
-    #endif
-    /// The address capture surface's answers, while it is on screen.
-    private var addressModel: AddressCaptureModel?
-    /// The door photo surface's photos, while it is on screen.
-    private var doorModel: DoorPhotoModel?
-    /// Delegate of the door camera while it is up.
-    private var doorPicker: DoorPickerCoordinator?
+    fileprivate var formSurfaceKey: FormSurface.Key?
     private weak var formHost: UIViewController?
     /// Guards re-presenting the id_number surface on a re-render.
     private var idNumberPresented = false
@@ -179,7 +152,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         }
     }
 
-    private func load() async {
+    fileprivate func load() async {
         showSpinner()
         do {
             let next = try await client.get()
@@ -196,9 +169,9 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
 
     /// `beforeRender`, when given, sees the new run view first and calls
     /// `proceed` to render it (the check-in shows its result in between).
-    private func advance(
+    fileprivate func advance(
         inputs: [String: Any],
-        refusable: AddressConsent.Purpose? = nil,
+        intercept: ((FlowError) async -> Bool)? = nil,
         beforeRender: ((FlowRunView, @escaping () -> Void) -> Void)? = nil
     ) async {
         USTrace.log("flows advance inputs=\(inputs.keys.sorted())")
@@ -214,13 +187,11 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             } else {
                 render()
             }
-        } catch let e as FlowError where refusable != nil && CheckInRefusal.notice(for: e) != nil {
-            // A check-in or door try the server refused (consent_required,
-            // session_invalid, session_used, window_ended): nothing was
-            // recorded. Read the run again and stay on the step with a notice;
-            // a check-in takes a new face session.
-            if e.serverCode == CheckInRefusal.consentRequired, let purpose = refusable { consentGate.forget(purpose) }
-            await recoverFromRefusal(notice: CheckInRefusal.notice(for: e) ?? "")
+        } catch let e as FlowError where intercept != nil {
+            // An extension's step sees the error first (a check-in the server
+            // refused stays on the step with a notice).
+            if await intercept?(e) == true { return }
+            failAdvance(e)
         } catch let e as FlowError where e.code == .invalidInput {
             // Inline per-field errors; do not terminate the run.
             fieldErrors = e.details
@@ -232,23 +203,18 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         }
     }
 
-    /// The notice for the check-in step after a refused try, shown once.
-    private var refusalNotice: String?
-
-    private func recoverFromRefusal(notice: String) async {
-        refusalNotice = notice
-        fieldErrors = ["refusal": notice]
-        UIAccessibility.post(notification: .announcement, argument: notice)
-        if let next = try? await client.get() { view_ = next }
-        hideSpinner()
-        if presentedViewController != nil, doorModel == nil {
-            dismiss(animated: false) { [weak self] in self?.render() }
-        } else {
+    /// An advance's error, when no extension took it.
+    private func failAdvance(_ e: FlowError) {
+        if e.code == .invalidInput {
+            // Inline per-field errors; do not terminate the run.
+            fieldErrors = e.details
             render()
+        } else {
+            presentTerminalError(e)
         }
     }
 
-    private func cancelRun() async {
+    fileprivate func cancelRun() async {
         do {
             let next = try await client.cancel()
             view_ = next
@@ -262,7 +228,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
 
     // MARK: - Render
 
-    private func render() {
+    fileprivate func render() {
         USTrace.log("flows render: state=\(String(describing: view_?.state)) pendingAction=\(String(describing: view_?.pendingAction))")
         guard let view = view_ else { return }
         if terminalErrorPresented { return }
@@ -277,7 +243,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             return
         default: break
         }
-        // A form or location surface that is up belongs to one step. If the
+        // A form or extension surface that is up belongs to one step. If the
         // run is no longer on that step, take the surface down before anything
         // else is presented, then render again.
         let nextKey = view.isSettled ? nil : FormSurface.key(for: view.pendingAction, stepId: view.cursorStepId)
@@ -316,20 +282,14 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             )
         case .captureForm(let fields):
             presentForm(fields: fields)
-        case .captureLocation(let spec):
-            presentLocation(spec: spec)
         case .captureIdNumber(let idTypes):
             presentIdNumber(idTypes: idTypes)
-        case .captureAddress(let spec):
-            presentAddress(spec: spec)
-        case .captureCheckIn(let spec):
-            presentCheckIn(spec: spec)
-        case .captureDoorPhoto(let spec):
-            presentDoorPhoto(spec: spec)
-        case .captureObservation(let spec):
-            presentObservation(spec: spec)
-        case .captureVisit(let spec):
-            presentVisit(spec: spec)
+        case .extended(let kind, let data):
+            if let handler = stepHandler(for: kind) {
+                handler.present(kind: kind, action: data)
+            } else {
+                presentUnsupported(kind: kind)
+            }
         case .captureDevice(_, let nonce):
             runDeviceStep(nonce: nonce)
         case .info(let info):
@@ -348,7 +308,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// A pending action this SDK version cannot render. Show the error screen
     /// with Try again (a re-read of the run) instead of nothing. The failure
     /// reaches the host once, as `unsupported_action`, when the person closes.
-    private func presentUnsupported(kind: String) {
+    fileprivate func presentUnsupported(kind: String) {
         if reportedUnsupportedKinds.insert(kind).inserted {
             USTrace.log("flows unsupported pendingAction.kind=\(kind)")
         }
@@ -375,37 +335,23 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             self.dismiss(animated: true) { self.finish(.success(result)) }
         }, branding: brandingHeader)
         let host = UIHostingController(rootView: screen)
-        // Phase 4: "This is wrong" on an address step's review or reject.
-        if let claimId = view.disputeClaimId {
-            let client = self.client
-            let name = view.branding?.displayName
-            screen.onWrong = { [weak host] in
-                guard let host else { return }
-                AddressModule.presentDispute(over: host, operatorName: name) { body in
-                    var b = body
-                    b["claim_id"] = claimId
-                    return try await client.openDispute(b)
-                }
+        // An extension's own actions (the address module's "This is wrong"
+        // and "Change or cancel the visit").
+        for handler in FlowStepExtensions.all.map(stepHandler(for:)) {
+            if handler.configureResult(&screen, view: view, presenter: { [weak host] in host }) {
+                host.rootView = screen
             }
-            host.rootView = screen
-        }
-        if let visitId = view.openVisitId {
-            screen.onVisit = { [weak self, weak host] in
-                guard let self, let host else { return }
-                self.presentVisitChange(visitId, over: host)
-            }
-            host.rootView = screen
         }
         host.modalPresentationStyle = .fullScreen
         present(host, animated: true)
     }
 
-    private func finish(_ result: Result<FlowRunResult, FlowError>) {
+    fileprivate func finish(_ result: Result<FlowRunResult, FlowError>) {
         // Guard against double-callback if a network error and a terminal
         // state both fire — the first wins, subsequent calls are no-ops.
         if didFinish { return }
         didFinish = true
-        endLocationCapture()
+        tearDownStepHandlers()
         let cb = completion
         // Clear the per-run appearance + copy so a subsequent run (or any other
         // SDK surface) starts from the built-in tokens / copy rather than this
@@ -422,7 +368,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// appearance: the logo URL (appearance.logo.url, else server branding) and
     /// placement (`none` suppresses the header). Returns nil when there is no
     /// branding to show or placement is `none`.
-    private var brandingHeader: USBrandingHeader? {
+    fileprivate var brandingHeader: USBrandingHeader? {
         let placement = FlowAppearanceResolver.logoPlacement
         if placement == AppearanceLogo.Placement.none { return nil }
         let logoURL = FlowAppearanceResolver.logoURL ?? view_?.branding?.logoURL
@@ -511,7 +457,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// parked step) when it can help, and "Close", which reports the failure to
     /// the host. It replaces the old behaviour of closing the runner at once,
     /// which to the subject looked like the SDK ejecting them.
-    private func presentTerminalError(_ error: FlowError) {
+    fileprivate func presentTerminalError(_ error: FlowError) {
         guard !terminalErrorPresented else { return }
         terminalErrorPresented = true
         stopPolling()
@@ -534,11 +480,9 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         // Whatever surface is up (primer, form, id entry) goes first: UIKit
         // drops a present issued over a controller that is presenting.
         formModel = nil
-        addressModel = nil
-        doorModel = nil
         formHost = nil
         formSurfaceKey = nil
-        endLocationCapture()
+        tearDownStepHandlers()
         idNumberPresented = false
         if presentedViewController != nil {
             dismiss(animated: false) { [weak self] in self?.present(host, animated: true) }
@@ -581,180 +525,36 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         present(host, animated: true)
     }
 
-    // MARK: - Location surface (the here-now burst)
+    // MARK: - Extension steps
 
-    /// Presents the descriptor form and acquires a position alongside it.
-    ///
-    /// The two run concurrently on purpose. Making the subject watch a spinner
-    /// while CoreLocation settles wastes the time they could spend typing, and
-    /// the position is not required to continue: this surface never terminates
-    /// the step in failure. A denied permission, Location Services switched
-    /// off, a prompt that is never answered, or a fix that never arrives all
-    /// still submit the descriptors and advance, at a lower rung, because a
-    /// low-confidence record that can be upgraded is worth more than an
-    /// abandoned onboarding.
-    private func presentLocation(spec: LocationCaptureSpec) {
-        // render() has already taken down any surface that is not this step's,
-        // so a model here is this step's own: a re-render after invalid_input.
-        if let model = formModel {
-            model.errors = fieldErrors
-            model.isBusy = false
-            return
-        }
-        endLocationCapture()
-        locationSpec = spec
+    /// The registered extensions' run handlers, made the first time one of
+    /// their kinds is rendered.
+    private var stepHandlers: [ObjectIdentifier: FlowStepRunHandler] = [:]
+    private lazy var stepHost = FlowsRunnerStepHost(runner: self)
 
-        let model = FormModel(fields: spec.descriptorFields, serverErrors: fieldErrors)
-        // `copy.location`, the same keys the web SDK reads. With no title set
-        // the form's own title shows, and with no subtitle none is shown.
-        let formTitle = FlowCopyResolver.text(\.form?.title, default: "A few details")
-        model.title = FlowCopyResolver.text(\.location?.title, default: formTitle)
-        let subtitle = FlowCopyResolver.text(\.location?.subtitle, default: "")
-        model.subtitle = subtitle.isEmpty ? nil : subtitle
-        model.statusLine = LocationCapture.statusText(for: .acquiring)
-        if spec.requireFrontagePhoto {
-            // The step needs the photo, and the hint says so. Continue asks
-            // for it once (submitLocation) and then lets the person go on.
-            model.secondaryAction = FormModel.SecondaryAction(
-                title: FlowCopyResolver.text(\.location?.frontageLabel, default: "Add a photo of the building"),
-                hint: FlowCopyResolver.text(\.location?.frontageHint, default: "We need a photo of the front of the building.")
-            ) { [weak self] in self?.presentFrontagePicker() }
-            frontageUpload = FrontagePhotoUpload { [weak model] status in
-                // Bound to this step's model, not to whatever form is current.
-                guard let model else { return }
-                switch status {
-                case .idle:
-                    model.secondaryStatus = nil
-                case .uploading:
-                    model.secondaryStatus = "Adding your photo..."
-                    model.secondaryStatusIsGood = false
-                case .done:
-                    model.secondaryStatus = FlowCopyResolver.text(\.location?.frontageDone, default: "Photo added.")
-                    model.secondaryStatusIsGood = true
-                case .failed:
-                    model.secondaryStatus = FlowCopyResolver.text(\.location?.frontageFailed, default: "That photo did not upload. You can continue without it.")
-                    model.secondaryStatusIsGood = false
-                }
-            }
-        }
-        formModel = model
-        formSurfaceKey = FormSurface.key(for: .captureLocation(spec: spec), stepId: view_?.cursorStepId)
-
-        let host = UIHostingController(rootView: FormScreen(model: model, brandColor: USColors.primary, branding: brandingHeader) { [weak self] in
-            self?.submitLocation()
-        })
-        host.modalPresentationStyle = .fullScreen
-        formHost = host
-        present(host, animated: true)
-
-        #if canImport(CoreLocation)
-        // One burst per step, from a fresh fixer. It reports the best fix so
-        // far each time it improves, so submitting early still sends a
-        // position. The updates are bound to this step's model.
-        let fixer = LocationFixer()
-        locationFixer = fixer
-        fixer.start(timeoutMs: spec.maxWaitMs, accuracyTargetM: spec.accuracyTargetM) { [weak self, weak model] update in
-            guard let self, let model, self.formModel === model else { return }
-            self.locationFix = update.fix
-            model.statusLine = LocationCapture.statusText(
-                for: update.state, accuracyM: update.fix?.accuracyM, approximate: update.approximate
-            )
-            model.statusIsGood = (update.state == .ready)
-        }
-        #else
-        model.statusLine = LocationCapture.statusText(for: .unavailable)
-        #endif
+    private func stepHandler(for kind: String) -> FlowStepRunHandler? {
+        FlowStepExtensions.handler(for: kind).map(stepHandler(for:))
     }
 
-    private func submitLocation() {
-        guard let model = formModel, let spec = locationSpec, !model.isBusy else { return }
-        var clientErrors: [String: String] = [:]
-        var descriptors: [String: Any] = [:]
-        for field in model.fields {
-            let raw = model.rawValue(for: field)
-            if let err = validate(field: field, raw: raw) {
-                clientErrors[field.key] = err
-            } else {
-                descriptors[field.key] = coerce(field: field, raw: raw)
-            }
-        }
-        if !clientErrors.isEmpty {
-            model.errors = clientErrors
-            return
-        }
-        model.errors = [:]
-
-        let upload = frontageUpload
-        if LocationCapture.shouldAskForFrontage(
-            required: spec.requireFrontagePhoto,
-            hasPhoto: upload?.documentId != nil,
-            uploading: upload?.isUploading ?? false,
-            alreadyAsked: frontageAsked
-        ) {
-            // Ask once. The next Continue goes through without the photo.
-            frontageAsked = true
-            model.secondaryStatus = "Please add a photo of the building. To go on without it, tap Continue again."
-            model.secondaryStatusIsGood = false
-            return
-        }
-        model.isBusy = true
-
-        Task {
-            // A photo still uploading is waited for (bounded), with the form
-            // busy, so tapping Continue early does not drop it.
-            let frontageDocumentId = await upload?.settle()
-            // An error screen or the end of the run took the surface away
-            // while we waited.
-            guard formModel === model else { return }
-
-            // Whatever the burst holds at this moment is what we send: the
-            // best fix so far, or none. We do not wait for it to finish: the
-            // subject has decided they are ready, and holding them for
-            // CoreLocation would be the blocking behaviour this surface
-            // exists to avoid.
-            let inputs = LocationCapture.buildInputs(
-                fix: locationFix,
-                descriptors: descriptors,
-                frontageDocumentId: frontageDocumentId
-            )
-            await advance(inputs: inputs)
-            // Still this step's surface: the server rejected the input and
-            // render() refreshed the errors. Otherwise render() has already
-            // taken it down.
-            if formModel === model { model.isBusy = false }
-        }
+    private func stepHandler(for ext: FlowStepExtension) -> FlowStepRunHandler {
+        let id = ObjectIdentifier(ext)
+        if let handler = stepHandlers[id] { return handler }
+        let handler = ext.makeRunHandler(host: stepHost)
+        stepHandlers[id] = handler
+        return handler
     }
 
-    /// Stops the burst and the photo upload and forgets the step's location
-    /// state. Called when the run moves on, when an error screen replaces the
-    /// surface, and when the runner finishes.
-    private func endLocationCapture() {
-        #if canImport(CoreLocation)
-        locationFixer?.cancel()
-        locationFixer = nil
-        checkInCollector?.cancel()
-        checkInCollector = nil
-        doorCollector?.cancel()
-        doorCollector = nil
-        #endif
-        doorPicker = nil
-        frontageUpload?.cancel()
-        frontageUpload = nil
-        frontagePicker = nil
-        frontageAsked = false
-        locationSpec = nil
-        locationFix = nil
+    private func tearDownStepHandlers() {
+        for handler in stepHandlers.values { handler.tearDown() }
     }
 
-    /// Takes the form or location surface down (and anything presented over
-    /// it), then calls `completion`. A new surface can only be presented once
-    /// the old one is gone: UIKit drops a present from a controller that is
-    /// already presenting.
-    private func tearDownFormSurface(_ completion: @escaping () -> Void) {
-        endLocationCapture()
+    /// Takes the form surface (or an extension's held surface) down, and
+    /// anything presented over it, then calls `completion`. A new surface can
+    /// only be presented once the old one is gone: UIKit drops a present from
+    /// a controller that is already presenting.
+    fileprivate func tearDownFormSurface(_ completion: @escaping () -> Void) {
+        tearDownStepHandlers()
         formModel = nil
-        addressModel = nil
-        doorModel = nil
         formHost = nil
         formSurfaceKey = nil
         if presentedViewController != nil {
@@ -765,565 +565,9 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     }
 
     /// True while a surface that holds the customer's answers is presented
-    /// (form, location, address, door photos). See `FormSurface`.
+    /// (a form, or an extension's held surface). See `FormSurface`.
     private var surfaceIsUp: Bool {
-        formModel != nil || addressModel != nil || doorModel != nil
-    }
-
-    /// Records a consent grant made on our own screen (PR-1). Never blocks
-    /// the step: a failure is logged and the capture goes on, because the
-    /// explanation was shown either way and the server keeps its own gate.
-    private func recordConsent(_ purpose: AddressConsent.Purpose) {
-        consentGate.start(purpose)
-    }
-
-    /// Grants in flight, awaited before a check-in or door advance.
-    private lazy var consentGate: ConsentGate = { [client] in
-        ConsentGate { purpose in try await client.recordAddressConsent(purpose) }
-    }()
-
-    static let consentNotSaved = "We couldn't save your consent. Check your connection and try again."
-
-    // MARK: - Address surface (address_capture_v1)
-
-    private func presentAddress(spec: AddressCaptureSpec) {
-        // render() has already taken down any surface that is not this step's,
-        // so a model here is this step's own: a re-render after invalid_input.
-        if let model = addressModel {
-            model.applyServerErrors(fieldErrors)
-            return
-        }
-        // Typed entry, map search (MapKit, AC-13), or both.
-        guard spec.offersTypedEntry || spec.offersMapSearch else {
-            presentUnsupported(kind: "capture:address")
-            return
-        }
-        let client = self.client
-        let model = AddressCaptureModel(
-            spec: spec,
-            asksHereNow: client.capabilities.contains(FlowRunnerCapability.locationV1),
-            sdkVersion: UseSenseAPIClient.sdkVersion,
-            dependencies: AddressCaptureModel.Dependencies(
-                loadProfile: { try await client.addressProfile(country: $0) },
-                loadRegions: { country, parent, query in
-                    try await client.addressRegions(country: country, parent: parent, query: query)
-                },
-                recordConsent: { [weak self] in self?.recordConsent(AddressConsent.claim) },
-                submit: { [weak self] inputs in self?.submitAddress(inputs) },
-                cancel: { [weak self] in
-                    self?.tearDownFormSurface { Task { await self?.cancelRun() } }
-                },
-                mapSearch: spec.offersMapSearch ? MapKitAddressSearch() : nil
-            )
-        )
-        if !fieldErrors.isEmpty { model.errors = fieldErrors }
-        addressModel = model
-        formSurfaceKey = FormSurface.key(for: .captureAddress(spec: spec), stepId: view_?.cursorStepId)
-        let host = UIHostingController(rootView: AddressCaptureScreen(model: model, brandColor: USColors.primary, branding: brandingHeader))
-        host.modalPresentationStyle = .fullScreen
-        formHost = host
-        present(host, animated: true)
-    }
-
-    private func submitAddress(_ inputs: [String: Any]) {
-        guard let model = addressModel else { return }
-        Task {
-            // A yes to "Are you there now?" is answered by the server with the
-            // frozen `location` capture, which presentLocation renders.
-            await advance(inputs: inputs)
-            if addressModel === model { model.isBusy = false }
-        }
-    }
-
-    // MARK: - Check-in (check_in_v1)
-
-    /// Our explanation first (PR-3), then the burst, then the existing face
-    /// capture. No system prompt appears during the capture: the location
-    /// prompt, if any, is answered before the face primer opens.
-    private func presentCheckIn(spec: CheckInCaptureSpec) {
-        let host = UIHostingController(rootView: CaptureExplanationView(
-            title: "Check in at your address",
-            message: "This takes about 10 seconds: a quick location reading, then a selfie.",
-            // Whose address this is, from the action, before the selfie.
-            bullets: CheckInCapture.explanationBullets(area: spec.subjectArea, region: spec.subjectRegion, operatorName: spec.operatorName),
-            primaryTitle: "Start check-in",
-            secondaryTitle: "Cancel",
-            brandColor: USColors.primary,
-            branding: brandingHeader,
-            note: takeRefusalNotice(),
-            onPrimary: { [weak self] in self?.startCheckIn(spec: spec) },
-            onSecondary: { [weak self] in
-                self?.dismiss(animated: false) { Task { await self?.cancelRun() } }
-            }
-        ))
-        host.modalPresentationStyle = .fullScreen
-        present(host, animated: true)
-    }
-
-    private func takeRefusalNotice() -> String? {
-        defer { refusalNotice = nil; fieldErrors = [:] }
-        return refusalNotice
-    }
-
-    private func startCheckIn(spec: CheckInCaptureSpec) {
-        recordConsent(AddressConsent.checkIn)
-        let burstId = CheckInCapture.newBurstId()
-        #if canImport(CoreLocation)
-        checkInCollector?.cancel()
-        let collector = LocationBurstCollector()
-        checkInCollector = collector
-        collector.start(timeoutMs: spec.maxWaitMs, accuracyTargetM: nil)
-        #endif
-        dismiss(animated: false) { [weak self] in
-            guard let self else { return }
-            self.showSpinner(message: "Checking your location")
-            Task {
-                #if canImport(CoreLocation)
-                await self.waitForLocationAnswer(collector)
-                // Location refused or off: no selfie for a check-in that
-                // cannot count. Settings first, then the person tries again.
-                if let block = CheckInCapture.locationBlock(state: collector.lastUpdate?.state, sampled: collector.sampled) {
-                    collector.cancel()
-                    if self.checkInCollector === collector { self.checkInCollector = nil }
-                    self.hideSpinner()
-                    self.presentCheckInLocationBlocked(block, spec: spec)
-                    return
-                }
-                #endif
-                self.hideSpinner()
-                self.presentFaceCapture(toolId: spec.toolId, purpose: CheckInCapture.purpose) { [weak self] sessionId in
-                    self?.submitCheckIn(sessionId: sessionId, burstId: burstId, spec: spec)
-                }
-            }
-        }
-    }
-
-    private func presentCheckInLocationBlocked(_ block: CheckInCapture.LocationBlock, spec: CheckInCaptureSpec) {
-        UIAccessibility.post(notification: .announcement, argument: block.message)
-        let host = UIHostingController(rootView: CaptureExplanationView.checkInLocationBlocked(block, branding: brandingHeader) { [weak self] in
-            self?.dismiss(animated: false) { self?.presentCheckIn(spec: spec) }
-        })
-        host.modalPresentationStyle = .fullScreen
-        present(host, animated: true)
-    }
-
-    #if canImport(CoreLocation)
-    /// Waits until the location permission prompt (if one is up) has been
-    /// answered, so the face primer never opens under it. Bounded: a prompt
-    /// left unanswered does not hold the check-in.
-    private func waitForLocationAnswer(_ collector: LocationBurstCollector, timeoutS: TimeInterval = 30) async {
-        let deadline = Date().addingTimeInterval(timeoutS)
-        while Date() < deadline {
-            if collector.finished { return }
-            if let state = collector.lastUpdate?.state, state != .awaitingPermission, state != .idle { return }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
-    }
-    #endif
-
-    private func submitCheckIn(sessionId: String, burstId: String, spec: CheckInCaptureSpec) {
-        let waitMs = spec.maxWaitMs
-        showSpinner(message: "Sending your check-in")
-        Task {
-            var readings: [LocationReading] = []
-            var burstEndedAt = Date()
-            #if canImport(CoreLocation)
-            if let collector = checkInCollector {
-                // The burst has been running through the selfie, so this is
-                // usually immediate; it never waits past the burst's budget.
-                readings = await collector.settle(timeoutNs: UInt64(waitMs) * 1_000_000)
-                collector.cancel()
-                // Aged against the burst's own end, not this submit: a
-                // selfie can take longer than the contract's 60 seconds.
-                burstEndedAt = collector.endedAt ?? burstEndedAt
-            }
-            checkInCollector = nil
-            #endif
-            // The server decides the result (SDK-34) and answers with the run,
-            // the result at the top level as `check_in`. Its words are shown
-            // before the run moves on.
-            // D1: an App Attest assertion over this burst and this selfie,
-            // with the action's nonce, or the newest one if it expired while
-            // the person was busy. Without one the check-in still goes.
-            // Finding the nonce (a re-read of the run if it expired) runs
-            // inside the attestation's deadline.
-            let client = self.client
-            // The assertion and the request it signs under the attestor's
-            // gate, so a batch never overtakes it (counter order).
-            await CheckInAttestor.shared.beginSend()
-            let inputs = await CheckInAttestor.shared.attach(
-                to: CheckInCapture.buildInputs(sessionId: sessionId, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
-                nonce: {
-                    await CheckInAttestation.runNonce(spec, now: Date()) {
-                        guard let view = try? await client.get(), case .captureCheckIn(let fresh)? = view.pendingAction else { return nil }
-                        return fresh
-                    }
-                },
-                scope: "window:\(spec.windowId ?? "run")",
-                register: { keyId, attestation in try await client.registerAppAttestKey(keyId: keyId, attestation: attestation) }
-            )
-            // The grant's POST must be answered before the check-in is sent.
-            guard await self.consentGate.ensure(AddressConsent.checkIn) else {
-                self.hideSpinner()
-                self.refusalNotice = Self.consentNotSaved
-                self.presentCheckIn(spec: spec)
-                await CheckInAttestor.shared.endSend()
-                return
-            }
-            await advance(
-                inputs: inputs,
-                refusable: AddressConsent.checkIn,
-                beforeRender: { [weak self] next, proceed in
-                    guard let self, let result = next.checkIn else { return proceed() }
-                    self.presentCheckInResult(result, then: proceed)
-                }
-            )
-            await CheckInAttestor.shared.endSend()
-        }
-    }
-
-    /// The server's words for the check-in, then the run moves on. Never a
-    /// verdict of the client's own (SDK-34).
-    private func presentCheckInResult(_ result: CheckInResult, then proceed: @escaping () -> Void) {
-        hideSpinner()
-        UIAccessibility.post(notification: .announcement, argument: result.message)
-        let host = UIHostingController(rootView: CaptureExplanationView(
-            title: "Check-in",
-            message: result.message,
-            bullets: [],
-            primaryTitle: FlowCopyResolver.text(\.buttons?.continue, default: "Continue"),
-            secondaryTitle: nil,
-            brandColor: USColors.primary,
-            branding: brandingHeader,
-            onPrimary: { [weak self] in self?.dismiss(animated: false) { proceed() } },
-            onSecondary: nil
-        ))
-        host.modalPresentationStyle = .fullScreen
-        if presentedViewController != nil {
-            dismiss(animated: false) { [weak self] in self?.present(host, animated: true) }
-        } else {
-            present(host, animated: true)
-        }
-    }
-
-    // MARK: - Background observation setup (residency_observation_v1)
-
-    /// Set while the observation setup is on screen, so a re-render never
-    /// starts it twice.
-    private var observationSetupUp = false
-
-    /// Spec 8.6: setup in stages on our own screens, then the setup call;
-    /// then the run hands back with state pending and outcome
-    /// awaiting_observation (SDK-39).
-    private func presentObservation(spec: ObservationActionSpec) {
-        #if canImport(CoreLocation) && canImport(UserNotifications)
-        guard !observationSetupUp else { return }
-        observationSetupUp = true
-        let runtime = ObservationRuntime.shared
-        let screens = ObservationSetupScreenModel(profile: spec.profile, branding: brandingHeader)
-        let host = UIHostingController(rootView: ObservationSetupView(model: screens))
-        host.modalPresentationStyle = .fullScreen
-        let client = self.client
-        let base = options.apiBaseURL
-        let gate = consentGate
-        let flow = ObservationSetupFlow(
-            spec: spec,
-            source: SystemObservationPermissions(motion: runtime.motion, device: runtime.device),
-            present: { await screens.show($0) },
-            recordConsent: { purpose in
-                gate.start(purpose)
-                return await gate.ensure(purpose)
-            },
-            callSetup: { try await client.observationSetup(body: $0) },
-            startMonitoring: { runtime.startForSetup() },
-            adopt: { answer, activity in
-                runtime.adopt(answer, apiBaseURL: base)
-                runtime.setActivityConsent(activity, windowId: answer.window.windowId)
-            },
-            device: ObservationSetupFlow.deviceInfo(),
-            capabilities: ObservationCapability.announced(
-                motionAvailable: runtime.motion?.isAvailable ?? false, wifiEntitled: ObservationRuntime.wifiEntitled
-            )
-        )
-        // Section 2: the run's attested app, before the setup call.
-        flow.registerKey = { await CheckInAttestor.shared.registerForRun { try await client.registerAppAttestKey(keyId: $0, attestation: $1) } }
-        flow.showWorking = { screens.showWorking() }
-        hideSpinner()
-        present(host, animated: true)
-        Task { @MainActor in
-            let outcome = await flow.run()
-            self.observationSetupUp = false
-            switch outcome {
-            case .awaitingObservation:
-                guard let view = self.view_ else { return }
-                var result = FlowRunResult(flowRunId: view.id, state: .pending, outcome: nil)
-                result.awaitingObservation = true
-                self.dismiss(animated: false) { self.finish(.success(result)) }
-            case .ended:
-                self.dismiss(animated: false) { Task { await self.load() } }
-            case .abandoned:
-                self.dismiss(animated: false) {
-                    self.presentTerminalError(FlowError(code: .networkUnavailable, message: "Observation setup did not finish"))
-                }
-            }
-        }
-        #else
-        presentUnsupported(kind: "capture:observation")
-        #endif
-    }
-
-    // MARK: - Agent visit (visit_v1)
-
-    /// One screen (AV-21): when you're usually there, what to expect and
-    /// what booking shares, on the form screen. Booking records the
-    /// `address.agent_visit` grant through the run's consents route before
-    /// the answer; "Another way" sends the choice alone.
-    private func presentVisit(spec: VisitCaptureSpec) {
-        // The visit form is held as `formModel` (one form surface at a time).
-        if let model = formModel {
-            model.errors = fieldErrors
-            model.isBusy = false
-            return
-        }
-        let model = FormModel(fields: spec.fields, serverErrors: fieldErrors)
-        model.title = spec.title
-        model.subtitle = spec.subtitle
-        formModel = model
-        formSurfaceKey = FormSurface.key(for: .captureVisit(spec: spec), stepId: view_?.cursorStepId)
-        let host = FormScreen.host(model, branding: brandingHeader) { [weak self, weak model] in
-            guard let self, let model, !model.isBusy else { return }
-            let read = spec.read(values: model.values, booleans: model.booleans)
-            model.errors = read.errors
-            guard let inputs = read.inputs else { return }
-            model.isBusy = true
-            model.statusLine = nil
-            Task { @MainActor in
-                if inputs["visit_choice"] as? String != "other" {
-                    self.consentGate.start(spec.consent)
-                    guard await self.consentGate.ensure(spec.consent) else {
-                        model.isBusy = false
-                        model.statusLine = Self.consentNotSaved
-                        return
-                    }
-                }
-                await self.advance(inputs: inputs)
-                if self.formModel === model { model.isBusy = false }
-            }
-        }
-        host.modalPresentationStyle = .fullScreen
-        formHost = host
-        present(host, animated: true)
-    }
-
-    /// AV-21 "Change or cancel" on the run's visit routes; the run is read
-    /// again after a change.
-    private func presentVisitChange(_ visitId: String, over presenter: UIViewController) {
-        let client = self.client
-        let sheet = VisitChangeSheet.make(canChange: true, send: { try await client.visitPost(visitId, $0, body: $1) },
-                                          done: { [weak self] _, failure in
-                                              if failure == nil { Task { await self?.load() } }
-                                              return false
-                                          }, dismiss: { [weak presenter] in presenter?.dismiss(animated: true) })
-        presenter.present(FormScreen.host(sheet.model, onContinue: sheet.onContinue), animated: true)
-    }
-
-    // MARK: - Door photos (door_photo_v1)
-
-    private func presentDoorPhoto(spec: DoorPhotoCaptureSpec) {
-        if let model = doorModel {
-            model.isBusy = false
-            model.error = fieldErrors.isEmpty ? nil : fieldErrors.values.sorted().joined(separator: " ")
-            return
-        }
-        // Phase 2b: the scan first when offered, once per step; whatever
-        // it ends with, the step is read again and photos follow if needed.
-        let step = view_?.cursorStepId ?? ""
-        if doorScanStep != step, UseSenseDoorScan.offers(spec.scan), let provider = UseSenseDoorScan.provider {
-            doorScanStep = step
-            hideSpinner()
-            provider.scan(from: self, scan: spec.scan ?? Data(), run: client, window: nil) { [weak self] _ in Task { await self?.load() } }
-            return
-        }
-        let model = DoorPhotoModel(spec: spec)
-        doorModel = model
-        formSurfaceKey = FormSurface.key(for: .captureDoorPhoto(spec: spec), stepId: view_?.cursorStepId)
-        let host = UIHostingController(rootView: DoorPhotoScreen(
-            model: model,
-            brandColor: USColors.primary,
-            branding: brandingHeader,
-            onExplained: { [weak self, weak model] in
-                guard let self, let model else { return }
-                // `address.door_capture` is asked before the camera opens.
-                self.recordConsent(AddressConsent.doorCapture)
-                if let error = self.doorCameraError() {
-                    self.noDoorCamera(error, model: model)
-                    return
-                }
-                model.showsExplanation = false
-                self.presentDoorCamera()
-            },
-            onDecline: { [weak self] in
-                self?.tearDownFormSurface { Task { await self?.cancelRun() } }
-            },
-            onTakePhoto: { [weak self] in self?.presentDoorCamera() },
-            onContinue: { [weak self] in self?.submitDoorPhotos() }
-        ))
-        host.modalPresentationStyle = .fullScreen
-        formHost = host
-        present(host, animated: true)
-    }
-
-    /// The step the door scan already ran for.
-    private var doorScanStep: String?
-
-    /// The camera, if it can be used now; otherwise the reason it cannot,
-    /// which the door step's intro then offers to continue without.
-    private func doorCameraError() -> DoorPhotoCapture.CameraError? {
-        DoorPhotoCapture.cameraError(
-            sourceAvailable: UIImagePickerController.isSourceTypeAvailable(.camera),
-            authorization: AVCaptureDevice.authorizationStatus(for: .video)
-        )
-    }
-
-    /// The in-app camera only (DR-15: no gallery), with the framing guidance
-    /// and the location accuracy over it (DR-16).
-    private func presentDoorCamera() {
-        guard let model = doorModel, model.canTakeMore else { return }
-        if let error = doorCameraError() {
-            noDoorCamera(error, model: model)
-            return
-        }
-        let presenter = Self.topPresenter(from: self)
-        if presenter is UIImagePickerController { return }
-
-        let overlay = DoorCameraOverlay(frame: presenter.view.bounds)
-        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        #if canImport(CoreLocation)
-        // Display only: the accuracy shown in the camera. Each photo's own
-        // burst starts at the shutter (below).
-        doorCollector?.cancel()
-        let display = LocationBurstCollector()
-        doorCollector = display
-        display.onUpdate = { [weak overlay] update in overlay?.setAccuracy(update) }
-        display.start(timeoutMs: DoorPhotoCapture.cameraBurstMs, accuracyTargetM: nil)
-        #endif
-
-        let coordinator = DoorPickerCoordinator()
-        coordinator.onPick = { [weak self, weak model] image, shutterAt in
-            guard let self, let model, self.doorModel === model else { return }
-            self.takeDoorPhoto(image, shutterAt: shutterAt, into: model)
-        }
-        coordinator.onEnd = { [weak self, weak coordinator, weak model] in
-            guard let self else { return }
-            if self.doorPicker === coordinator { self.doorPicker = nil }
-            #if canImport(CoreLocation)
-            display.cancel()
-            #endif
-            // The camera was refused in the system prompt: no photo can be
-            // taken, so the intro offers to go on without one.
-            if let model, self.doorModel === model, let error = self.doorCameraError() {
-                self.noDoorCamera(error, model: model)
-            }
-        }
-        doorPicker = coordinator
-
-        let picker = UIImagePickerController()
-        picker.sourceType = .camera
-        picker.cameraDevice = UIImagePickerController.isCameraDeviceAvailable(.rear) ? .rear : .front
-        picker.cameraOverlayView = overlay
-        picker.delegate = coordinator
-        picker.presentationController?.delegate = coordinator
-        presenter.present(picker, animated: true)
-    }
-
-    private func noDoorCamera(_ error: DoorPhotoCapture.CameraError, model: DoorPhotoModel) {
-        model.cameraError = error
-        if model.taken.isEmpty { model.showsExplanation = true }
-        model.setStatus(
-            error == .denied
-                ? "Camera access is off for this app. You can continue without photos, or allow the camera in Settings."
-                : "The camera is not available on this device. You can continue without photos.",
-            good: false
-        )
-    }
-
-    /// One photo: its own burst from the shutter (up to 10 s) while it
-    /// uploads, at 960 px, quality 80, no EXIF. Only the document id and a
-    /// small preview are kept; nothing is written to disk.
-    private func takeDoorPhoto(_ image: UIImage, shutterAt: Date, into model: DoorPhotoModel) {
-        let thumbnail = DoorPhotoCapture.thumbnail(image)
-        guard let data = DoorPhotoCapture.encode(image) else {
-            model.setStatus("That photo could not be used. Please take it again.", good: false)
-            return
-        }
-        let base64 = data.base64EncodedString()
-        model.uploading = true
-        model.setStatus("Adding your photo...", good: false)
-        let burstId = CheckInCapture.newBurstId()
-        #if canImport(CoreLocation)
-        // The burst starts at the shutter, not at "Use Photo": what the
-        // camera's own burst saw since the shutter counts, and a fresh burst
-        // covers whatever is left of the 10 seconds.
-        let seenInCamera = doorCollector?.log ?? []
-        let remainingMs = DoorPhotoCapture.remainingBurstMs(shutterAt: shutterAt, now: Date())
-        let burst: LocationBurstCollector? = remainingMs > 0 ? LocationBurstCollector() : nil
-        burst?.start(timeoutMs: remainingMs, accuracyTargetM: nil)
-        #endif
-        let client = self.client
-        Task { [weak self, weak model] in
-            var result: FlowsClient.UploadDocumentResponse?
-            var failure: Error?
-            do {
-                result = try await client.uploadDocument(
-                    data: base64, mimeType: "image/jpeg", side: "single",
-                    documentType: DoorPhotoCapture.documentType, captureMethod: "camera"
-                )
-            } catch {
-                failure = error
-            }
-            var readings: [LocationReading] = []
-            var burstEndedAt = shutterAt.addingTimeInterval(DoorPhotoCapture.burstWindowS)
-            #if canImport(CoreLocation)
-            if let burst {
-                _ = await burst.settle(timeoutNs: UInt64(remainingMs) * 1_000_000)
-                burst.cancel()
-                burstEndedAt = min(burstEndedAt, burst.endedAt ?? burstEndedAt)
-            }
-            readings = DoorPhotoCapture.readings(seenInCamera + (burst?.log ?? []), shutterAt: shutterAt)
-            #endif
-            guard let self, let model, self.doorModel === model else { return }
-            model.uploading = false
-            guard let result, result.status != "failed" else {
-                model.setStatus(DoorPhotoCapture.visionRefusal(failure) ?? result?.message ?? "That photo did not upload. Please take it again.", good: false)
-                return
-            }
-            model.add(DoorPhotoModel.Taken(
-                thumbnail: thumbnail,
-                photo: DoorPhotoCapture.Photo(documentId: result.documentId, capturedAt: shutterAt, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
-                seen: result.seen
-            ))
-        }
-    }
-
-    private func submitDoorPhotos() {
-        guard let model = doorModel, model.canContinue else { return }
-        model.isBusy = true
-        model.error = nil
-        let inputs = DoorPhotoCapture.buildInputs(model.photos, cameraError: model.photos.isEmpty ? model.cameraError : nil)
-        Task {
-            // Photos need the grant recorded first (an answer with
-            // camera_error and no photos does not).
-            if !model.photos.isEmpty, !(await consentGate.ensure(AddressConsent.doorCapture)) {
-                model.error = Self.consentNotSaved
-                model.isBusy = false
-                return
-            }
-            // The server may add `door: {...}` at the top level once its
-            // vision service exists; until then there is none and the run
-            // simply moves on.
-            await advance(inputs: inputs, refusable: AddressConsent.doorCapture)
-            if doorModel === model { model.isBusy = false }
-        }
+        formModel != nil || stepHandlers.values.contains { $0.holdsSurface }
     }
 
     // MARK: - Form surface (branded)
@@ -1378,45 +622,12 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     }
 
     private func validate(field: FormField, raw: Any) -> String? {
-        let v = field.validators
-        let isBlank: Bool = {
-            if let s = raw as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            return false
-        }()
-        if isBlank {
-            return field.required ? "\(field.label ?? humanise(field.key)) is required" : nil
-        }
-        if let s = raw as? String, let v {
-            if let pattern = v.pattern,
-               let _ = try? NSRegularExpression(pattern: pattern, options: []),
-               s.range(of: pattern, options: .regularExpression) == nil {
-                return v.errorMessage ?? "\(field.label ?? humanise(field.key)) is not in the expected format"
-            }
-            if let min = v.minLength, s.count < min { return v.errorMessage ?? "Must be at least \(min) characters" }
-            if let max = v.maxLength, s.count > max { return v.errorMessage ?? "Must be at most \(max) characters" }
-        }
-        if field.type == .number, let s = raw as? String {
-            guard let n = Double(s) else { return field.validators?.errorMessage ?? "\(field.label ?? humanise(field.key)) must be a number" }
-            if let min = field.validators?.minNumber, n < min { return field.validators?.errorMessage ?? "Must be at least \(min)" }
-            if let max = field.validators?.maxNumber, n > max { return field.validators?.errorMessage ?? "Must be at most \(max)" }
-        }
-        if field.type == .date, let s = raw as? String {
-            if let min = field.validators?.minString, s < min { return field.validators?.errorMessage ?? "Must be on or after \(min)" }
-            if let max = field.validators?.maxString, s > max { return field.validators?.errorMessage ?? "Must be on or before \(max)" }
-        }
-        return nil
+        field.validationError(for: raw)
     }
 
     private func coerce(field: FormField, raw: Any) -> Any {
-        switch field.type {
-        case .checkbox: return raw as? Bool ?? false
-        case .number:
-            if let s = raw as? String, let n = Double(s) { return n }
-            return raw
-        default: return raw
-        }
+        field.coerced(raw)
     }
-
     private func installInfo(_ info: InfoAction) {
         contentContainer.subviews.forEach { $0.removeFromSuperview() }
         let stack = UIStackView()
@@ -1489,17 +700,12 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             stack.addArrangedSubview(s)
         }
 
-        // AV-21 Booked screen: change or cancel an open agent visit.
-        if let visitId = view_?.openVisitId {
-            let change = UIButton(type: .system)
-            change.setTitle(FlowCopyResolver.text(help: "address.visit.change", "Change or cancel the visit"), for: .normal)
-            change.titleLabel?.font = .preferredFont(forTextStyle: .body)
-            change.titleLabel?.adjustsFontForContentSizeCategory = true
-            change.addAction(UIAction { [weak self] _ in
-                guard let self else { return }
-                self.presentVisitChange(visitId, over: Self.topPresenter(from: self))
-            }, for: .touchUpInside)
-            stack.addArrangedSubview(change)
+        // An extension's controls (the address module's "Change or cancel
+        // the visit" on its Booked screen).
+        if let view = view_ {
+            for handler in FlowStepExtensions.all.map(stepHandler(for:)) {
+                handler.infoAccessories(for: view).forEach(stack.addArrangedSubview)
+            }
         }
 
         contentContainer.addSubview(stack)
@@ -1583,7 +789,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// `onCaptured` replaces the face step's own advance with the caller's,
     /// given the capture's session id (the check-in). Without it the face
     /// step behaves exactly as before.
-    private func presentFaceCapture(toolId: String?, purpose: String? = nil, onCaptured: ((String) -> Void)? = nil) {
+    fileprivate func presentFaceCapture(toolId: String?, purpose: String? = nil, onCaptured: ((String) -> Void)? = nil) {
         USTrace.log("flows presentFaceCapture tool=\(toolId ?? "nil")")
         // Hosted parity: show the face primer first ("Take a selfie" + the do's),
         // then mint the capture session on the CTA and hand off to the existing
@@ -1774,75 +980,6 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         picker.dismiss(animated: true) { [weak self] in
             guard let self, let image else { return }
             self.presentDocumentConfirm(image: image, captureMethod: "upload") { [weak self] in self?.presentUploadPicker() }
-        }
-    }
-
-    /// Presents the picker for a frontage photo and uploads whatever comes back.
-    ///
-    /// The location form is already presented by the runner, and UIKit drops a
-    /// `present` issued by a controller that is presenting something else
-    /// ("Attempt to present ... which is already presenting"). So the picker
-    /// goes up from the top of the presentation chain: the form.
-    ///
-    /// The picker has its own delegate object, so a frontage pick can never be
-    /// handled as a document upload and no flag can be left set when the
-    /// picker is cancelled, swiped away, or never appears.
-    private func presentFrontagePicker() {
-        guard locationSpec != nil, let upload = frontageUpload, formModel?.isBusy != true else { return }
-        let presenter = Self.topPresenter(from: self)
-        // Already up (a double tap).
-        if presenter is UIImagePickerController { return }
-
-        let coordinator = FrontagePickerCoordinator()
-        coordinator.onPick = { [weak self, weak upload] image, captureMethod in
-            // `upload` belongs to the step the picker was opened on. If that
-            // step has ended it is cancelled and ignores this.
-            guard let self, let upload else { return }
-            self.uploadFrontagePhoto(image, captureMethod: captureMethod, into: upload)
-        }
-        coordinator.onEnd = { [weak self, weak coordinator] in
-            if let self, self.frontagePicker === coordinator { self.frontagePicker = nil }
-        }
-        frontagePicker = coordinator
-
-        let picker = UIImagePickerController()
-        picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
-        // The dwelling, not the subject.
-        if picker.sourceType == .camera { picker.cameraDevice = .rear }
-        picker.delegate = coordinator
-        picker.presentationController?.delegate = coordinator
-        presenter.present(picker, animated: true)
-    }
-
-    /// The controller a new modal can be presented from: the last one in
-    /// `root`'s presentation chain that is not on its way out.
-    static func topPresenter(from root: UIViewController) -> UIViewController {
-        var top = root
-        while let next = top.presentedViewController, !next.isBeingDismissed {
-            top = next
-        }
-        return top
-    }
-
-    /// Uploads a frontage photo into the step's `FrontagePhotoUpload`, which
-    /// holds the id for the pending submit.
-    ///
-    /// Every failure path leaves the subject able to continue. A photo that
-    /// will not upload is one piece of evidence lighter, never a failed step:
-    /// failing here would throw away a completed position capture to protect a
-    /// supporting artefact. The server stores a `frontage` upload and nothing
-    /// more: it is never read as an ID document and never drives the run.
-    private func uploadFrontagePhoto(_ image: UIImage, captureMethod: String, into upload: FrontagePhotoUpload) {
-        guard let encoded = Self.encodeDocumentForUpload(image) else {
-            upload.markFailed()
-            return
-        }
-        let client = self.client
-        upload.start {
-            try await client.uploadDocument(
-                data: encoded, mimeType: "image/jpeg", side: "single",
-                documentType: "frontage", captureMethod: captureMethod
-            )
         }
     }
 
@@ -2073,7 +1210,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         Task { await cancelRun() }
     }
 
-    private func showSpinner(message: String? = nil) {
+    fileprivate func showSpinner(message: String? = nil) {
         let message = message ?? FlowCopyResolver.text(\.loading?.default, default: "Loading")
         // Already showing: just update the message (e.g. "Loading" -> "Submitting
         // your document…") instead of stacking a second loader.
@@ -2095,7 +1232,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         loadingHost = host
     }
 
-    private func hideSpinner() {
+    fileprivate func hideSpinner() {
         guard let host = loadingHost else { return }
         host.willMove(toParent: nil)
         host.view.removeFromSuperview()
@@ -2111,11 +1248,112 @@ extension FlowsRunnerViewController: SFSafariViewControllerDelegate {
     }
 }
 
+
+extension FormField {
+    /// The client-side echo of the server's validation for one answer; nil
+    /// when it passes. The server stays authoritative.
+    @_spi(UseSenseAddress) public func validationError(for raw: Any) -> String? {
+        let field = self
+        let v = field.validators
+        let isBlank: Bool = {
+            if let s = raw as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            return false
+        }()
+        if isBlank {
+            return field.required ? "\(field.label ?? humanise(field.key)) is required" : nil
+        }
+        if let s = raw as? String, let v {
+            if let pattern = v.pattern,
+               let _ = try? NSRegularExpression(pattern: pattern, options: []),
+               s.range(of: pattern, options: .regularExpression) == nil {
+                return v.errorMessage ?? "\(field.label ?? humanise(field.key)) is not in the expected format"
+            }
+            if let min = v.minLength, s.count < min { return v.errorMessage ?? "Must be at least \(min) characters" }
+            if let max = v.maxLength, s.count > max { return v.errorMessage ?? "Must be at most \(max) characters" }
+        }
+        if field.type == .number, let s = raw as? String {
+            guard let n = Double(s) else { return field.validators?.errorMessage ?? "\(field.label ?? humanise(field.key)) must be a number" }
+            if let min = field.validators?.minNumber, n < min { return field.validators?.errorMessage ?? "Must be at least \(min)" }
+            if let max = field.validators?.maxNumber, n > max { return field.validators?.errorMessage ?? "Must be at most \(max)" }
+        }
+        if field.type == .date, let s = raw as? String {
+            if let min = field.validators?.minString, s < min { return field.validators?.errorMessage ?? "Must be on or after \(min)" }
+            if let max = field.validators?.maxString, s > max { return field.validators?.errorMessage ?? "Must be on or before \(max)" }
+        }
+        return nil
+    }
+
+    /// An answer as the server takes it (a checkbox as a Bool, a number as
+    /// a Double).
+    @_spi(UseSenseAddress) public func coerced(_ raw: Any) -> Any {
+        let field = self
+        switch field.type {
+        case .checkbox: return raw as? Bool ?? false
+        case .number:
+            if let s = raw as? String, let n = Double(s) { return n }
+            return raw
+        default: return raw
+        }
+    }
+}
+
 private func humanise(_ s: String) -> String {
     s.replacingOccurrences(of: "_", with: " ")
         .split(separator: " ")
         .map { $0.prefix(1).uppercased() + $0.dropFirst() }
         .joined(separator: " ")
+}
+
+/// What the runner lends an extension's run handler (`FlowStepHost`).
+@MainActor
+private final class FlowsRunnerStepHost: FlowStepHost {
+    private unowned let runner: FlowsRunnerViewController
+
+    init(runner: FlowsRunnerViewController) { self.runner = runner }
+
+    var presenter: UIViewController { runner }
+    var client: FlowsClient { runner.client }
+    var options: RunFlowOptions { runner.options }
+    var currentView: FlowRunView? { runner.view_ }
+    var brandingHeader: USBrandingHeader? { runner.brandingHeader }
+    var fieldErrors: [String: String] {
+        get { runner.fieldErrors }
+        set { runner.fieldErrors = newValue }
+    }
+
+    func advance(
+        inputs: [String: Any],
+        intercept: ((FlowError) async -> Bool)?,
+        beforeRender: ((FlowRunView, @escaping () -> Void) -> Void)?
+    ) async {
+        await runner.advance(inputs: inputs, intercept: intercept, beforeRender: beforeRender)
+    }
+
+    func load() async { await runner.load() }
+
+    @discardableResult func reload() async -> Bool {
+        guard let next = try? await runner.client.get() else { return false }
+        runner.view_ = next
+        return true
+    }
+
+    func render() { runner.render() }
+    func cancelRun() async { await runner.cancelRun() }
+    func finish(_ result: Result<FlowRunResult, FlowError>) { runner.finish(result) }
+    func presentTerminalError(_ error: FlowError) { runner.presentTerminalError(error) }
+    func presentUnsupported(kind: String) { runner.presentUnsupported(kind: kind) }
+    func showSpinner(message: String?) { runner.showSpinner(message: message) }
+    func hideSpinner() { runner.hideSpinner() }
+
+    func surfacePresented(kind: String, action: Data) {
+        runner.formSurfaceKey = FormSurface.key(for: .extended(kind: kind, action: action), stepId: runner.view_?.cursorStepId)
+    }
+
+    func tearDownSurface(_ completion: @escaping () -> Void) { runner.tearDownFormSurface(completion) }
+
+    func presentFaceCapture(toolId: String?, purpose: String?, onCaptured: @escaping (String) -> Void) {
+        runner.presentFaceCapture(toolId: toolId, purpose: purpose, onCaptured: onCaptured)
+    }
 }
 
 #endif
