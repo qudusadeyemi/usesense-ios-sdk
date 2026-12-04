@@ -442,6 +442,7 @@ final class AddressModule {
             secondaryTitle: "Not now",
             brandColor: USColors.primary,
             branding: nil,
+            illustration: CaptureExplanationView.checkInArt,
             onPrimary: { [weak self, weak host, weak model] in
                 guard let self, let host, let model else { return }
                 host.dismiss(animated: false) { self.runCheckIn(over: host, model: model) }
@@ -1334,36 +1335,40 @@ struct AddressProgressScreen: View {
 
     var body: some View {
         USScreenScaffold {
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("Your address check")
-                        .font(.usDisplay(24, .bold))
-                        .foregroundColor(USColors.foreground)
-                        .accessibilityAddTraits(.isHeader)
-                    if model.loading {
-                        HStack(spacing: 8) { ProgressView(); Text("Loading...").font(.usBody(14)) }
-                            .accessibilityElement(children: .combine)
-                    }
-                    if let request = model.switchRequest { switchCard(request) }
-                    // A failure with Try again, or what a claim's link asks
-                    // with its answers (Phases 4 and 5).
-                    if let message = model.shownMessage {
-                        Text(message).font(.usBody(15)).foregroundColor(USColors.foreground).fixedSize(horizontal: false, vertical: true)
-                        let actions = model.messageActions
-                        ForEach(actions.indices, id: \.self) { i in
-                            USButton(actions[i].0, variant: .secondary, size: .small, fullWidth: false, isLoading: model.checkInBusy) { Task { await model.perform(actions[i].1) } }
+            GeometryReader { room in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        AddressIllustrationHeader(name: Self.illustration(ended: model.stopped || model.progress?.isEnded == true),
+                                                  available: room.size.height)
+                        Text("Your address check")
+                            .font(.usDisplay(24, .bold))
+                            .foregroundColor(USColors.foreground)
+                            .accessibilityAddTraits(.isHeader)
+                        if model.loading {
+                            HStack(spacing: 8) { ProgressView(); Text("Loading...").font(.usBody(14)) }
+                                .accessibilityElement(children: .combine)
+                        }
+                        if let request = model.switchRequest { switchCard(request) }
+                        // A failure with Try again, or what a claim's link asks
+                        // with its answers (Phases 4 and 5).
+                        if let message = model.shownMessage {
+                            Text(message).font(.usBody(15)).foregroundColor(USColors.foreground).fixedSize(horizontal: false, vertical: true)
+                            let actions = model.messageActions
+                            ForEach(actions.indices, id: \.self) { i in
+                                USButton(actions[i].0, variant: .secondary, size: .small, fullWidth: false, isLoading: model.checkInBusy) { Task { await model.perform(actions[i].1) } }
+                            }
+                        }
+                        if let p = model.progress, model.switchRequest == nil { progress(p) }
+                        if model.progress != nil { reminders }
+                        if model.showsCollected { collected }
+                        else if model.progress != nil {
+                            USButton("What's collected and how to stop", variant: .ghost, size: .default) { model.showCollected() }
                         }
                     }
-                    if let p = model.progress, model.switchRequest == nil { progress(p) }
-                    if model.progress != nil { reminders }
-                    if model.showsCollected { collected }
-                    else if model.progress != nil {
-                        USButton("What's collected and how to stop", variant: .ghost, size: .default) { model.showCollected() }
-                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, 16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 16)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         } footer: {
             USButton("Close", variant: .primary, size: .large) { model.close() }
@@ -1375,6 +1380,11 @@ struct AddressProgressScreen: View {
             Text("We'll stop the check. Anything already confirmed stays.")
         }
     }
+
+    /// The nights art, or the ended art once the check is over.
+    static func illustration(ended: Bool) -> AddressArt { ended ? .ended : .progress }
+    /// The art on the reminders explanation card.
+    static let remindersArt = AddressArt.reminders
 
     private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8, content: content)
@@ -1475,6 +1485,7 @@ struct AddressProgressScreen: View {
         case .explaining:
             // PR-3: our explanation, then the system prompt.
             card {
+                AddressIllustrationHeader(name: Self.remindersArt, available: 400, cap: 80)
                 Text("Reminders on this phone").font(.usBody(15, .semibold)).foregroundColor(USColors.foreground)
                 Text("We'll send at most two a day, never between 9 pm and 7 am: on your first evening, and when you can check in. Next, your phone will ask you to allow notifications.")
                     .font(.usBody(14)).foregroundColor(USColors.mutedForeground).fixedSize(horizontal: false, vertical: true)

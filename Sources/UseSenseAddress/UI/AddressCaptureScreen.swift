@@ -531,13 +531,18 @@ struct AddressCaptureScreen: View {
 
     var body: some View {
         USScreenScaffold(branding: branding) {
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 18) {
-                    content
+            GeometryReader { room in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        AddressIllustrationHeader(
+                            name: Self.illustration(for: model.screen, mapShowing: model.mapPlace != nil, hasSuggestions: !model.mapSuggestions.isEmpty),
+                            available: room.size.height)
+                        content
+                    }
+                    .padding(.top, 4)
+                    .padding(.bottom, 16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.top, 4)
-                .padding(.bottom, 16)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         } footer: {
             VStack(spacing: 8) {
@@ -548,6 +553,17 @@ struct AddressCaptureScreen: View {
                     USButton("Cancel", variant: .ghost, size: .default) { model.cancel() }
                 }
             }
+        }
+    }
+
+    /// The art above the title: the address on its intro and typed entry,
+    /// the map search before any suggestion. None once the map or the
+    /// suggestions are showing (they need the room), nor on the lists.
+    static func illustration(for screen: AddressCaptureModel.Screen, mapShowing: Bool, hasSuggestions: Bool) -> AddressArt? {
+        switch screen {
+        case .intro, .typed: return .address
+        case .map: return mapShowing || hasSuggestions ? nil : .mapSearch
+        default: return nil
         }
     }
 

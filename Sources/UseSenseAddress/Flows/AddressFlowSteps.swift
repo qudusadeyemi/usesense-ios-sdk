@@ -476,6 +476,7 @@ final class AddressRunHandler: FlowStepRunHandler {
             secondaryTitle: "Cancel",
             brandColor: USColors.primary,
             branding: runner.brandingHeader,
+            illustration: CaptureExplanationView.checkInArt,
             note: takeRefusalNotice(),
             onPrimary: { [weak self] in self?.startCheckIn(spec: spec) },
             onSecondary: { [weak self] in

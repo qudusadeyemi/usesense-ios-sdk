@@ -17,6 +17,8 @@ struct CaptureExplanationView: View {
     let secondaryTitle: String?
     let brandColor: Color
     let branding: USBrandingHeader?
+    /// The art above the title, scaled to the room the page has.
+    var illustration: AddressArt? = nil
     /// A status line under the bullets (why no photo can be taken).
     var note: String? = nil
     /// The primary button shows progress and ignores taps.
@@ -26,29 +28,32 @@ struct CaptureExplanationView: View {
 
     var body: some View {
         USScreenScaffold(branding: branding) {
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(title)
-                        .font(.usDisplay(24, .bold))
-                        .foregroundColor(USColors.foreground)
-                        .accessibilityAddTraits(.isHeader)
-                    Text(message)
-                        .font(.usBody(15))
-                        .foregroundColor(USColors.mutedForeground)
-                        .fixedSize(horizontal: false, vertical: true)
-                    ForEach(bullets, id: \.self) { text in
-                        HStack(alignment: .top, spacing: 10) {
-                            Text("\u{2022}").foregroundColor(brandColor).accessibilityHidden(true)
-                            Text(text).font(.usBody(15)).foregroundColor(USColors.foreground).fixedSize(horizontal: false, vertical: true)
+            GeometryReader { room in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        AddressIllustrationHeader(name: illustration, available: room.size.height)
+                        Text(title)
+                            .font(.usDisplay(24, .bold))
+                            .foregroundColor(USColors.foreground)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(message)
+                            .font(.usBody(15))
+                            .foregroundColor(USColors.mutedForeground)
+                            .fixedSize(horizontal: false, vertical: true)
+                        ForEach(bullets, id: \.self) { text in
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("\u{2022}").foregroundColor(brandColor).accessibilityHidden(true)
+                                Text(text).font(.usBody(15)).foregroundColor(USColors.foreground).fixedSize(horizontal: false, vertical: true)
+                            }
+                            .accessibilityElement(children: .combine)
                         }
-                        .accessibilityElement(children: .combine)
+                        if let note {
+                            Text(note).font(.usBody(14)).foregroundColor(USColors.criticalText).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    if let note {
-                        Text(note).font(.usBody(14)).foregroundColor(USColors.criticalText).fixedSize(horizontal: false, vertical: true)
-                    }
+                    .padding(.top, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.top, 4)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         } footer: {
             VStack(spacing: 8) {
@@ -59,6 +64,13 @@ struct CaptureExplanationView: View {
             }
         }
     }
+}
+
+extension CaptureExplanationView {
+    /// The art on the check-in, door and location-blocked explanations.
+    static let checkInArt = AddressArt.checkIn
+    static let doorArt = AddressArt.door
+    static let locationBlockedArt = AddressArt.location
 }
 
 // MARK: - Door photos (9.6)
@@ -143,6 +155,7 @@ struct DoorPhotoScreen: View {
                 secondaryTitle: model.offersContinueWithoutPhotos ? (model.cameraError == .denied ? "Open Settings" : nil) : "Cancel",
                 brandColor: brandColor,
                 branding: branding,
+                illustration: CaptureExplanationView.doorArt,
                 note: model.offersContinueWithoutPhotos ? model.status : nil,
                 onPrimary: model.offersContinueWithoutPhotos ? onContinue : onExplained,
                 onSecondary: model.offersContinueWithoutPhotos ? (model.cameraError == .denied ? openSettings : nil) : onDecline
@@ -232,6 +245,7 @@ extension CaptureExplanationView {
             secondaryTitle: "Back",
             brandColor: USColors.primary,
             branding: branding,
+            illustration: locationBlockedArt,
             onPrimary: {
                 if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
             },

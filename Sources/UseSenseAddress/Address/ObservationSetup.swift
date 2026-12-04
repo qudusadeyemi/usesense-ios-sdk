@@ -290,9 +290,34 @@ enum ObservationSetupCopy {
         let bullets: [String]
         let primary: String
         let secondary: String?
+        /// The art above the title (AddressIllustrationData).
+        var illustration: AddressArt? = nil
     }
 
     static func page(_ screen: ObservationSetupFlow.Screen, profile: String) -> Page {
+        var page = words(screen, profile: profile)
+        page.illustration = illustration(screen)
+        return page
+    }
+
+    static func illustration(_ screen: ObservationSetupFlow.Screen) -> AddressArt {
+        switch screen {
+        case .explain: return .address
+        case .whenInUse: return .location
+        case .always: return .locationAlways
+        case .precision: return .precise
+        case .motion: return .motion
+        case .notifications: return .reminders
+        case .keepWorking: return .overnight
+        case .slot: return .usualTimes
+        case .failed: return .error
+        case .working: return .settingUp
+        case .done(let route): return route == "passive" ? .allSet : .checkInInstead
+        case .ended: return .ended
+        }
+    }
+
+    private static func words(_ screen: ObservationSetupFlow.Screen, profile: String) -> Page {
         let place = profile == "shop" ? "your shop" : "home"
         let nights = profile == "shop" ? "a few trading days" : "a few nights"
         switch screen {
@@ -437,6 +462,7 @@ struct ObservationSetupView: View {
             secondaryTitle: page.secondary,
             brandColor: USColors.primary,
             branding: model.branding,
+            illustration: page.illustration,
             note: model.slotNote,
             isBusy: model.screen == .working,
             onPrimary: { model.answer(.primary) },
