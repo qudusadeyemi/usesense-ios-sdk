@@ -2,13 +2,34 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>ai.usesense.address.refresh</string>
+		<string>ai.usesense.address.upload</string>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>senseexample</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Sense needs camera access to verify your identity.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>To confirm your address over a few nights, we check now and then, in the background, whether your phone is at home. This stops when the check ends.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Confirms you are at the address you gave, so we can verify it.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Sense needs microphone access for voice verification.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>Sense uses motion data to improve verification accuracy.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
 </dict>
 </plist>
