@@ -12,10 +12,12 @@ name: Release
 # Each `pod trunk push` lints first, so a misconfiguration FAILS the release
 # rather than publishing a broken pod.
 #
-# UseSenseAR (the optional door scan) is never pushed to CocoaPods Trunk,
-# which is read-only from 2026-12-02. It ships as UseSenseAR.xcframework.zip
-# on the GitHub release and as the SwiftPM product; UseSenseAR.podspec is
-# consumed from this repository by `:git`/`:tag` or `:path` (README).
+# UseSenseAddress (the optional Human at Address module) and UseSenseAR (its
+# optional door scan) are never pushed to CocoaPods Trunk, which is read-only
+# from 2026-12-02. They ship as UseSenseAddress.xcframework.zip and
+# UseSenseAR.xcframework.zip on the GitHub release and as SwiftPM products;
+# their podspecs are consumed from this repository by `:git`/`:tag` or
+# `:path` (README).
 on:
   push:
     tags:
@@ -110,6 +112,37 @@ jobs:
           name: UseSenseSDK-xcframework
           path: build/UseSenseSDK.xcframework.zip
 
+      # The optional Human at Address module (UseSenseAddress), the only
+      # framework linking CoreLocation, MapKit, BackgroundTasks and
+      # UserNotifications.
+      - name: Archive UseSenseAddress (device and simulator)
+        run: |
+          for dest in "generic/platform=iOS:address-ios" "generic/platform=iOS Simulator:address-sim"; do
+            xcodebuild archive \
+              -project XCFrameworkBuild/UseSenseSDK.xcodeproj \
+              -scheme UseSenseAddress \
+              -configuration Release \
+              -destination "${dest%%:*}" \
+              -archivePath "build/${dest##*:}.xcarchive" \
+              SKIP_INSTALL=NO \
+              BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+              CODE_SIGNING_ALLOWED=NO
+          done
+
+      - name: Create and zip UseSenseAddress XCFramework
+        run: |
+          xcodebuild -create-xcframework \
+            -framework build/address-ios.xcarchive/Products/Library/Frameworks/UseSenseAddress.framework \
+            -framework build/address-sim.xcarchive/Products/Library/Frameworks/UseSenseAddress.framework \
+            -output build/UseSenseAddress.xcframework
+          cd build && zip -r UseSenseAddress.xcframework.zip UseSenseAddress.xcframework
+
+      - name: Upload UseSenseAddress artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UseSenseAddress-xcframework
+          path: build/UseSenseAddress.xcframework.zip
+
       # The optional door scan (UseSenseAR), the only framework linking ARKit.
       - name: Archive UseSenseAR (device and simulator)
         run: |
@@ -152,6 +185,11 @@ jobs:
         with:
           name: UseSenseSDK-xcframework
           path: build/
+      - name: Download UseSenseAddress XCFramework
+        uses: actions/download-artifact@v4
+        with:
+          name: UseSenseAddress-xcframework
+          path: build/
       - name: Download UseSenseAR XCFramework
         uses: actions/download-artifact@v4
         with:
@@ -170,6 +208,7 @@ jobs:
           generate_release_notes: true
           files: |
             build/UseSenseSDK.xcframework.zip
+            build/UseSenseAddress.xcframework.zip
             build/UseSenseAR.xcframework.zip
             build/UseSenseMediaPipe.xcframeworks.zip
         env:

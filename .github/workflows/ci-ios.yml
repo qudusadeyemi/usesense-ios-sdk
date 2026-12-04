@@ -79,8 +79,10 @@ jobs:
 
       - name: Run tests
         run: |
+          # The package scheme: the core's tests, UseSenseAddress's and
+          # UseSenseAR's.
           xcodebuild test \
-            -scheme UseSenseSDK \
+            -scheme UseSenseSDK-Package \
             -destination 'platform=iOS Simulator,name=${{ steps.sim.outputs.name }}' \
             -skipPackagePluginValidation \
             CODE_SIGNING_ALLOWED=NO

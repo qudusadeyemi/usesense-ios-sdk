@@ -90,9 +90,58 @@ targets:
           - "@executable_path/Frameworks"
           - "@loader_path/Frameworks"
 
+  # Optional Human at Address (UseSenseAddress): address capture, check-ins,
+  # door photos, visits and background observation. The only framework that
+  # links CoreLocation, MapKit, BackgroundTasks and UserNotifications.
+  # Shipped as UseSenseAddress.xcframework next to UseSenseSDK's; an app that
+  # adds it also embeds UseSenseSDK.framework.
+  UseSenseAddress:
+    type: framework
+    platform: iOS
+    info:
+      path: Generated/UseSenseAddress-Info.plist
+      properties:
+        CFBundleIdentifier: ai.usesense.address
+        CFBundleName: UseSenseAddress
+        CFBundleDisplayName: UseSenseAddress
+        CFBundleShortVersionString: "4.14.1"
+        CFBundleVersion: "1"
+        CFBundlePackageType: FMWK
+        CFBundleExecutable: UseSenseAddress
+        CFBundleInfoDictionaryVersion: "6.0"
+        NSHumanReadableCopyright: "Copyright © 2026 UseSense. All rights reserved."
+        MinimumOSVersion: "15.0"
+    sources:
+      - path: ../Sources/UseSenseAddress
+        excludes:
+          - "Resources/**"
+      - path: ../Sources/UseSenseAddress/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    dependencies:
+      - target: UseSenseSDK
+        embed: false
+      - sdk: CoreLocation.framework
+      - sdk: MapKit.framework
+      - sdk: BackgroundTasks.framework
+      - sdk: UserNotifications.framework
+      - sdk: libsqlite3.tbd
+    settings:
+      base:
+        PRODUCT_NAME: UseSenseAddress
+        PRODUCT_MODULE_NAME: UseSenseAddress
+        PRODUCT_BUNDLE_IDENTIFIER: ai.usesense.address
+        MARKETING_VERSION: "4.14.1"
+        CURRENT_PROJECT_VERSION: "1"
+        INSTALL_PATH: "/Library/Frameworks"
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+
   # Optional door scan (Human at Address Phase 2b): the only framework that
   # links ARKit. Shipped as UseSenseAR.xcframework next to UseSenseSDK's; an
-  # app that adds it also embeds UseSenseSDK.framework.
+  # app that adds it also embeds UseSenseSDK.framework and
+  # UseSenseAddress.framework.
   UseSenseAR:
     type: framework
     platform: iOS
@@ -117,6 +166,8 @@ targets:
         buildPhase: resources
     dependencies:
       - target: UseSenseSDK
+        embed: false
+      - target: UseSenseAddress
         embed: false
       - sdk: ARKit.framework
     settings:
