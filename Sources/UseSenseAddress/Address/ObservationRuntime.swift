@@ -207,7 +207,7 @@ final class ObservationRuntime: NSObject {
                 await wake(trigger: device.isActive ? "foreground" : "periodic")
             } else {
                 await burstTimer(ObservationWire.maxBurstSeconds)
-                if launchHeartbeatDue { await sendLaunchHeartbeats(fix: nil) }
+                if launchHeartbeatDue, await sendLaunchHeartbeats(fix: nil) { await uploadAll() }
             }
         }
     }
@@ -284,6 +284,8 @@ final class ObservationRuntime: NSObject {
         }
         w.stopped = false
         w.haltedToken = nil
+        w.haltedAt = nil
+        w.refusals = 0
         tokens.save(AddressToken(token: answer.token, tokenType: "observation", windowId: w.windowId, expiresAt: answer.tokenExpiresAt,
                                  firstSeenAt: now(), apiBaseURL: apiBaseURL.absoluteString))
         state.windows.removeAll { $0.windowId == w.windowId }
@@ -390,7 +392,7 @@ final class ObservationRuntime: NSObject {
         }
         let wanted = collecting.contains { allows($0, trigger: trigger, windowId: windowId) }
         guard wanted || (launchHeartbeatDue && collecting.contains { !$0.isPastCollection(t) && ($0.collectFrom ?? t) <= t }) else {
-            if launchHeartbeatDue { await sendLaunchHeartbeats(fix: nil) }
+            if launchHeartbeatDue, await sendLaunchHeartbeats(fix: nil) { await uploadAll() }
             return
         }
         guard manager.authorization == .always || manager.authorization == .whenInUse else {
@@ -531,23 +533,48 @@ final class ObservationRuntime: NSObject {
     }
 
     /// Every launch or relaunch, once per window (the server takes one per
-    /// window per minute).
-    func sendLaunchHeartbeats(fix: ObservationFix?) async {
+    /// window per minute). A refused token gets this one try whatever its
+    /// backoff. True when a refused token was taken again (its queue may go).
+    @discardableResult
+    func sendLaunchHeartbeats(fix: ObservationFix?) async -> Bool {
         launchHeartbeatDue = false
         let t = now()
+        var recovered = false
         for w in collecting {
             if let last = w.lastHeartbeatAt, t.timeIntervalSince(last) < 60 { continue }
-            guard let token = usableToken(w), let base = URL(string: token.apiBaseURL),
+            guard let token = usableToken(w, launch: true), let base = URL(string: token.apiBaseURL),
                   let request = ObservationClient.heartbeatRequest(base: base, token: token.token, windowId: w.windowId,
                                                                    heartbeat: heartbeat(for: w, fix: (w.collectFrom ?? t) <= t ? fix : nil)) else { continue }
+            let wasHalted = w.haltedToken == token.token
             update(w.windowId) { $0.lastHeartbeatAt = t }
             await handle(await client.send(request), windowId: w.windowId, token: token, batch: nil)
+            if wasHalted && window(w.windowId)?.haltedToken == nil { recovered = true }
         }
+        return recovered
     }
 
-    private func usableToken(_ w: ObservationWindow) -> AddressToken? {
-        guard let token = tokens.load(windowId: w.windowId), token.token != w.haltedToken else { return nil }
-        return token
+    /// The window's token, or nil while it may not be used: a refused token
+    /// waits out its backoff (not on a launch) and is never tried again
+    /// once it has expired.
+    private func usableToken(_ w: ObservationWindow, launch: Bool = false) -> AddressToken? {
+        guard let token = tokens.load(windowId: w.windowId) else { return nil }
+        guard token.token == w.haltedToken else { return token }
+        if let expires = token.expiresAt, expires <= now() { return nil }
+        if launch { return token }
+        return now() >= refusedRetryAt(w) ? token : nil
+    }
+
+    /// When a refused token is tried again. A halt stored before `haltedAt`
+    /// existed is tried at once.
+    private func refusedRetryAt(_ w: ObservationWindow) -> Date {
+        guard let at = w.haltedAt else { return .distantPast }
+        return at.addingTimeInterval(ObservationBackoff.refusedDelay(refusals: w.refusals))
+    }
+
+    /// The window's token was refused and nothing newer has come.
+    private func isRefused(_ w: ObservationWindow) -> Bool {
+        guard let halted = w.haltedToken else { return false }
+        return tokens.load(windowId: w.windowId)?.token == halted
     }
 
     // MARK: Upload (sections 4, 6, 10)
@@ -569,7 +596,12 @@ final class ObservationRuntime: NSObject {
                 } else {
                     batch = await freeze(w, queue: queue)
                 }
-                guard let batch else { break }
+                guard let batch else {
+                    // A refused token due another try with nothing queued:
+                    // a heartbeat asks whether it is taken again.
+                    if w.haltedToken == token.token { await probe(w, token: token, base: base) }
+                    break
+                }
                 // One batch per window per 10 seconds; a few per wake, the
                 // rest from the upload task (the background time is short).
                 if let last = w.lastUploadAt, now().timeIntervalSince(last) < TimeInterval(w.minIntervalSeconds) {
@@ -584,6 +616,15 @@ final class ObservationRuntime: NSObject {
     }
 
     static let batchesPerWake = 3
+
+    /// One heartbeat with a refused token whose backoff is over.
+    private func probe(_ w: ObservationWindow, token: AddressToken, base: URL) async {
+        let t = now()
+        if let last = w.lastHeartbeatAt, t.timeIntervalSince(last) < 60 { return }
+        guard let request = ObservationClient.heartbeatRequest(base: base, token: token.token, windowId: w.windowId, heartbeat: heartbeat(for: w)) else { return }
+        update(w.windowId) { $0.lastHeartbeatAt = t }
+        await handle(await client.send(request), windowId: w.windowId, token: token, batch: nil)
+    }
 
     /// One batch: gzip of the exact body, its assertion, the answer applied.
     private func send(_ batch: QueuedBatch, token: AddressToken, base: URL) async -> Bool {
@@ -646,14 +687,28 @@ final class ObservationRuntime: NSObject {
         switch outcome {
         case .ok(let envelope):
             if let batch { queue?.acknowledge(batchId: batch.batchId) }
-            update(windowId) { $0.failures = 0; $0.nextUploadAt = nil; $0.batchReadingLimit = nil }
+            update(windowId) {
+                $0.failures = 0; $0.nextUploadAt = nil; $0.batchReadingLimit = nil
+                $0.haltedToken = nil; $0.haltedAt = nil; $0.refusals = 0
+            }
             if let envelope { await apply(envelope, windowId: windowId) }
             // After a stop the rest of the queue still goes (section 9).
             return true
         case .unauthorized:
-            // Keep the queue; wait for a new token (a check-in link, or the
-            // host reopening the run).
-            update(windowId) { $0.haltedToken = token.token }
+            // Keep the queue. A 401 can pass (a proxy, a deploy): the token
+            // is tried again after a backoff, on every launch, or replaced
+            // by a new one (a check-in link, the host reopening the run).
+            let t = now()
+            var refusals = 0
+            update(windowId) {
+                if $0.haltedToken != token.token { $0.refusals = 0 }
+                $0.haltedToken = token.token
+                $0.haltedAt = t
+                $0.refusals += 1
+                refusals = $0.refusals
+            }
+            let at = t.addingTimeInterval(ObservationBackoff.refusedDelay(refusals: refusals))
+            if token.expiresAt.map({ at < $0 }) ?? true { scheduleUpload(at: at) }
             return false
         case .windowEnded:
             queue?.deleteWindow(windowId)
@@ -816,9 +871,14 @@ final class ObservationRuntime: NSObject {
 
     // MARK: Status
 
+    /// The not-working reason while the server refuses this phone's token
+    /// (401): nothing goes up until it is taken again or replaced.
+    nonisolated static let tokenRefusedReason = "This phone can't send your address check right now. We'll keep trying. If this stays, open the latest message about your address check."
+
     func status(windowId: String?) -> (route: String?, health: String?, collecting: Bool, notWorking: String?) {
         guard let id = windowId, let w = window(id) else { return (nil, nil, false, nil) }
-        let reason = w.isCollecting ? permissions().notWorkingReason : nil
+        var reason = w.isCollecting ? permissions().notWorkingReason : nil
+        if reason == nil && w.isCollecting && isRefused(w) { reason = Self.tokenRefusedReason }
         return (w.route, w.health, w.isCollecting, reason)
     }
 }

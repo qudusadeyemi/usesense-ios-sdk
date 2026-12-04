@@ -193,7 +193,8 @@ public struct ObservationStatus: Sendable, Equatable {
     /// Background collection is running for the window on this phone.
     public internal(set) var isCollecting: Bool = false
     /// Why the background check cannot work on this phone (location set to
-    /// While Using, Precise Location off), in the person's words.
+    /// While Using, Precise Location off, or the server refusing this
+    /// phone's token for now), in the person's words.
     public internal(set) var notWorkingReason: String? = nil
 }
 
@@ -1414,7 +1415,8 @@ struct AddressProgressScreen: View {
             card {
                 // SDK-21: while-in-use or approximate counts as not working.
                 Text(notWorking ?? health.text).font(.usBody(15)).foregroundColor(USColors.foreground)
-                if health.needsFix || notWorking != nil {
+                // A refused token is not fixed in Settings.
+                if health.needsFix || (notWorking != nil && notWorking != ObservationRuntime.tokenRefusedReason) {
                     USButton("Fix settings", variant: .secondary, size: .small, fullWidth: false) { model.openSettings() }
                 }
             }

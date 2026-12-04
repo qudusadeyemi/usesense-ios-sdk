@@ -350,6 +350,7 @@ final class ObservationWireTests: XCTestCase {
         w.collectFrom = at("2026-12-01T00:00:00Z"); w.collectUntil = at("2026-12-08T00:00:00Z"); w.lastUploadAt = at("2026-12-02T00:00:00Z")
         w.dailyPeriod = DailyPeriod(start: "21:00", end: "06:00"); w.geofence = ObservationGeofence(lat: 6.6, lng: 3.35, radiusM: 150, outerRadiusM: nil)
         w.pepper = "p"; w.radioWifi = true; w.activityConsented = true; w.haltedToken = "obs_x"; w.batchReadingLimit = 7; w.failures = 2
+        w.haltedAt = Date(timeIntervalSince1970: 1_800_000_000); w.refusals = 3
         let store = ObservationStateStore(storage: InMemoryAddressSecretStorage())
         store.save(ObservationState(windows: [w], monitoring: ObservationMonitoring(region: true, visit: true, significantChange: false)))
         let loaded = store.load()
@@ -1135,6 +1136,111 @@ final class ObservationRuntimeTests: XCTestCase {
         XCTAssertEqual(http.batches.count, 2)
         XCTAssertEqual(http.batches.last?.value(forHTTPHeaderField: "Authorization"), "Bearer obs_new")
         XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+    }
+
+    /// A 401 can pass (a proxy, a deploy): the same token is tried again
+    /// after 15 minutes, the upload task is asked for then, the queue is
+    /// kept throughout, the status says why nothing goes, and a 200 clears it.
+    func test_401_retriedAfterBackoff_thenOkClears() async throws {
+        let r = await queuedRuntime()
+        http.answers = [(401, ["error": "unauthorized", "code": "token_invalid"])]
+        await r.uploadAll()
+        let halted = try XCTUnwrap(r.window("w1"))
+        XCTAssertEqual(halted.haltedToken, "obs_abc")
+        XCTAssertEqual(halted.haltedAt, now)
+        XCTAssertEqual(halted.refusals, 1)
+        XCTAssertEqual(scheduler.pending[ObservationCapability.uploadTaskId] ?? nil, now.addingTimeInterval(900), "the upload task wakes for the retry")
+        XCTAssertEqual(r.status(windowId: "w1").notWorking, ObservationRuntime.tokenRefusedReason)
+        XCTAssertEqual(queue.depth(windowId: "w1"), 1, "the queue is kept")
+
+        now = now.addingTimeInterval(899)
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 1, "not before the backoff")
+
+        now = now.addingTimeInterval(2)
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 2)
+        XCTAssertEqual(http.batches.last?.value(forHTTPHeaderField: "Authorization"), "Bearer obs_abc", "the same token")
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+        let cleared = try XCTUnwrap(r.window("w1"))
+        XCTAssertNil(cleared.haltedToken)
+        XCTAssertNil(cleared.haltedAt)
+        XCTAssertEqual(cleared.refusals, 0)
+        XCTAssertNil(r.status(windowId: "w1").notWorking)
+    }
+
+    /// 401s in a row back off 15 minutes, 1 hour, 6 hours, then 24 hours.
+    func test_401_backoffGrows() async throws {
+        let r = await queuedRuntime()
+        var expected: [TimeInterval] = []
+        for delay: TimeInterval in [900, 3600, 21_600, 86_400, 86_400] {
+            http.answers = [(401, ["code": "token_invalid"])]
+            await r.uploadAll()
+            XCTAssertEqual(scheduler.pending[ObservationCapability.uploadTaskId] ?? nil, now.addingTimeInterval(delay))
+            expected.append(delay)
+            now = now.addingTimeInterval(delay)
+        }
+        XCTAssertEqual(r.window("w1")?.refusals, expected.count)
+        XCTAssertEqual(http.batches.count, expected.count, "one try per backoff")
+        XCTAssertEqual(queue.depth(windowId: "w1"), 1)
+        XCTAssertEqual(ObservationBackoff.refusedDelay(refusals: 0), 900)
+    }
+
+    /// Every launch or relaunch tries a refused token once, whatever its
+    /// backoff; the halt survives the relaunch (it is stored).
+    func test_401_launchRetriesAtOnce() async throws {
+        let first = await queuedRuntime()
+        http.answers = [(401, ["code": "token_invalid"])]
+        await first.uploadAll()
+        now = now.addingTimeInterval(60)
+
+        let r = runtime()
+        XCTAssertEqual(r.window("w1")?.haltedToken, "obs_abc", "stored")
+        XCTAssertEqual(r.window("w1")?.refusals, 1)
+        http.answers = [(401, ["code": "token_invalid"])]
+        await r.sendLaunchHeartbeats(fix: nil)
+        XCTAssertEqual(http.heartbeats.count, 1, "tried at launch inside the 15 minutes")
+        XCTAssertEqual(r.window("w1")?.refusals, 2)
+        XCTAssertEqual(scheduler.pending[ObservationCapability.uploadTaskId] ?? nil, now.addingTimeInterval(3600))
+
+        now = now.addingTimeInterval(120)
+        let relaunched = runtime()
+        let recovered = await relaunched.sendLaunchHeartbeats(fix: nil)
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(http.heartbeats.count, 2)
+        XCTAssertNil(relaunched.window("w1")?.haltedToken)
+        await relaunched.uploadAll()
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0, "the kept queue goes up")
+    }
+
+    /// A refused token that has expired is never tried again (nor
+    /// scheduled); the queue stays.
+    func test_401_expiredToken_stopsRetrying() async throws {
+        tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage(), now: { [weak self] in self?.now ?? Date() })
+        let r = await queuedRuntime()
+        tokens.save(AddressToken(token: "obs_abc", tokenType: "observation", windowId: "w1", expiresAt: now.addingTimeInterval(600),
+                                 firstSeenAt: now, apiBaseURL: "https://api.test"))
+        http.answers = [(401, ["code": "token_invalid"])]
+        await r.uploadAll()
+        XCTAssertNil(scheduler.pending[ObservationCapability.uploadTaskId] ?? nil, "no retry after the token expires")
+        now = now.addingTimeInterval(3600)
+        await r.uploadAll()
+        await r.sendLaunchHeartbeats(fix: nil)
+        XCTAssertEqual(http.batches.count, 1)
+        XCTAssertTrue(http.heartbeats.isEmpty)
+        XCTAssertEqual(queue.depth(windowId: "w1"), 1)
+    }
+
+    /// A refused token due a retry with nothing queued: a heartbeat asks.
+    func test_401_retryWithEmptyQueue_probesWithAHeartbeat() async throws {
+        let r = await queuedRuntime()
+        http.answers = [(401, ["code": "token_invalid"])]
+        await r.uploadAll()
+        queue.deleteWindow("w1")
+        now = now.addingTimeInterval(901)
+        await r.uploadAll()
+        XCTAssertEqual(http.heartbeats.count, 1)
+        XCTAssertNil(r.window("w1")?.haltedToken)
     }
 
     func test_400_dropsBatch_andReportsIt() async throws {

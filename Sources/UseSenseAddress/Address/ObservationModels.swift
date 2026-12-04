@@ -389,8 +389,14 @@ final class ObservationWindow {
     /// queue and pepper stay until the token stops working.
     var stopped = false
     var stopReason: String?
-    /// 401: uploads for this window wait for a new token (this one failed).
+    /// 401: this token was refused. A 401 can be passing (a proxy or a
+    /// deploy), so it is tried again after a backoff from `haltedAt`
+    /// (ObservationBackoff.refusedDelay), once on every launch, and never
+    /// after it expires; a new token or any 200 clears it.
     var haltedToken: String?
+    var haltedAt: Date?
+    /// 401s in a row for `haltedToken`.
+    var refusals = 0
     var health: String?
     var lastFixAt: Date?
     var lastBackgroundWakeAt: Date?
@@ -795,6 +801,13 @@ enum ObservationBackoff {
         guard failures > 0 else { return 0 }
         return min(3600, 60 * pow(2, Double(min(failures - 1, 10))))
     }
+
+    /// After `refusals` 401s in a row for one token: 15 minutes, 1 hour,
+    /// 6 hours, then every 24 hours.
+    static func refusedDelay(refusals: Int) -> TimeInterval {
+        let steps: [TimeInterval] = [900, 3600, 21_600, 86_400]
+        return steps[min(max(refusals, 1), steps.count) - 1]
+    }
 }
 
 // MARK: - Storage (plain JSON objects: smaller than Codable in the binary)
@@ -804,11 +817,11 @@ extension ObservationWindow {
         var d: [String: Any] = [
             "w": windowId, "p": profile, "r": route, "pm": periodMarginMinutes, "ss": stillSeconds, "pv": pepperVersion,
             "rw": radioWifi, "ac": activityConsented, "mr": maxReadings, "mc": maxCompressedBytes, "mi": minIntervalSeconds,
-            "st": stopped, "f": failures,
+            "st": stopped, "f": failures, "rf": refusals,
         ]
         let dates: [(String, Date?)] = [("cf", collectFrom), ("cu", collectUntil), ("ea", endsAt), ("lf", lastFixAt),
                                         ("lw", lastBackgroundWakeAt), ("lh", lastHeartbeatAt), ("lu", lastUploadAt),
-                                        ("la", lastActivityQueryAt), ("nu", nextUploadAt)]
+                                        ("la", lastActivityQueryAt), ("nu", nextUploadAt), ("hat", haltedAt)]
         for (k, v) in dates { if let v { d[k] = v.timeIntervalSince1970 } }
         let texts: [(String, String?)] = [("pe", pepper), ("sr", stopReason), ("ht", haltedToken), ("h", health),
                                           ("ds", dailyPeriod?.start), ("de", dailyPeriod?.end), ("tz", timeZone),
@@ -831,10 +844,10 @@ extension ObservationWindow {
         func int(_ k: String, _ v: Int) -> Int { (d[k] as? Int) ?? v }
         collectFrom = date("cf"); collectUntil = date("cu"); endsAt = date("ea"); lastFixAt = date("lf")
         lastBackgroundWakeAt = date("lw"); lastHeartbeatAt = date("lh"); lastUploadAt = date("lu")
-        lastActivityQueryAt = date("la"); nextUploadAt = date("nu")
+        lastActivityQueryAt = date("la"); nextUploadAt = date("nu"); haltedAt = date("hat")
         periodMarginMinutes = int("pm", 60); stillSeconds = int("ss", 900); pepperVersion = int("pv", 1)
         maxReadings = int("mr", 200); maxCompressedBytes = int("mc", 65_536); minIntervalSeconds = int("mi", 10)
-        failures = int("f", 0); batchReadingLimit = d["bl"] as? Int
+        failures = int("f", 0); refusals = int("rf", 0); batchReadingLimit = d["bl"] as? Int
         radioWifi = (d["rw"] as? Bool) ?? false; activityConsented = (d["ac"] as? Bool) ?? false; stopped = (d["st"] as? Bool) ?? false
         pepper = d["pe"] as? String; stopReason = d["sr"] as? String; haltedToken = d["ht"] as? String; health = d["h"] as? String
         timeZone = d["tz"] as? String; unannouncedSlotStart = d["us"] as? String; countdownId = d["ci"] as? String
