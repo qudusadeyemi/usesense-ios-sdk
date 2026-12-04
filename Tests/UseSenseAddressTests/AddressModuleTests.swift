@@ -500,11 +500,15 @@ final class AddressReminderTests: XCTestCase {
         XCTAssertTrue(center.added.isEmpty)
     }
 
-    func test_withPermission_replacesOnlyOurOwnPendingReminders() async throws {
-        let center = FakeCenter(status: .authorized, pending: ["ai.usesense.address.NT-FIRST-EVENING.win_0", "host.app.reminder"])
+    func test_withPermission_replacesOnlyThisWindowsPendingReminders() async throws {
+        let center = FakeCenter(status: .authorized, pending: [
+            "ai.usesense.address.NT-FIRST-EVENING.win_0", "ai.usesense.address.NT-CHECKIN-SLOT.20261202T1800Z.win_0",
+            "ai.usesense.address.NT-FIRST-EVENING.win_1", "ai.usesense.address.NT-CHECKIN-SLOT.20261202T1800Z.win_1", "host.app.reminder",
+        ])
         let added = await AddressReminderScheduler(center: center, calendar: utc).apply(plan, windowId: "win_1")
         XCTAssertEqual(added, 1)
-        XCTAssertEqual(center.removed, ["ai.usesense.address.NT-FIRST-EVENING.win_0"], "the host app's own are untouched")
+        XCTAssertEqual(center.removed, ["ai.usesense.address.NT-FIRST-EVENING.win_1", "ai.usesense.address.NT-CHECKIN-SLOT.20261202T1800Z.win_1"],
+                       "another window's reminders and the host app's own are untouched")
         let request = try XCTUnwrap(center.added.first)
         XCTAssertEqual(request.identifier, "ai.usesense.address.NT-FIRST-EVENING.win_1")
         XCTAssertNotNil(AddressReminderPlanner.link(fromUserInfo: request.content.userInfo))
@@ -512,6 +516,82 @@ final class AddressReminderTests: XCTestCase {
         XCTAssertEqual(trigger.dateComponents.hour, 18)
         XCTAssertEqual(trigger.dateComponents.minute, 30)
         XCTAssertFalse(trigger.repeats)
+    }
+
+    /// `upcoming_slots`: one reminder per slot, each with its own
+    /// identifier, so they live side by side.
+    func test_everyUpcomingSlotGetsItsOwnReminder() throws {
+        let now = at("2026-12-02T12:00:00Z")
+        let p = progress(next: ["kind": "check_in", "opens_at": "2026-12-02T18:00:00Z", "closes_at": "2026-12-02T21:00:00Z", "upcoming_slots": [
+            ["opens_at": "2026-12-02T10:00:00Z", "closes_at": "2026-12-02T13:00:00Z"], // open now: its reminder time has passed
+            ["opens_at": "2026-12-02T18:00:00Z", "closes_at": "2026-12-02T21:00:00Z"],
+            ["opens_at": "2026-12-03T18:00:00Z", "closes_at": "2026-12-03T21:00:00Z"],
+            ["opens_at": "2026-12-04T18:00:00.000Z", "closes_at": "2026-12-04T21:00:00.000Z"],
+        ]])
+        XCTAssertEqual(p.nextAction.upcomingSlots?.count, 4)
+        let plan = AddressReminderPlanner.plan(progress: p, firstSeenAt: at("2026-11-30T10:00:00Z"), now: now, calendar: utc)
+        XCTAssertEqual(plan.map(\.fireAt), [at("2026-12-02T18:00:00Z"), at("2026-12-03T18:00:00Z"), at("2026-12-04T18:00:00Z")])
+        XCTAssertEqual(plan.map { $0.identifier(windowId: "win_1") }, [
+            "ai.usesense.address.NT-CHECKIN-SLOT.20261202T1800Z.win_1",
+            "ai.usesense.address.NT-CHECKIN-SLOT.20261203T1800Z.win_1",
+            "ai.usesense.address.NT-CHECKIN-SLOT.20261204T1800Z.win_1",
+        ])
+        XCTAssertEqual(Set(plan.map { $0.identifier(windowId: "win_1") }).count, plan.count, "distinct identifiers")
+        XCTAssertTrue(plan.allSatisfy { AddressPrompt.parseLocal($0.link)?.windowId == "win_1" })
+        // Not after the token expires.
+        let short = AddressReminderPlanner.plan(progress: p, firstSeenAt: at("2026-11-30T10:00:00Z"), now: now,
+                                                tokenExpiresAt: at("2026-12-03T19:00:00Z"), calendar: utc)
+        XCTAssertEqual(short.map(\.fireAt), [at("2026-12-02T18:00:00Z"), at("2026-12-03T18:00:00Z")])
+        // An empty list from the server means no slot is left.
+        let none = progress(next: ["kind": "check_in", "opens_at": "2026-12-02T18:00:00Z", "upcoming_slots": [Any]()])
+        XCTAssertTrue(AddressReminderPlanner.plan(progress: none, firstSeenAt: at("2026-11-30T10:00:00Z"), now: now, calendar: utc).isEmpty)
+    }
+
+    /// A 05:00 to 08:00 morning slot: the reminder moves out of quiet hours
+    /// to 07:00 and still fits; a slot that closes before 07:00 gets none.
+    func test_upcomingSlots_quietHoursShift() {
+        let now = at("2026-12-02T12:00:00Z")
+        let p = progress(next: ["kind": "check_in", "upcoming_slots": [
+            ["opens_at": "2026-12-03T05:00:00Z", "closes_at": "2026-12-03T08:00:00Z"],
+            ["opens_at": "2026-12-03T22:00:00Z", "closes_at": "2026-12-04T01:00:00Z"],
+            ["opens_at": "2026-12-04T05:00:00Z", "closes_at": "2026-12-04T08:00:00Z"],
+        ]])
+        let plan = AddressReminderPlanner.plan(progress: p, firstSeenAt: at("2026-11-30T10:00:00Z"), now: now, calendar: utc)
+        XCTAssertEqual(plan.map(\.fireAt), [at("2026-12-03T07:00:00Z"), at("2026-12-04T07:00:00Z")])
+        XCTAssertEqual(plan.first?.identifier(windowId: "w"), "ai.usesense.address.NT-CHECKIN-SLOT.20261203T0500Z.w", "keyed by the slot's start")
+    }
+
+    /// Never more than 14 slot reminders a window, and never past the
+    /// app's 64 pending notifications.
+    func test_slotReminders_capped() async {
+        var slots: [[String: Any]] = []
+        let f = ISO8601DateFormatter()
+        for day in 0..<20 {
+            let opens = at("2026-12-02T18:00:00Z").addingTimeInterval(Double(day) * 86_400)
+            slots.append(["opens_at": f.string(from: opens), "closes_at": f.string(from: opens.addingTimeInterval(3 * 3600))])
+        }
+        let p = progress(confirmed: 1, next: ["kind": "check_in", "upcoming_slots": slots])
+        let plan = AddressReminderPlanner.plan(progress: p, firstSeenAt: at("2026-11-30T10:00:00Z"), now: at("2026-12-02T12:00:00Z"), calendar: utc)
+        XCTAssertEqual(plan.count, AddressReminderPlanner.maxSlotReminders)
+        let center = FakeCenter(status: .authorized, pending: (0..<60).map { "host.app.\($0)" })
+        let added = await AddressReminderScheduler(center: center, calendar: utc).apply(plan, windowId: "win_1")
+        XCTAssertEqual(added, 4, "only the room left under 64")
+        XCTAssertEqual(center.added.first?.identifier, "ai.usesense.address.NT-CHECKIN-SLOT.20261202T1800Z.win_1", "earliest first")
+    }
+
+    /// An old server sends no `upcoming_slots`: the next slot alone.
+    func test_withoutUpcomingSlots_theNextSlotAlone() {
+        let p = progress(next: ["kind": "check_in", "opens_at": "2026-12-02T18:00:00Z", "closes_at": "2026-12-02T21:00:00Z"])
+        XCTAssertNil(p.nextAction.upcomingSlots)
+        XCTAssertEqual(p.nextAction.slots, [AddressProgress.NextAction.Slot(opensAt: at("2026-12-02T18:00:00Z"), closesAt: at("2026-12-02T21:00:00Z"))])
+    }
+
+    func test_cancelWindow_leavesOtherWindows() async {
+        let center = FakeCenter(status: .authorized, pending: [
+            "ai.usesense.address.NT-CHECKIN-SLOT.20261202T1800Z.win_1", "ai.usesense.address.NT-CHECKIN-SLOT.20261202T1800Z.win_2", "host.app.reminder",
+        ])
+        await AddressReminderScheduler(center: center).cancel(windowId: "win_1")
+        XCTAssertEqual(center.removed, ["ai.usesense.address.NT-CHECKIN-SLOT.20261202T1800Z.win_1"])
     }
 
     func test_stoppingCancelsOnlyOurs() async {

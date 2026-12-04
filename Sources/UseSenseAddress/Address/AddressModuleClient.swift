@@ -132,12 +132,26 @@ struct AddressProgress: Equatable {
         let reason: String?
     }
     struct NextAction: Equatable {
+        struct Slot: Equatable {
+            let opensAt: Date
+            let closesAt: Date?
+        }
         let kind: String
         let opensAt: Date?
         let closesAt: Date?
         let availableNow: Bool
         /// Phase 2b: the door scan block, when the server offers one here.
         var scan: Data? = nil
+        /// `upcoming_slots` (check_in only): every check-in slot still to
+        /// end on the window's remaining dates, sorted, at most 14. Nil from
+        /// a server that does not send it.
+        var upcomingSlots: [Slot]? = nil
+
+        /// The slots to remind about: `upcoming_slots`, else the next one.
+        var slots: [Slot] {
+            if let upcomingSlots { return upcomingSlots }
+            return opensAt.map { [Slot(opensAt: $0, closesAt: closesAt)] } ?? []
+        }
     }
 
     let windowId: String
@@ -208,7 +222,13 @@ struct AddressProgress: Equatable {
                 opensAt: date(next["opens_at"]),
                 closesAt: date(next["closes_at"]),
                 availableNow: (next["available_now"] as? Bool) ?? false,
-                scan: UseSenseDoorScan.block(next["scan"])
+                scan: UseSenseDoorScan.block(next["scan"]),
+                upcomingSlots: (next["upcoming_slots"] as? [Any]).map { list in
+                    list.compactMap { item -> NextAction.Slot? in
+                        guard let o = item as? [String: Any], let opens = date(o["opens_at"]) else { return nil }
+                        return NextAction.Slot(opensAt: opens, closesAt: date(o["closes_at"]))
+                    }.sorted { $0.opensAt < $1.opensAt }
+                }
             ),
             headlineKey: r["headline_key"] as? String,
             stopCode: r["stop_code"] as? String,

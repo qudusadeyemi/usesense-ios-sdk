@@ -6,7 +6,7 @@
 //  prompt reaches the customer without the operator's push setup:
 //
 //    NT-FIRST-EVENING  18:30 on the first day           (device-scheduled)
-//    NT-CHECKIN-SLOT   when the next check-in slot opens
+//    NT-CHECKIN-SLOT   when each upcoming check-in slot opens
 //
 //  Both respect quiet hours (NT-4: nothing between 21:00 and 07:00) and both
 //  open the progress screen. Permission is asked only after our own screen
@@ -31,9 +31,15 @@ struct PlannedReminder: Equatable {
     let title: String
     let body: String
     let link: URL
+    /// Tells apart reminders of one template in one window (a check-in
+    /// slot's start); nil for a template sent once.
+    var key: String? = nil
 
-    /// One identifier per template and window, so planning again replaces.
-    func identifier(windowId: String) -> String { "\(AddressReminderPlanner.identifierPrefix)\(template).\(windowId)" }
+    /// One identifier per template, key and window, so planning again
+    /// replaces and the slots' reminders live side by side.
+    func identifier(windowId: String) -> String {
+        "\(AddressReminderPlanner.identifierPrefix)\(template)\(key.map { ".\($0)" } ?? "").\(windowId)"
+    }
 }
 
 enum AddressReminderPlanner {
@@ -44,6 +50,8 @@ enum AddressReminderPlanner {
     static let quietEndHour = 7
     static let firstEveningHour = 18
     static let firstEveningMinute = 30
+    /// Check-in slot reminders per window (the server sends at most 14).
+    static let maxSlotReminders = 14
 
     /// The deep link a notification of ours carries, or nil for anyone else's.
     static func link(fromUserInfo info: [AnyHashable: Any]) -> URL? {
@@ -113,22 +121,36 @@ enum AddressReminderPlanner {
             ))
         }
 
-        // NT-CHECKIN-SLOT: when the next slot opens, if it is still open by
-        // the time quiet hours allow a message.
-        if progress.nextAction.kind == "check_in", let opens = progress.nextAction.opensAt, opens > now {
-            let at = outsideQuietHours(opens, calendar: calendar)
-            if progress.nextAction.closesAt.map({ at < $0 }) ?? true {
+        // NT-CHECKIN-SLOT: when each upcoming slot opens, if it is still
+        // open by the time quiet hours allow a message. One per slot, so the
+        // reminders go on without the screen being opened again.
+        if progress.nextAction.kind == "check_in" {
+            var times = Set<Date>()
+            for slot in progress.nextAction.slots.sorted(by: { $0.opensAt < $1.opensAt }) {
+                let at = outsideQuietHours(slot.opensAt, calendar: calendar)
+                guard at > now, slot.closesAt.map({ at < $0 }) ?? true,
+                      tokenExpiresAt.map({ at < $0 }) ?? true, times.insert(at).inserted else { continue }
                 out.append(PlannedReminder(
                     template: "NT-CHECKIN-SLOT",
                     fireAt: at,
                     title: title,
                     body: checkInSlotBody(profile: progress.profile),
-                    link: AddressPrompt.link(notificationId: "local-check-in-slot", action: "check_in", windowId: progress.windowId)
+                    link: AddressPrompt.link(notificationId: "local-check-in-slot", action: "check_in", windowId: progress.windowId),
+                    key: slotKey(slot.opensAt)
                 ))
+                if times.count == maxSlotReminders { break }
             }
         }
         if let tokenExpiresAt { out.removeAll { $0.fireAt >= tokenExpiresAt } }
         return out
+    }
+
+    /// A slot's start in UTC, as in an identifier: `20261204T0400Z`.
+    static func slotKey(_ opensAt: Date) -> String {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC") ?? utc.timeZone
+        let c = utc.dateComponents([.year, .month, .day, .hour, .minute], from: opensAt)
+        return String(format: "%04d%02d%02dT%02d%02dZ", c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
     }
 }
 
@@ -186,14 +208,20 @@ final class AddressReminderScheduler {
         }
     }
 
-    /// Replaces this module's pending notifications with `plan`. Does
+    /// iOS keeps at most 64 pending notifications per app (the host's
+    /// included) and drops the rest silently.
+    static let pendingLimit = 64
+
+    /// Replaces this window's pending reminders, and only this window's,
+    /// with `plan`, earliest first while the app's 64 pending allow. Does
     /// nothing at all (and asks nothing) without permission.
     @discardableResult
     func apply(_ plan: [PlannedReminder], windowId: String) async -> Int {
         guard Self.canDeliver(await center.authorization()) else { return 0 }
-        await cancelAll()
+        await cancel(windowId: windowId)
+        let room = max(0, Self.pendingLimit - (await center.pendingIdentifiers().count))
         var added = 0
-        for reminder in plan {
+        for reminder in plan.sorted(by: { $0.fireAt < $1.fireAt }).prefix(room) {
             let content = UNMutableNotificationContent()
             content.title = reminder.title
             content.body = reminder.body
@@ -217,7 +245,8 @@ final class AddressReminderScheduler {
         if !theirs.isEmpty { center.removePending(theirs) }
     }
 
-    /// SDK-30: stopping cancels the module's notifications, and only those.
+    /// SDK-30: stopping cancels the module's notifications (every
+    /// window's), and only those. Planning one window never calls this.
     func cancelAll() async {
         let ours = await center.pendingIdentifiers().filter { $0.hasPrefix(AddressReminderPlanner.identifierPrefix) }
         if !ours.isEmpty { center.removePending(ours) }
