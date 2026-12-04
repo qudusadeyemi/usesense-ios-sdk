@@ -7,6 +7,20 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- **Human at Address is an optional module, `UseSenseAddress`.** Every
+  address step (location, address, check-in, door photos, observation
+  setup, agent visit), the progress screen, reminders and background
+  observation moved out of `UseSenseSDK` into the `UseSenseAddress` product
+  (SwiftPM), pod (from this repository) and `UseSenseAddress.xcframework`.
+  The core no longer links CoreLocation or MapKit and announces none of
+  these capabilities unless the module is registered: the server then sends
+  its fallbacks (a plain form for an address). The entry point is
+  `AddressCheck` (`register()`, `configure`, `open`, `status`, `stop`,
+  `clear`, `handle`); `configure` registers the module. The module carries
+  its own privacy manifest (location, fitness, photos, physical address);
+  the core's keeps the face, audio and document photo types. `UseSenseAR`
+  now depends on `UseSenseAddress`, and its `register()` registers the
+  address steps too.
 - **Capture screens read their theme from one observed store** instead of a
   SwiftUI `@Environment` property in each view. Same theme and the same
   re-theming on branding or appearance changes; the framework is about 85 KB
@@ -117,7 +131,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   without photos and sends `camera_error`.
 - **Consent screens** before any system prompt on these steps, recording
   `address.claim`, `address.check_in` and `address.door_capture`.
-- **`UseSenseAddress`, first cut**: `configure`, `status`, `handle(url:)`,
+- **`AddressCheck` (UseSenseAddress), first cut**: `configure`, `status`, `handle(url:)`,
   `handle(notificationResponse:)`, `open(from:)`, `stop`, and
   `ObservationStatus`. The token is kept in the Keychain only; the progress
   screen, "What's collected and how to stop", device-scheduled reminders
@@ -126,7 +140,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   window's token is already held). A check-in can be taken from the progress
   screen when one is open. No background location.
 - **Your app's own deep-link scheme (source-breaking within this release's
-  address module).** `UseSenseAddress.configure(apiBaseURL:)` is now
+  address module).** `AddressCheck.configure(apiBaseURL:)` is now
   `configure(deepLinkScheme:apiBaseURL:)`: pass the scheme your organisation
   set in Sense and your app registers in its Info.plist. `handle(url:)`
   accepts only links on that scheme, and the token exchange sends it.
@@ -140,7 +154,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   reading the run again). The SDK's own App Attest key is registered once
   per organisation. When no assertion can be made the check-in is sent
   without one; it never waits more than 10 seconds for it.
-- **`UseSenseAddress.clear(completion:)`**: forgets every token, the
+- **`AddressCheck.clear(completion:)`**: forgets every token, the
   install's exchange binding and the module's reminders, for sign-out.
   Nothing is sent to the server.
 - **One token per address check.** A link for another window is kept beside
