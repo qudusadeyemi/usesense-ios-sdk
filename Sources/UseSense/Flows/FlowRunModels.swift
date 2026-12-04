@@ -234,7 +234,12 @@ public enum PendingAction: Sendable, Equatable {
                 return .captureFace(toolId: raw["toolId"] as? String)
             case "document":
                 let category = (raw["documentCategory"] as? String) ?? "identity"
-                let types = (raw["documentTypes"] as? [String]) ?? []
+                // `documentType`: the one document already chosen (server
+                // proof of address), read as a one-type list, so it titles the
+                // primer and never shows a picker.
+                let listed = (raw["documentTypes"] as? [String]) ?? []
+                let single = (raw["documentType"] as? String).map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+                let types = listed.isEmpty && !single.isEmpty ? [single] : listed
                 let countries = (raw["issuingCountries"] as? [String]) ?? []
                 let camera = raw["camera"] as? String
                 let methodsRaw = (raw["captureMethods"] as? [String]) ?? []

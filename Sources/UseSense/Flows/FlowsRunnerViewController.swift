@@ -930,7 +930,11 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             present(host, animated: true)
         }
 
-        if !documentTypes.isEmpty {
+        // One type is a type already chosen (proof of address picks it on its
+        // Choose screen): straight to its primer, no one-item picker.
+        if documentTypes.count == 1 {
+            showPrimer(docType: documentTypes[0])
+        } else if !documentTypes.isEmpty {
             let typeHost = UIHostingController(rootView: DocumentTypeSelectView(
                 documentTypes: documentTypes,
                 brandColor: USColors.primary,
@@ -989,7 +993,10 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         let image = scan.pageCount > 0 ? scan.imageOfPage(at: 0) : nil
         controller.dismiss(animated: true) { [weak self] in
             guard let self, let image else { return }
-            self.presentDocumentConfirm(image: image, captureMethod: "camera") { [weak self] in self?.launchDocumentScanner() }
+            // VisionKit already showed the scan with Retake and Keep Scan, so a
+            // second "Use this photo?" screen was a tap for nothing: upload it.
+            // A picked photo still gets the confirm (a wrong pick is easy).
+            self.useDocument(image, captureMethod: "camera")
         }
     }
 
@@ -1046,27 +1053,29 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             brandColor: USColors.primary,
             branding: brandingHeader,
             onUse: { [weak self] in
-                self?.dismiss(animated: false) {
-                    guard let base64 = Self.encodeDocumentForUpload(image) else {
-                        // Encoding cannot fail for a real capture, but uploading
-                        // "" would have the server reject an empty document and
-                        // read to the subject as a mysterious rejection.
-                        self?.presentDocumentRetry(
-                            message: FlowCopyResolver.text(
-                                \.errors?.documentUnreadable,
-                                default: "We couldn't read that document. Please retake it."
-                            )
-                        )
-                        return
-                    }
-                    self?.uploadDocument(base64: base64, captureMethod: captureMethod)
-                }
+                self?.dismiss(animated: false) { self?.useDocument(image, captureMethod: captureMethod) }
             },
             onRetake: { [weak self] in self?.dismiss(animated: true) { retake() } },
             onUploadInstead: { [weak self] in self?.dismiss(animated: true) { self?.presentUploadPicker() } }
         ))
         host.modalPresentationStyle = .fullScreen
         present(host, animated: true)
+    }
+
+    /// Encode and upload a capture. Encoding cannot fail for a real capture,
+    /// but uploading "" would have the server reject an empty document and
+    /// read to the subject as a mysterious rejection.
+    private func useDocument(_ image: UIImage, captureMethod: String) {
+        guard let base64 = Self.encodeDocumentForUpload(image) else {
+            presentDocumentRetry(
+                message: FlowCopyResolver.text(
+                    \.errors?.documentUnreadable,
+                    default: "We couldn't read that document. Please retake it."
+                )
+            )
+            return
+        }
+        uploadDocument(base64: base64, captureMethod: captureMethod)
     }
 
     func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
