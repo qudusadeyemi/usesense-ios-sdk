@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import UseSenseSDK
+import UseSenseAddress
 
 // Public API base for creating flow runs and for the SDK Flow runner. Sandbox
 // vs production is selected by the API key plus the x-environment header.
@@ -165,7 +166,7 @@ struct ContentView: View {
             // "What's collected and how to stop" for the address check this
             // phone holds (reminders open the same screen).
             Button {
-                if let presenter = Self.topViewController() { UseSenseAddress.open(from: presenter) }
+                if let presenter = Self.topViewController() { AddressCheck.open(from: presenter) }
             } label: {
                 Label("Open address check", systemImage: "house")
                     .frame(maxWidth: .infinity, alignment: .leading)

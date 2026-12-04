@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import UserNotifications
 import UseSenseSDK
+import UseSenseAddress
 
 /// Background observation (Human at Address): the SDK must be configured in
 /// didFinishLaunching, before it returns, so a background relaunch for a
@@ -9,18 +10,21 @@ import UseSenseSDK
 final class ExampleAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        UseSenseAddress.configure(launchOptions: launchOptions,
-                                  deepLinkScheme: "senseexample",
-                                  apiBaseURL: URL(string: kApiBase),
-                                  accessWiFiInformation: false)
+        // The address steps (UseSenseAddress) in Flow runs; configure below
+        // registers them too.
+        AddressCheck.register()
+        AddressCheck.configure(launchOptions: launchOptions,
+                               deepLinkScheme: "senseexample",
+                               apiBaseURL: URL(string: kApiBase),
+                               accessWiFiInformation: false)
         UNUserNotificationCenter.current().delegate = self
         return true
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
-        if UseSenseAddress.handle(notificationResponse: response), let root = ContentView.topViewController() {
-            UseSenseAddress.open(from: root)
+        if AddressCheck.handle(notificationResponse: response), let root = ContentView.topViewController() {
+            AddressCheck.open(from: root)
         }
         done()
     }
@@ -44,10 +48,10 @@ struct UseSenseExampleApp: App {
             } else if CapturePreview.isEnabled {
                 CapturePreview()
             } else {
-                ContentView().onOpenURL { _ = UseSenseAddress.handle(url: $0) }
+                ContentView().onOpenURL { _ = AddressCheck.handle(url: $0) }
             }
             #else
-            ContentView().onOpenURL { _ = UseSenseAddress.handle(url: $0) }
+            ContentView().onOpenURL { _ = AddressCheck.handle(url: $0) }
             #endif
         }
     }
