@@ -1,4 +1,5 @@
 #if canImport(UIKit) && canImport(SwiftUI)
+import MapKit
 import SwiftUI
 import UIKit
 
@@ -8,7 +9,10 @@ import UIKit
 // builds: what we do with the address (the `address.claim` consent, PR-3),
 // country, place type, one region picker per picked level of the country
 // profile, the typed fields with live sanity nudges, shop hours, "Are you
-// there now?" and a confirm screen. Map search is not built (AC-13).
+// there now?" and a confirm screen. When the step offers map search (AC-13
+// to AC-16) and a search is available, the country and region screens give
+// way to one map screen: search, pick, move the pin. The pick prefills the
+// typed fields, and "Type my address instead" goes back to the pickers.
 //
 // The model holds every answer, so a server `invalid_input` re-render keeps
 // what the customer entered and jumps to the first screen with an error.
@@ -16,7 +20,7 @@ import UIKit
 @MainActor
 final class AddressCaptureModel: ObservableObject {
     enum Screen: Equatable {
-        case intro, country, placeType, region(Int), typed, hours, hereNow, confirm
+        case intro, country, placeType, region(Int), map, typed, hours, hereNow, confirm
     }
 
     struct Dependencies {
@@ -26,6 +30,8 @@ final class AddressCaptureModel: ObservableObject {
         var recordConsent: () async -> Void
         var submit: ([String: Any]) -> Void
         var cancel: () -> Void
+        /// Map search (AC-13). Nil: typed entry only.
+        var mapSearch: AddressMapSearching? = nil
         /// Main-actor closures: VoiceOver is posted to from the main thread
         /// only, through the announcer, whoever calls these.
         var announce: @MainActor (String) -> Void = { AccessibilityAnnouncer.announce($0) }
@@ -61,6 +67,16 @@ final class AddressCaptureModel: ObservableObject {
     @Published var errors: [String: String] = [:]
     @Published var isBusy = false
     @Published private(set) var loadError: String?
+    /// Map search is the entry in use (the step offers it and a search exists).
+    @Published private(set) var usesMap = false
+    @Published var mapQuery = "" {
+        didSet { if mapQuery != oldValue { deps.mapSearch?.update(query: mapQuery) } }
+    }
+    @Published private(set) var mapSuggestions: [AddressMapSuggestion] = []
+    /// The picked place, its pin where the customer left it. Sent with the
+    /// address even after a server fallback to the pickers.
+    @Published private(set) var mapPlace: AddressMapPlace?
+    @Published private(set) var mapResolving = false
 
     private var regionSearch: Task<Void, Never>?
     private var consentRecorded = false
@@ -76,6 +92,10 @@ final class AddressCaptureModel: ObservableObject {
         case .shop: placeType = .shop
         case .ask: placeType = nil
         }
+        if spec.offersMapSearch, let search = dependencies.mapSearch {
+            usesMap = true
+            search.onSuggestions = { [weak self] rows in self?.mapSuggestions = rows }
+        }
     }
 
     // MARK: Screens
@@ -83,11 +103,16 @@ final class AddressCaptureModel: ObservableObject {
     /// The screens of this step, in order, for the answers so far.
     var screens: [Screen] {
         var out: [Screen] = [.intro]
-        if spec.countries.count != 1 { out.append(.country) }
-        if spec.placeType == .ask { out.append(.placeType) }
-        // Before the profile is read, one picker stands for its levels.
-        let levels = profile.map { $0.pickedLevels.count } ?? 1
-        out.append(contentsOf: (0..<levels).map(Screen.region))
+        if usesMap {
+            if spec.placeType == .ask { out.append(.placeType) }
+            out.append(.map)
+        } else {
+            if spec.countries.count != 1 { out.append(.country) }
+            if spec.placeType == .ask { out.append(.placeType) }
+            // Before the profile is read, one picker stands for its levels.
+            let levels = profile.map { $0.pickedLevels.count } ?? 1
+            out.append(contentsOf: (0..<levels).map(Screen.region))
+        }
         out.append(.typed)
         if placeType?.needsOpeningHours == true { out.append(.hours) }
         if asksHereNow { out.append(.hereNow) }
@@ -225,6 +250,85 @@ final class AddressCaptureModel: ObservableObject {
         errors["region_ids"] = nil
     }
 
+    // MARK: Map search
+
+    /// Resolve a suggestion: the pin goes to the place, the country follows
+    /// it, and the typed fields are prefilled for the customer to check.
+    func pickSuggestion(_ suggestion: AddressMapSuggestion) {
+        guard let search = deps.mapSearch, !mapResolving else { return }
+        mapResolving = true
+        errors["map"] = nil
+        Task { [weak self] in
+            do {
+                let r = try await search.resolve(suggestion)
+                guard let self else { return }
+                self.mapResolving = false
+                self.applyMapPick(r)
+            } catch {
+                guard let self else { return }
+                self.mapResolving = false
+                self.errors["map"] = "We could not open that place. Try another result."
+                self.deps.announce(self.errors["map"]!)
+            }
+        }
+    }
+
+    func applyMapPick(_ r: AddressMapResolved) {
+        if r.place.country != country {
+            country = r.place.country
+            profile = nil
+            picks = []
+            // The typed screen's fields, labels and nudges follow the country.
+            let load = deps.loadProfile
+            let code = r.place.country
+            Task { [weak self] in
+                guard let p = try? await load(code) else { return }
+                guard let self, self.country == code, self.profile == nil else { return }
+                self.profile = p
+                self.picks = Array(repeating: nil, count: p.pickedLevels.count)
+            }
+        }
+        mapPlace = r.place
+        var next = fields
+        for (key, value) in r.fields where key != .directions { next[key] = value }
+        fields = next
+        mapSuggestions = []
+        errors["map"] = nil
+    }
+
+    /// The customer moved the map: the pin is its centre.
+    func movePin(latitude: Double, longitude: Double) {
+        guard mapPlace != nil else { return }
+        mapPlace?.latitude = latitude
+        mapPlace?.longitude = longitude
+    }
+
+    func searchAgain() {
+        mapPlace = nil
+        mapQuery = ""
+        mapSuggestions = []
+    }
+
+    /// "Type my address instead": the pickers, with nothing from the map.
+    func switchToTyped() {
+        usesMap = false
+        mapPlace = nil
+        errors["map"] = nil
+        enterPickers(errors: [:])
+    }
+
+    /// Into the country or region pickers, reading the profile on the way.
+    private func enterPickers(errors next: [String: String]) {
+        errors = next
+        if screens.contains(.country) && country == nil {
+            go(to: .country)
+        } else if let country, profile == nil {
+            Task { await loadProfile(country: country, then: .region(0)) }
+        } else {
+            go(to: .region(0))
+        }
+    }
+
     // MARK: Regions
 
     private func loadRegions(level: Int) {
@@ -278,6 +382,12 @@ final class AddressCaptureModel: ObservableObject {
         switch s {
         case .intro, .hereNow, .confirm:
             return nil
+        case .map:
+            guard let place = mapPlace else { return ["map": "Search for your address and pick it from the list."] }
+            if !spec.countries.isEmpty, !spec.countries.contains(place.country) {
+                return ["map": "This address is in \(countryName(place.country)), which this check does not cover."]
+            }
+            return nil
         case .country:
             return country == nil ? ["country": "Choose a country."] : nil
         case .placeType:
@@ -318,16 +428,22 @@ final class AddressCaptureModel: ObservableObject {
     func inputs() -> [String: Any]? {
         guard let country, let placeType else { return nil }
         let ids = picks.compactMap { $0?.id }
-        guard ids.count == picks.count, !ids.isEmpty else { return nil }
+        if usesMap {
+            // The server finds the chain from the pin (resolveMapRegions).
+            guard mapPlace != nil else { return nil }
+        } else {
+            guard ids.count == picks.count, !ids.isEmpty else { return nil }
+        }
         return AddressCaptureInputs.build(
             country: country,
-            regionIds: ids,
+            regionIds: usesMap ? [] : ids,
             placeType: placeType,
             fields: fields,
             openingHours: placeType.needsOpeningHours ? week : nil,
             hereNowConfig: spec.hereNow,
             hereNow: asksHereNow && hereNow,
-            sdkVersion: sdkVersion
+            sdkVersion: sdkVersion,
+            mapPlace: mapPlace
         )
     }
 
@@ -352,6 +468,14 @@ final class AddressCaptureModel: ObservableObject {
         errors = serverErrors
         guard !serverErrors.isEmpty else { return }
         let stage = serverErrors.keys.map(AddressCaptureInputs.stage(forErrorKey:)).min() ?? .confirm
+        if usesMap && (stage == .regions || stage == .country) {
+            // The server could not place the map pick: pick the regions, and
+            // keep the pin and the fields (the advance stays a map entry).
+            usesMap = false
+            enterPickers(errors: serverErrors)
+            if let first = serverErrors.values.first { deps.announce(first) }
+            return
+        }
         let target: Screen
         switch stage {
         case .country: target = screens.contains(.country) ? .country : .confirm
@@ -381,6 +505,7 @@ final class AddressCaptureModel: ObservableObject {
             out.append(("Place", v))
         }
         out.append(("Country", countryName(country)))
+        if let mapPlace { out.append(("On the map", mapPlace.summary)) }
         for (i, pick) in picks.enumerated() {
             if let pick { out.append((levelLabel(i), pick.name)) }
         }
@@ -439,6 +564,7 @@ struct AddressCaptureScreen: View {
         case .country: countryScreen
         case .placeType: placeTypeScreen
         case .region(let i): regionScreen(i)
+        case .map: mapScreen
         case .typed: typedScreen
         case .hours: hoursScreen
         case .hereNow: hereNowScreen
@@ -577,6 +703,62 @@ struct AddressCaptureScreen: View {
         }
     }
 
+    // MARK: Map search (AC-13 to AC-16)
+
+    private var mapScreen: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let place = model.mapPlace {
+                title("Is the pin on your door?", "Move the map until the pin sits on your entrance. You can fix the address details next.")
+                AddressPinMap(
+                    latitude: place.latitude,
+                    longitude: place.longitude,
+                    brandColor: brandColor,
+                    onMove: { model.movePin(latitude: $0, longitude: $1) }
+                )
+                .frame(height: 280)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityLabel("Map. The pin is at the centre.")
+                Text(place.summary).font(.usBody(15)).foregroundColor(USColors.foreground).fixedSize(horizontal: false, vertical: true)
+                errorText("map")
+                USButton("Search again", variant: .secondary, size: .small, fullWidth: false) { model.searchAgain() }
+            } else {
+                title("Find your address", "Search for your street, building or a place next to it.")
+                errorText("map")
+                USTextField(text: $model.mapQuery, label: "Search", placeholder: "For example: 12 Allen Avenue")
+                if model.mapResolving {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Opening the place...").font(.usBody(13.5)).foregroundColor(USColors.mutedForeground)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                LazyVStack(spacing: 8) {
+                    ForEach(model.mapSuggestions) { row in
+                        Button { model.pickSuggestion(row) } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(row.title).font(.usBody(15)).foregroundColor(USColors.foreground)
+                                if !row.subtitle.isEmpty {
+                                    Text(row.subtitle).font(.usBody(12.5)).foregroundColor(USColors.mutedForeground)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(USColors.card)
+                            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(USColors.border, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+            if model.spec.offersTypedEntry {
+                USButton("Type my address instead", variant: .ghost, size: .small, fullWidth: false) { model.switchToTyped() }
+            }
+        }
+    }
+
     private func textBinding(_ field: AddressTextField) -> Binding<String> {
         Binding(get: { model.fields[field] ?? "" }, set: { model.fields[field] = $0 })
     }
@@ -677,6 +859,41 @@ struct AddressCaptureScreen: View {
                 .font(.usBody(13.5))
                 .foregroundColor(USColors.mutedForeground)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+/// A map centred on the pick with a fixed pin in the middle: the customer
+/// moves the map, and the centre is the pin (AC-15: "the pin they left").
+/// Apple's attribution and legal link are drawn by the map itself.
+private struct AddressPinMap: View {
+    let latitude: Double
+    let longitude: Double
+    let brandColor: Color
+    let onMove: (Double, Double) -> Void
+    @State private var region: MKCoordinateRegion
+
+    init(latitude: Double, longitude: Double, brandColor: Color, onMove: @escaping (Double, Double) -> Void) {
+        self.latitude = latitude
+        self.longitude = longitude
+        self.brandColor = brandColor
+        self.onMove = onMove
+        _region = State(initialValue: MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+            span: MKCoordinateSpan(latitudeDelta: 0.002, longitudeDelta: 0.002)
+        ))
+    }
+
+    var body: some View {
+        ZStack {
+            Map(coordinateRegion: Binding(
+                get: { region },
+                set: { region = $0; onMove($0.center.latitude, $0.center.longitude) }
+            ))
+            Image(systemName: "mappin")
+                .font(.system(size: 34, weight: .semibold))
+                .foregroundColor(brandColor)
+                .offset(y: -17)
+                .accessibilityHidden(true)
         }
     }
 }

@@ -793,9 +793,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
             model.applyServerErrors(fieldErrors)
             return
         }
-        // Map search is not built (AC-13). A step that offers nothing else
-        // cannot be completed here.
-        guard spec.offersTypedEntry else {
+        // Typed entry, map search (MapKit, AC-13), or both.
+        guard spec.offersTypedEntry || spec.offersMapSearch else {
             presentUnsupported(kind: "capture:address")
             return
         }
@@ -813,7 +812,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
                 submit: { [weak self] inputs in self?.submitAddress(inputs) },
                 cancel: { [weak self] in
                     self?.tearDownFormSurface { Task { await self?.cancelRun() } }
-                }
+                },
+                mapSearch: spec.offersMapSearch ? MapKitAddressSearch() : nil
             )
         )
         if !fieldErrors.isEmpty { model.errors = fieldErrors }
@@ -1047,6 +1047,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         )
         // Section 2: the run's attested app, before the setup call.
         flow.registerKey = { await CheckInAttestor.shared.registerForRun { try await client.registerAppAttestKey(keyId: $0, attestation: $1) } }
+        flow.showWorking = { screens.showWorking() }
         hideSpinner()
         present(host, animated: true)
         Task { @MainActor in

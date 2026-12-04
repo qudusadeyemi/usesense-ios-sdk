@@ -447,7 +447,7 @@ final class AddressModule {
             let collector = LocationBurstCollector()
             checkInCollector = collector
             collector.start(timeoutMs: CheckInCapture.maxBurstMs, accuracyTargetM: nil)
-            model.setCheckInBusy(true)
+            model.setCheckInStage(CheckInStages.location)
             // The location prompt, if any, is answered before the camera opens.
             let deadline = Date().addingTimeInterval(30)
             while Date() < deadline, !collector.finished,
@@ -466,6 +466,15 @@ final class AddressModule {
                 })
                 blocked.modalPresentationStyle = .fullScreen
                 host.present(blocked, animated: true)
+                return
+            }
+            // The session is refused without the check-in grant (R2), so
+            // the grant is in before it is asked for: it used to race the
+            // location reading, and a fast reading met a 403.
+            model.setCheckInStage(CheckInStages.starting)
+            guard await consent.ensure(AddressConsent.checkIn) else {
+                collector.cancel()
+                model.checkInFinished(message: "We couldn't save your consent. Check your connection and try again.")
                 return
             }
             let started: AddressModuleClient.CheckInSessionStart
@@ -496,6 +505,7 @@ final class AddressModule {
                 switch result {
                 case .success(let decision):
                     Task { @MainActor in
+                        model.setCheckInStage(CheckInStages.saving)
                         let readings = await collector.settle(timeoutNs: UInt64(CheckInCapture.maxBurstMs) * 1_000_000)
                         collector.cancel()
                         self.checkInCollector = nil
@@ -833,6 +843,9 @@ final class AddressProgressModel: ObservableObject {
     /// The server's words for the last check-in from this screen.
     @Published private(set) var checkInMessage: String?
     @Published private(set) var checkInBusy = false
+    /// What a running check-in is doing now, shown with a spinner on the
+    /// progress screen so a slow step is never a silent one. Nil when idle.
+    @Published private(set) var checkInStage: String?
     /// A link for another window than the one shown: the person chooses.
     @Published private(set) var switchRequest: SwitchRequest?
     /// SDK-35: an unannounced check-in was opened; submitting stops here.
@@ -885,10 +898,23 @@ final class AddressProgressModel: ObservableObject {
         return module.canCheckIn()
     }
 
-    func setCheckInBusy(_ busy: Bool) { checkInBusy = busy }
+    func setCheckInBusy(_ busy: Bool) {
+        checkInBusy = busy
+        if !busy { checkInStage = nil }
+    }
+
+    /// A check-in step starts: the stage line, said aloud once.
+    func setCheckInStage(_ stage: String) {
+        checkInBusy = true
+        checkInMessage = nil
+        guard stage != checkInStage else { return }
+        checkInStage = stage
+        announce(stage)
+    }
 
     func checkInFinished(message: String) {
         checkInBusy = false
+        checkInStage = nil
         checkInMessage = message
         announce(message)
     }
@@ -1379,7 +1405,18 @@ struct AddressProgressScreen: View {
                     }
                 }
             }
-            if let message = model.checkInMessage {
+            if let stage = model.checkInStage {
+                card {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(stage).font(.usBody(15, .semibold)).foregroundColor(USColors.foreground)
+                            Text(CheckInStages.keepOpen).font(.usBody(13)).foregroundColor(USColors.mutedForeground)
+                        }
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            } else if let message = model.checkInMessage {
                 card { Text(message).font(.usBody(15)).foregroundColor(USColors.foreground) }
             }
             ForEach(model.prompts, id: \.notificationId) { prompt in
@@ -1464,5 +1501,12 @@ struct AddressProgressScreen: View {
                 }
         }
     }
+}
+/// The check-in's stage lines (progress screen).
+enum CheckInStages {
+    static let location = "Taking a location reading"
+    static let starting = "Starting your check-in"
+    static let saving = "Saving your check-in"
+    static let keepOpen = "This can take a few seconds. Keep this screen open."
 }
 #endif

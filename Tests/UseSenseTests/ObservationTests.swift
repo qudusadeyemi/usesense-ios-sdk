@@ -595,6 +595,26 @@ final class ObservationSetupTests: XCTestCase {
     /// Every stage in order, our screen before each system prompt (PR-3),
     /// each consent recorded before its prompt, then the setup call with
     /// what is registered (the iOS setup test).
+    func test_theWorkingScreenShowsWhileSetupRuns_andIgnoresTaps() async {
+        let source = FakePermissionSource()
+        var shownWorking = 0
+        var screenAtSetup: ObservationSetupFlow.Screen?
+        let screens = ObservationSetupScreenModel(profile: "home", branding: nil)
+        let f = flow(source, spec: spec()) { _ in
+            screenAtSetup = screens.screen
+            return self.answer(route: "passive")
+        }
+        f.showWorking = { shownWorking += 1; screens.showWorking() }
+        _ = await f.run()
+        XCTAssertGreaterThanOrEqual(shownWorking, 1)
+        XCTAssertEqual(screenAtSetup, .working, "the working screen is up while the setup call runs")
+        // A tap on the working screen does nothing.
+        screens.showWorking()
+        screens.answer(.primary)
+        XCTAssertEqual(screens.screen, .working)
+        XCTAssertNil(ObservationSetupCopy.page(.working, profile: "home").secondary)
+    }
+
     func test_setupStages_inOrder_consentBeforeEachPrompt() async throws {
         let source = FakePermissionSource()
         let f = flow(source, spec: spec()) { _ in self.answer(route: "passive") }
@@ -607,7 +627,7 @@ final class ObservationSetupTests: XCTestCase {
             "screen:always", "prompt:always",
             "screen:motion", "consent:address.physical_activity", "prompt:motion",
             "screen:notifications", "prompt:notifications",
-            "setup", "screen:done",
+            "working", "setup", "screen:done",
         ])
         let body = try XCTUnwrap(bodies.first)
         XCTAssertEqual(body["window_id"] as? String, "w1")

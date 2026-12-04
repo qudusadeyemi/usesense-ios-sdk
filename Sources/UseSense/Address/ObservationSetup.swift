@@ -51,6 +51,8 @@ final class ObservationSetupFlow {
         /// RE-24: a slot start in Place time, inside the check-in slots.
         case slot(hours: Int, starts: [String])
         case failed(String)
+        /// The key registration and setup call are running: no button.
+        case working
         case done(route: String)
         case ended
     }
@@ -86,6 +88,10 @@ final class ObservationSetupFlow {
     /// Registers the install's App Attest key under the run token (contract
     /// section 2), awaited before the setup call; never fails setup.
     var registerKey: () async -> Void = {}
+    /// Shows the working screen while setup runs (taps are ignored there),
+    /// so the last stage's button never looks dead and a tap meant for it
+    /// never lands on the next screen.
+    var showWorking: () -> Void = {}
     /// Every step, in order, for the tests (screens, consents, prompts, setup).
     private(set) var log: [String] = []
 
@@ -131,6 +137,7 @@ final class ObservationSetupFlow {
         case .keepWorking: return "keep_working"
         case .slot: return "slot"
         case .failed: return "failed"
+        case .working: return "working"
         case .done: return "done"
         case .ended: return "ended"
         }
@@ -207,8 +214,11 @@ final class ObservationSetupFlow {
     private func submit(slot: String?, monitoring: ObservationMonitoring, activity: Bool) async -> Outcome {
         // Every grant was recorded through the consents route before its
         // prompt, so none goes again with the setup call.
+        showWorking()
+        log.append("working")
         await registerKey()
         while true {
+            showWorking()
             let body = await setupBody(consents: [], slot: slot, monitoring: monitoring)
             log.append("setup")
             do {
@@ -336,6 +346,8 @@ enum ObservationSetupCopy {
                 bullets: [], primary: "Continue", secondary: nil)
         case .failed(let message):
             return Page(title: "Something went wrong", message: message, bullets: [], primary: "Try again", secondary: "Close")
+        case .working:
+            return Page(title: "Setting up the check", message: "This takes a few seconds. Keep this screen open.", bullets: [], primary: "Setting up", secondary: nil)
         case .done(let route):
             if route == "passive" {
                 return Page(
@@ -425,6 +437,7 @@ struct ObservationSetupView: View {
             brandColor: USColors.primary,
             branding: model.branding,
             note: model.slotNote,
+            isBusy: model.screen == .working,
             onPrimary: { model.answer(.primary) },
             onSecondary: page.secondary == nil ? nil : { model.answer(.secondary) }
         )
@@ -467,7 +480,16 @@ final class ObservationSetupScreenModel: ObservableObject {
         return await withCheckedContinuation { waiter = $0 }
     }
 
+    /// The working screen: nothing to answer, so no waiter.
+    func showWorking() {
+        guard screen != .working else { return }
+        screen = .working
+        let page = ObservationSetupCopy.page(.working, profile: profile)
+        AccessibilityAnnouncer.announce("\(page.title). \(page.message)")
+    }
+
     func answer(_ choice: ObservationSetupFlow.Choice) {
+        guard screen != .working else { return }
         var choice = choice
         if case .slot = screen, choice == .primary { choice = .slot(slot) }
         // Settings for the screens whose fix is there; the stage goes on.

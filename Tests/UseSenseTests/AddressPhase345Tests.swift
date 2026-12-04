@@ -279,6 +279,26 @@ final class AddressClaimLinkTests: XCTestCase {
         XCTAssertEqual(AddressProgressCopy.claimLine("check_in", token: t), "Acme Bank needs one more thing to confirm your address: a quick check-in there.")
     }
 
+    /// A running check-in names its step with a spinner; finishing clears it
+    /// and shows the answer instead.
+    func test_checkInStages_showWhatIsHappening_andClearOnFinish() {
+        let store = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        let model = AddressProgressModel(module: module(store: store))
+        model.setCheckInStage(CheckInStages.location)
+        XCTAssertTrue(model.checkInBusy)
+        XCTAssertEqual(model.checkInStage, "Taking a location reading")
+        model.setCheckInStage(CheckInStages.starting)
+        XCTAssertEqual(model.checkInStage, "Starting your check-in")
+        model.setCheckInStage(CheckInStages.saving)
+        model.checkInFinished(message: "Check-in counted.")
+        XCTAssertFalse(model.checkInBusy)
+        XCTAssertNil(model.checkInStage)
+        XCTAssertEqual(model.checkInMessage, "Check-in counted.")
+        model.setCheckInBusy(true)
+        model.setCheckInBusy(false)
+        XCTAssertNil(model.checkInStage)
+    }
+
     /// NT-REFRESH: the refresh window from the claim's windows route, with
     /// the setup body and no consent or permissions; then an ordinary window.
     func test_aRefreshOpensTheClaimsWindow_andTheCheckInStarts() async throws {

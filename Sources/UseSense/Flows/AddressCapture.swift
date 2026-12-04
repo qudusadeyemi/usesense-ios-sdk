@@ -12,8 +12,12 @@
 //  modules/address/capture/inputs.ts in usesense-watchtower (readSubmission):
 //  where the spec and that file disagree, this follows the file.
 //
-//  Map search is not built (AC-13: the map provider is undecided), so the
-//  only entry mode this client submits is `typed`.
+//  Map search (AC-13 to AC-16) uses Apple's MapKit on iOS: no key, no per-
+//  call cost and nothing kept from the provider but the place id (AC-15).
+//  A map entry sends `entry_mode: map`, the pin the customer left, the
+//  place's own town and first-level division (`map_place`) and no region
+//  chain: the server finds the chain (capture/pipeline.ts resolveMapRegions)
+//  and asks for the pickers when it cannot.
 //
 
 import Foundation
@@ -32,7 +36,7 @@ public struct AddressCaptureSpec: Sendable, Equatable {
     public let placeType: PlaceTypeConfig
     /// Upper-case ISO 3166-1 alpha-2 codes. Empty: any country.
     public let countries: [String]
-    /// `map` and/or `typed`. This client builds typed entry only.
+    /// `map` and/or `typed`.
     public let entryModes: [String]
     public let hereNow: HereNowConfig
 
@@ -50,9 +54,10 @@ public struct AddressCaptureSpec: Sendable, Equatable {
         self.hereNow = hereNow
     }
 
-    /// True when the step lets this client submit typed entry. A step that
-    /// offers map search only cannot be completed here (AC-13).
+    /// True when the step lets this client submit typed entry.
     public var offersTypedEntry: Bool { entryModes.contains("typed") }
+    /// True when the step offers map search (AC-13).
+    public var offersMapSearch: Bool { entryModes.contains("map") }
 
     static func decode(_ raw: [String: Any]) -> AddressCaptureSpec {
         let cfg = raw["addressConfig"] as? [String: Any] ?? [:]
@@ -487,9 +492,27 @@ enum AddressOpeningHours {
 
 // MARK: - The advance payload
 
+/// A place the customer picked in map search (AC-15), after they moved the
+/// pin. Only what the advance carries: what the provider returned is shown
+/// and prefilled, never stored.
+struct AddressMapPlace: Equatable {
+    /// Upper-case ISO 3166-1 alpha-2, from the provider.
+    var country: String
+    /// Where the customer left the pin.
+    var latitude: Double
+    var longitude: Double
+    /// The provider's town and first-level division names.
+    var locality: String?
+    var administrativeArea: String?
+    /// The provider's id for the place, when it has one.
+    var providerPlaceId: String?
+    /// One line for the confirm screen.
+    var summary: String
+}
+
 enum AddressCaptureInputs {
-    /// The only entry mode this client performs (AC-13: no map search yet).
-    static let entryMode = "typed"
+    static let typedEntryMode = "typed"
+    static let mapEntryMode = "map"
 
     /// The exact `inputs` for an `address` advance (16.3, inputs.ts
     /// readSubmission).
@@ -501,8 +524,11 @@ enum AddressCaptureInputs {
     /// - `here_now` only when the step offers the question: `true` hands
     ///   over to the frozen `location` kind, which the server sends next. A
     ///   step that requires it needs no answer; one that is off gets none.
-    /// - No `pin`, `provider_place_id` or `started_location`: this client has
-    ///   no map, and the position at submit carries no weight (AC-2).
+    /// - Typed entry: the picked region chain, no `pin`, `provider_place_id`
+    ///   or `started_location` (the position at submit carries no weight, AC-2).
+    /// - Map entry: `entry_mode: map`, the `pin`, `map_place` and
+    ///   `provider_place_id`, and no `region_ids` unless the customer picked
+    ///   them after the server could not place the address.
     static func build(
         country: String,
         regionIds: [String],
@@ -511,15 +537,24 @@ enum AddressCaptureInputs {
         openingHours: [AddressDayHours]?,
         hereNowConfig: AddressCaptureSpec.HereNowConfig,
         hereNow: Bool,
-        sdkVersion: String
+        sdkVersion: String,
+        mapPlace: AddressMapPlace? = nil
     ) -> [String: Any] {
         var out: [String: Any] = [
             "country": country.uppercased(),
-            "region_ids": regionIds,
             "place_type": placeType.rawValue,
-            "entry_mode": entryMode,
+            "entry_mode": mapPlace == nil ? typedEntryMode : mapEntryMode,
             "sdk": ["platform": "ios", "version": sdkVersion],
         ]
+        if !regionIds.isEmpty || mapPlace == nil { out["region_ids"] = regionIds }
+        if let mapPlace {
+            out["pin"] = ["lat": mapPlace.latitude, "lng": mapPlace.longitude]
+            var names: [String: String] = [:]
+            if let l = mapPlace.locality, !l.isEmpty { names["locality"] = l }
+            if let a = mapPlace.administrativeArea, !a.isEmpty { names["administrative_area"] = a }
+            out["map_place"] = names
+            if let id = mapPlace.providerPlaceId, !id.isEmpty { out["provider_place_id"] = String(id.prefix(256)) }
+        }
         for key in AddressTextField.allCases {
             let value = (fields[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if key == .directions || !value.isEmpty { out[key.rawValue] = value }

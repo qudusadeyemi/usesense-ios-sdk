@@ -18,6 +18,8 @@ struct CaptureExplanationView: View {
     let branding: USBrandingHeader?
     /// A status line under the bullets (why no photo can be taken).
     var note: String? = nil
+    /// The primary button shows progress and ignores taps.
+    var isBusy: Bool = false
     let onPrimary: () -> Void
     let onSecondary: (() -> Void)?
 
@@ -49,7 +51,7 @@ struct CaptureExplanationView: View {
             }
         } footer: {
             VStack(spacing: 8) {
-                USButton(primaryTitle, variant: .primary, size: .large, action: onPrimary)
+                USButton(primaryTitle, variant: .primary, size: .large, isLoading: isBusy, action: { if !isBusy { onPrimary() } })
                 if let secondaryTitle, let onSecondary {
                     USButton(secondaryTitle, variant: .ghost, size: .default, action: onSecondary)
                 }
