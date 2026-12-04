@@ -33,6 +33,8 @@ struct ContentView: View {
     @State private var error: UseSenseError?
     @State private var events: [EventEntry] = []
     @AppStorage("flowId") private var flowId = ""
+    /// Optional run inputs as a JSON object, for Flows that declare inputs (e.g. {"account_tier":"tier_3"}).
+    @AppStorage("flowInputs") private var flowInputs = ""
     @State private var flowMessage: String?
     @State private var isRunningFlow = false
 
@@ -150,6 +152,10 @@ struct ContentView: View {
             TextField("Flow ID (flw_...)", text: $flowId)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
+            TextField("Run inputs, optional JSON: {\"account_tier\":\"tier_3\"}", text: $flowInputs)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .font(.system(.footnote, design: .monospaced))
             Button {
                 startFlow()
             } label: {
@@ -262,12 +268,26 @@ struct ContentView: View {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue(useProduction ? "production" : "sandbox", forHTTPHeaderField: "x-environment")
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "flowId": flowId,
             "subject": ["externalRef": "ios-demo-\(Int(Date().timeIntervalSince1970))"],
             "mint_sdk_token": true,
             "sdk_version": "ios-demo",
         ]
+        let trimmedInputs = flowInputs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedInputs.isEmpty {
+            // Smart quotes from the iOS keyboard break JSON; straighten them first.
+            let straight = trimmedInputs
+                .replacingOccurrences(of: "\u{201C}", with: "\"").replacingOccurrences(of: "\u{201D}", with: "\"")
+                .replacingOccurrences(of: "\u{2018}", with: "'").replacingOccurrences(of: "\u{2019}", with: "'")
+            guard let data = straight.data(using: .utf8),
+                  let inputs = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                flowMessage = "Run inputs must be a JSON object, like {\"account_tier\":\"tier_3\"}."
+                isRunningFlow = false
+                return
+            }
+            payload["inputs"] = inputs
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         URLSession.shared.dataTask(with: request) { data, response, err in
