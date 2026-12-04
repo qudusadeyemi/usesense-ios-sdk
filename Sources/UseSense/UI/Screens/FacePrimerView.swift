@@ -30,16 +30,21 @@ public struct FacePrimerView: View {
     public var body: some View {
         USScreenScaffold(branding: branding) {
             VStack(alignment: .leading, spacing: 0) {
-                // Icon tile — 56pt rounded tile tinted with the brand colour.
-                ZStack {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(brandColor.opacity(0.08))
-                        .frame(width: 56, height: 56)
-                    Image(systemName: "faceid")
-                        .font(.system(size: 28, weight: .regular))
-                        .foregroundColor(brandColor)
+                // The art, or the 56pt brand tile at accessibility text sizes.
+                if UseSenseIllustrationLayout.showsArt {
+                    UseSenseIllustrationSlot(name: .faceIntro)
+                        .padding(.bottom, 20)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(brandColor.opacity(0.08))
+                            .frame(width: 56, height: 56)
+                        Image(systemName: "faceid")
+                            .font(.system(size: 28, weight: .regular))
+                            .foregroundColor(brandColor)
+                    }
+                    .padding(.bottom, 20)
                 }
-                .padding(.bottom, 20)
 
                 Text(FlowCopyResolver.text(\.face?.title, default: "Take a selfie"))
                     .font(.usDisplay(24, .bold))

@@ -6,137 +6,27 @@ import XCTest
 
 @MainActor
 final class AddressIllustrationTests: XCTestCase {
-    typealias P = AddressIllustrationPath
+    // MARK: Data (drawn by the core renderer)
 
-    // MARK: Parser
-
-    func testParsesMoveLineCurveClose() throws {
-        let segments = try P.parse("M10 20 L30,40 C1 2 3 4 5 6 Z")
-        XCTAssertEqual(segments, [
-            .move(CGPoint(x: 10, y: 20)),
-            .line(CGPoint(x: 30, y: 40)),
-            .curve(CGPoint(x: 1, y: 2), CGPoint(x: 3, y: 4), CGPoint(x: 5, y: 6)),
-            .close,
-        ])
-    }
-
-    func testCommandsNextToNumbersAndSignsSplitNumbers() throws {
-        XCTAssertEqual(try P.parse("M-1.5-2L.5.25z"), [
-            .move(CGPoint(x: -1.5, y: -2)),
-            .line(CGPoint(x: 0.5, y: 0.25)),
-            .close,
-        ])
-    }
-
-    func testRepeatedGroupsRepeatTheCommandAndMoveRepeatsAsLine() throws {
-        XCTAssertEqual(try P.parse("M0 0 1 1 L2 2 3 3"), [
-            .move(.zero), .line(CGPoint(x: 1, y: 1)), .line(CGPoint(x: 2, y: 2)), .line(CGPoint(x: 3, y: 3)),
-        ])
-    }
-
-    func testLeftoverNumbersAreAnError() {
-        XCTAssertThrowsError(try P.parse("M0 0 L1")) { XCTAssertEqual($0 as? P.ParseError, .leftover(command: "L", count: 1)) }
-        XCTAssertThrowsError(try P.parse("M0 0 C1 2 3 4 5")) { XCTAssertEqual($0 as? P.ParseError, .leftover(command: "C", count: 5)) }
-        XCTAssertThrowsError(try P.parse("M0 0 Z 4")) { XCTAssertEqual($0 as? P.ParseError, .leftover(command: "Z", count: 1)) }
-        XCTAssertThrowsError(try P.parse("M")) { XCTAssertEqual($0 as? P.ParseError, .leftover(command: "M", count: 0)) }
-        XCTAssertThrowsError(try P.parse("4 5")) { XCTAssertEqual($0 as? P.ParseError, .noCommand) }
-    }
-
-    func testOtherCommandsAreRefused() {
-        XCTAssertThrowsError(try P.parse("M0 0 A1 1 0 0 1 2 2")) { XCTAssertEqual($0 as? P.ParseError, .unknownCommand("A")) }
-        XCTAssertThrowsError(try P.parse("M0 0 H4")) { XCTAssertEqual($0 as? P.ParseError, .unknownCommand("H")) }
-    }
-
-    func testEmptyPathIsEmpty() throws {
-        XCTAssertEqual(try P.parse(""), [])
-    }
-
-    func testCGPathFollowsTheSegments() throws {
-        let path = P.cgPath(try P.parse("M0 0 L240 0 L240 180 Z"))
-        XCTAssertEqual(path.boundingBoxOfPath, CGRect(x: 0, y: 0, width: 240, height: 180))
-    }
-
-    /// Every layer of every illustration parses with nothing left over, and
-    /// stays on the 240 x 180 canvas.
-    func testEveryIllustrationParses() throws {
+    /// Every layer of every address illustration parses with nothing left
+    /// over, stays on the 240 x 180 canvas and paints something.
+    func testEveryIllustrationParses() {
         XCTAssertEqual(AddressIllustrationData.all.count, 19)
-        let canvas = CGRect(x: 0, y: 0, width: AddressIllustrationData.width, height: AddressIllustrationData.height).insetBy(dx: -1, dy: -1)
+        XCTAssertEqual(AddressArt.set.problems(), [])
         for (name, layers) in AddressIllustrationData.all {
-            XCTAssertFalse(layers.isEmpty, name)
-            for (i, layer) in layers.enumerated() {
-                let segments: [P.Segment]
-                do { segments = try P.parse(layer.d) } catch {
-                    XCTFail("\(name) layer \(i): \(error)")
-                    continue
-                }
-                XCTAssertFalse(segments.isEmpty, "\(name) layer \(i)")
-                guard case .move = segments.first else { return XCTFail("\(name) layer \(i) starts without M") }
-                XCTAssertTrue(canvas.contains(P.cgPath(segments).boundingBoxOfPath), "\(name) layer \(i) leaves the canvas")
-                XCTAssertTrue(layer.fill != nil || layer.stroke != nil, "\(name) layer \(i) paints nothing")
-                if layer.stroke != nil { XCTAssertGreaterThan(layer.width, 0, "\(name) layer \(i)") }
-            }
-            XCTAssertEqual(P.layers(name).count, layers.count, name)
+            XCTAssertEqual(AddressArt.set.shapes(name).count, layers.count, name)
         }
-    }
-
-    func testLayersAreCached() {
-        let a = P.layers("address")
-        let b = P.layers("address")
-        XCTAssertFalse(a.isEmpty)
-        XCTAssertTrue(a.first?.path === b.first?.path)
-        XCTAssertTrue(P.layers("no_such_art").isEmpty)
     }
 
     func testEveryNameIsInTheDataAndBack() {
         XCTAssertEqual(Set(AddressArt.allCases.map(\.rawValue)), Set(AddressIllustrationData.all.keys))
     }
 
-    // MARK: Tones
-
-    func testSoftToneOpacity() {
-        XCTAssertEqual(AddressIllustrationPalette.softOpacity(dark: false), 0.14)
-        XCTAssertEqual(AddressIllustrationPalette.softOpacity(dark: true), 0.20)
-    }
-
-    func testDarkFollowsTheAppearanceModeThenTheSystem() {
-        XCTAssertTrue(AddressIllustrationPalette.isDark(mode: nil, scheme: .dark))
-        XCTAssertFalse(AddressIllustrationPalette.isDark(mode: nil, scheme: .light))
-        XCTAssertTrue(AddressIllustrationPalette.isDark(mode: .auto, scheme: .dark))
-        XCTAssertFalse(AddressIllustrationPalette.isDark(mode: .light, scheme: .dark))
-        XCTAssertTrue(AddressIllustrationPalette.isDark(mode: .dark, scheme: .light))
-    }
-
-    private func rgba(_ color: Color, dark: Bool) -> [CGFloat] {
-        let ui = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light))
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
-        return [r, g, b, a].map { ($0 * 255).rounded() }
-    }
-
-    func testTonesComeFromTheResolvedAppearance() {
-        FlowAppearanceResolver.set(FlowAppearance(colors: AppearanceColors(primary: "#1F7A4D")))
-        defer { FlowAppearanceResolver.reset() }
-        for dark in [false, true] {
-            let palette = AddressIllustrationPalette.resolved(dark: dark)
-            XCTAssertEqual(rgba(palette.color(.accent), dark: dark), [0x1F, 0x7A, 0x4D, 255])
-            XCTAssertEqual(rgba(palette.color(.accent), dark: dark), rgba(USColors.primary, dark: dark))
-            XCTAssertEqual(rgba(palette.color(.paper), dark: dark), rgba(USColors.background, dark: dark))
-            XCTAssertEqual(rgba(palette.color(.ink), dark: dark), rgba(USColors.foreground, dark: dark))
-            XCTAssertEqual(rgba(palette.color(.muted), dark: dark), rgba(USColors.mutedForeground, dark: dark))
-        }
-        XCTAssertNotEqual(rgba(USColors.background, dark: false), rgba(USColors.background, dark: true), "paper follows the mode")
-    }
-
-    // MARK: Layout
-
-    func testHeightIsCappedAndScaledToTheRoom() {
-        typealias L = AddressIllustrationLayout
-        XCTAssertEqual(L.height(available: 700, dynamicType: .large), 150)
-        XCTAssertEqual(L.height(available: 480, dynamicType: .large), 120)
-        XCTAssertEqual(L.height(available: 700, dynamicType: .xxLarge), 110)
-        XCTAssertEqual(L.height(available: 700, dynamicType: .large, cap: 80), 80)
-        XCTAssertNil(L.height(available: 250, dynamicType: .large), "landscape or keyboard up: no art")
-        XCTAssertNil(L.height(available: 900, dynamicType: .accessibility1), "accessibility sizes: no art")
+    func testTheAddressSetIsParsedOnce() {
+        let a = AddressArt.set.shapes("address")
+        let b = AddressArt.set.shapes("address")
+        XCTAssertFalse(a.isEmpty)
+        XCTAssertTrue(a.first?.path === b.first?.path)
     }
 
     // MARK: Which page gets which
@@ -234,10 +124,11 @@ final class AddressIllustrationSnapshotTests: XCTestCase {
             let door = DoorPhotoScreen(model: DoorPhotoModel(spec: DoorPhotoCaptureSpec.decode([:])), brandColor: USColors.primary, branding: nil,
                                        onExplained: {}, onDecline: {}, onTakePhoto: {}, onContinue: {})
             try render(door, scheme: scheme, size: CGSize(width: 390, height: 844), to: "\(dir)/sense-door-\(mode).png")
+            UseSenseIllustrationLayout.categoryOverride = .accessibilityExtraLarge
+            defer { UseSenseIllustrationLayout.categoryOverride = nil }
             let large = CaptureExplanationView(title: "Allow location", message: "Large text check.", bullets: [], primaryTitle: "Continue",
                                                secondaryTitle: "Not now", brandColor: USColors.primary, branding: nil,
                                                illustration: .location, onPrimary: {}, onSecondary: {})
-                .environment(\.dynamicTypeSize, .accessibility2)
             try render(large, scheme: scheme, size: CGSize(width: 390, height: 844), to: "\(dir)/sense-location-ax2-\(mode).png")
         }
     }

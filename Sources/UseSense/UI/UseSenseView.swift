@@ -150,6 +150,7 @@ public struct UseSenseView: View {
             case .extraCheckIntro(let spec):
                 GuidedSheetScreen(backdrop: viewModel.uploadBackdropImage, onBack: viewModel.askToLeave) {
                     GuidedSheet(icon: ExtraCheckIcons.symbol(spec.challengeType),
+                                art: UseSenseArt.challenge(spec.challengeType),
                                 title: ExtraCheckCopy.sheetTitle,
                                 message: ExtraCheckCopy.sheetBody(for: spec),
                                 primary: ExtraCheckCopy.continueButton,
@@ -297,7 +298,7 @@ public struct UseSenseView: View {
         switch screen {
         case .uploadFailed:
             GuidedSheetScreen(backdrop: viewModel.uploadBackdropImage, onBack: close) {
-                GuidedSheet(icon: "arrow.up", iconTone: .tone(.warning),
+                GuidedSheet(icon: "arrow.up", iconTone: .tone(.warning), art: screen.art,
                             title: screen.content().title, message: screen.content().body,
                             primary: screen.content().primary, onPrimary: { viewModel.resumeFinalization() })
                 .accessibilityIdentifier("usesense.upload.failed")

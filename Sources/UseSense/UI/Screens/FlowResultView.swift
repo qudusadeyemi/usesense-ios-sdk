@@ -75,8 +75,19 @@ public struct FlowResultView: View {
                 USResultIcon(iconKind)
             }
             .frame(width: 104, height: 104)
+        } else if UseSenseIllustrationLayout.showsArt {
+            UseSenseIllustrationSlot(name: art)
         } else {
             USResultIcon(iconKind)
+        }
+    }
+
+    /// Our art when the appearance sets no result illustration.
+    var art: UseSenseArt {
+        switch kind {
+        case .success: return .verified
+        case .review: return .inReview
+        case .notVerified: return .notVerified
         }
     }
 

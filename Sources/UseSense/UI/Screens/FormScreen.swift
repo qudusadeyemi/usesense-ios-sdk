@@ -75,81 +75,96 @@ public struct FormScreen: View {
 
     public var body: some View {
         USScreenScaffold(branding: branding) {
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text(model.title ?? FlowCopyResolver.text(\.form?.title, default: "A few details"))
-                        .font(.usDisplay(24, .bold))
-                        .foregroundColor(USColors.foreground)
-                    if let subtitle = model.subtitle {
-                        Text(subtitle)
-                            .font(.usBody(15))
-                            .foregroundColor(USColors.mutedForeground)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let status = model.statusLine {
-                        HStack(spacing: 8) {
-                            Text(model.statusIsGood ? "\u{2713}" : "\u{2022}")
-                                .foregroundColor(model.statusIsGood ? brandColor : USColors.mutedForeground)
-                            Text(status)
-                                .font(.usBody(13.5))
+            GeometryReader { room in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if let cap = Self.artCap(fields: model.fields.count) {
+                            UseSenseIllustrationHeader(.details, available: room.size.height, cap: cap)
+                        }
+                        Text(model.title ?? FlowCopyResolver.text(\.form?.title, default: "A few details"))
+                            .font(.usDisplay(24, .bold))
+                            .foregroundColor(USColors.foreground)
+                        if let subtitle = model.subtitle {
+                            Text(subtitle)
+                                .font(.usBody(15))
                                 .foregroundColor(USColors.mutedForeground)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.vertical, 10)
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(USColors.card)
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(USColors.border, lineWidth: 1))
-                        .cornerRadius(12)
-                        .accessibilityElement(children: .combine)
-                    }
-                    ForEach(model.fields, id: \.key) { field in
-                        fieldView(field)
-                    }
-                    if let secondary = model.secondaryAction {
-                        Button(action: secondary.perform) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(secondary.title)
-                                    .font(.usBody(15))
-                                    .foregroundColor(brandColor)
-                                if let hint = secondary.hint {
-                                    Text(hint)
-                                        .font(.usBody(12))
-                                        .foregroundColor(USColors.mutedForeground)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 12)
-                            .padding(.horizontal, 14)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .strokeBorder(USColors.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        // No new photo while the step is being submitted.
-                        .disabled(model.isBusy)
-                        .opacity(model.isBusy ? 0.5 : 1)
-                        if let status = model.secondaryStatus {
+                        if let status = model.statusLine {
                             HStack(spacing: 8) {
-                                Text(model.secondaryStatusIsGood ? "\u{2713}" : "\u{2022}")
-                                    .foregroundColor(model.secondaryStatusIsGood ? brandColor : USColors.mutedForeground)
+                                Text(model.statusIsGood ? "\u{2713}" : "\u{2022}")
+                                    .foregroundColor(model.statusIsGood ? brandColor : USColors.mutedForeground)
                                 Text(status)
                                     .font(.usBody(13.5))
                                     .foregroundColor(USColors.mutedForeground)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                            .padding(.vertical, 10)
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(USColors.card)
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(USColors.border, lineWidth: 1))
+                            .cornerRadius(12)
                             .accessibilityElement(children: .combine)
                         }
+                        ForEach(model.fields, id: \.key) { field in
+                            fieldView(field)
+                        }
+                        if let secondary = model.secondaryAction {
+                            Button(action: secondary.perform) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(secondary.title)
+                                        .font(.usBody(15))
+                                        .foregroundColor(brandColor)
+                                    if let hint = secondary.hint {
+                                        Text(hint)
+                                            .font(.usBody(12))
+                                            .foregroundColor(USColors.mutedForeground)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 12)
+                                .padding(.horizontal, 14)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .strokeBorder(USColors.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            // No new photo while the step is being submitted.
+                            .disabled(model.isBusy)
+                            .opacity(model.isBusy ? 0.5 : 1)
+                            if let status = model.secondaryStatus {
+                                HStack(spacing: 8) {
+                                    Text(model.secondaryStatusIsGood ? "\u{2713}" : "\u{2022}")
+                                        .foregroundColor(model.secondaryStatusIsGood ? brandColor : USColors.mutedForeground)
+                                    Text(status)
+                                        .font(.usBody(13.5))
+                                        .foregroundColor(USColors.mutedForeground)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .accessibilityElement(children: .combine)
+                            }
+                        }
                     }
+                    .padding(.top, 4)
+                    .padding(.bottom, 16)
                 }
-                .padding(.top, 4)
-                .padding(.bottom, 16)
             }
         } footer: {
             USButton(FlowCopyResolver.text(\.buttons?.continue, default: "Continue"), variant: .primary, size: .large, isLoading: model.isBusy) {
                 onContinue()
             }
+        }
+    }
+
+    /// The art's tallest on a form: full with up to three fields, smaller
+    /// with up to six, none with more (the fields need the room).
+    static func artCap(fields: Int) -> CGFloat? {
+        switch fields {
+        case ...3: return UseSenseIllustrationLayout.maxHeight
+        case ...6: return 96
+        default: return nil
         }
     }
 

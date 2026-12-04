@@ -19,6 +19,7 @@ public struct FlowLoadingView: View {
         USScreenScaffold(branding: branding) {
             VStack(spacing: 18) {
                 Spacer()
+                UseSenseIllustrationSlot(name: .gettingReady)
                 loader
                 Text(title)
                     .font(.usDisplay(20, .bold))
@@ -83,11 +84,15 @@ public struct FlowErrorView: View {
         USScreenScaffold(branding: branding) {
             VStack(spacing: 16) {
                 Spacer()
-                ZStack {
-                    Circle().fill(USColors.warning.opacity(0.12)).frame(width: 88, height: 88)
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 34, weight: .regular))
-                        .foregroundColor(USColors.warning)
+                if UseSenseIllustrationLayout.showsArt {
+                    UseSenseIllustrationSlot(name: art)
+                } else {
+                    ZStack {
+                        Circle().fill(USColors.warning.opacity(0.12)).frame(width: 88, height: 88)
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 34, weight: .regular))
+                            .foregroundColor(USColors.warning)
+                    }
                 }
                 Text(title)
                     .font(.usDisplay(22, .bold))
@@ -120,6 +125,11 @@ public struct FlowErrorView: View {
             }
         }
     }
+}
+
+extension FlowErrorView {
+    /// "Try again" art when the page offers one, else "not verified".
+    var art: UseSenseArt { onRetry == nil ? .notVerified : .tryAgain }
 }
 
 // MARK: - USBrandSpinner
