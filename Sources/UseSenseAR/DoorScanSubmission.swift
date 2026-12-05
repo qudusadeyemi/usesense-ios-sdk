@@ -250,12 +250,30 @@ public struct DoorScanAnswer: Equatable {
 
     /// Words for a send that failed. 409 scan_not_offered and any other
     /// failure end in photos (contract section 7).
+    /// What a failed send offers besides photos: another scan for a refused
+    /// keyframe, the same scan again for a network or vision outage.
+    public enum Retry: Equatable { case none, sameScan, newScan }
+
+    public static func retry(_ error: Error) -> Retry {
+        let e = error as? FlowError
+        switch e?.serverCode {
+        case let c? where c.hasPrefix("not_checked:frontage_") || c == "interior_image": return .newScan
+        case "vision_unavailable": return .sameScan
+        default: return e?.code == .networkUnavailable ? .sameScan : .none
+        }
+    }
+
     public static func failureMessage(_ error: Error) -> String {
         let e = error as? FlowError
         switch e?.serverCode {
         case "scan_not_offered": return "Scanning isn't available for this address check. Please take photos of your door instead."
         case "window_ended": return "This address check has ended."
         case "consent_required": return "We couldn't save your consent. Please try again."
+        // The address vision check refused a keyframe (422) or could not
+        // run (503, never a failure: try again shortly).
+        case let c? where c.hasPrefix("not_checked:frontage_"): return "We couldn't check the photos taken on the way. Please scan again, or take photos of your door instead."
+        case "interior_image": return "The photos taken on the way look like they were taken inside. Scan again from the street or gate, or take photos of your door instead."
+        case "vision_unavailable": return "We can't check photos right now. Please try again in a few minutes."
         default: break
         }
         if e?.code == .networkUnavailable { return "Your scan could not be sent. Check your connection. You can take photos of your door instead." }

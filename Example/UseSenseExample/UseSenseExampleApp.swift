@@ -1,8 +1,39 @@
 import SwiftUI
+import UIKit
+import UserNotifications
 import UseSenseSDK
+import UseSenseAddress
+
+/// Background observation (Human at Address): the SDK must be configured in
+/// didFinishLaunching, before it returns, so a background relaunch for a
+/// location event finds its handlers. See docs/address-observation.
+final class ExampleAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        // The address steps (UseSenseAddress) in Flow runs; configure below
+        // registers them too.
+        AddressCheck.register()
+        AddressCheck.configure(launchOptions: launchOptions,
+                               deepLinkScheme: "senseexample",
+                               apiBaseURL: URL(string: kApiBase),
+                               accessWiFiInformation: false)
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        if AddressCheck.handle(notificationResponse: response), let root = ContentView.topViewController() {
+            AddressCheck.open(from: root)
+        }
+        done()
+    }
+}
 
 @main
 struct UseSenseExampleApp: App {
+    @UIApplicationDelegateAdaptor(ExampleAppDelegate.self) private var appDelegate
+
     init() {
         #if DEBUG
         UseSenseDebugBrand.applyFromLaunchArguments()
@@ -17,10 +48,10 @@ struct UseSenseExampleApp: App {
             } else if CapturePreview.isEnabled {
                 CapturePreview()
             } else {
-                ContentView()
+                ContentView().onOpenURL { _ = AddressCheck.handle(url: $0) }
             }
             #else
-            ContentView()
+            ContentView().onOpenURL { _ = AddressCheck.handle(url: $0) }
             #endif
         }
     }

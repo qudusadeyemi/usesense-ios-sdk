@@ -438,8 +438,13 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
 
     private func showNotSent(_ error: Error) {
         var retry: (String, () -> Void)?
-        if (error as? FlowError)?.code == .networkUnavailable {
-            retry = ("Try again", { [weak self] in self?.send() })
+        switch DoorScanAnswer.retry(error) {
+        case .sameScan: retry = ("Try again", { [weak self] in self?.send() })
+        case .newScan:
+            // A refused keyframe: a new scan with new photos.
+            outbox = nil
+            retry = ("Scan again", { [weak self] in self?.again() })
+        case .none: break
         }
         show(title: "Not sent", body: DoorScanAnswer.failureMessage(error),
              primary: ("Take photos instead", { [weak self] in self?.finish() }), secondary: retry)

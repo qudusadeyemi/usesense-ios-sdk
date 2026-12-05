@@ -21,6 +21,21 @@ extension Color {
     }
 }
 
+#if canImport(UIKit)
+// MARK: - Illustration colours on the hosted pages
+
+extension UseSenseIllustrationPalette {
+    /// The hosted pages' own colours: the brand primary on a white page,
+    /// Slate 900 and Slate 600 text (the pages are light only).
+    static func hosted(_ branding: EffectiveBranding) -> UseSenseIllustrationPalette {
+        let accent = Color(hex: branding.primaryColor)
+        return UseSenseIllustrationPalette(
+            accent: accent, soft: accent.opacity(softOpacity(dark: false)), paper: .white,
+            ink: Color(red: 0.059, green: 0.090, blue: 0.165), muted: Color(red: 0.278, green: 0.333, blue: 0.412))
+    }
+}
+#endif
+
 // MARK: - Hosted Page Header (56pt, logo or text, bottom separator)
 
 struct HostedPageHeader: View {

@@ -32,10 +32,9 @@ Pod::Spec.new do |s|
     ]
   }
 
-  # CoreLocation: address capture (Flows/LocationFixer.swift). Declared
-  # explicitly rather than relying on Swift auto-linking, matching every other
-  # system framework this pod uses.
-  s.frameworks       = 'AVFoundation', 'CoreMotion', 'UIKit', 'Accelerate', 'CoreLocation'
+  # No CoreLocation or MapKit: Human at Address is the optional
+  # UseSenseAddress pod.
+  s.frameworks       = 'AVFoundation', 'CoreMotion', 'UIKit', 'Accelerate'
   s.weak_frameworks  = 'LocalAuthentication', 'DeviceCheck', 'CryptoKit'
 
   # ──────────────────────────────────────────────────────────────────────

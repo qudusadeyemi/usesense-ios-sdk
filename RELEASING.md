@@ -11,18 +11,20 @@ grep the repository for the old version string:
 | `Sources/UseSense/UseSense.swift` | `public static let version` (the SDK version sent to the server) |
 | `UseSenseSDK.podspec` | `s.version` |
 | `UseSenseMediaPipe.podspec` | `s.version` (UseSenseSDK depends on the same version) |
-| `UseSenseAR.podspec` | `s.version` (depends on `UseSenseSDK` of the same version) |
+| `UseSenseAddress.podspec` | `s.version` (depends on `UseSenseSDK` of the same version) |
+| `UseSenseAR.podspec` | `s.version` (depends on `UseSenseSDK` and `UseSenseAddress` of the same version) |
 | `XCFrameworkBuild/project.yml`, target `UseSenseSDK` | `CFBundleShortVersionString` and `MARKETING_VERSION` |
+| `XCFrameworkBuild/project.yml`, target `UseSenseAddress` | `CFBundleShortVersionString` and `MARKETING_VERSION` |
 | `XCFrameworkBuild/project.yml`, target `UseSenseAR` | `CFBundleShortVersionString` and `MARKETING_VERSION` |
-| `README.md` | the SwiftPM `from:` version and the `UseSenseAR` `:tag` example |
+| `README.md` | the SwiftPM `from:` version and the `UseSenseAddress` and `UseSenseAR` `:tag` examples |
 | `CHANGELOG.md` | the release heading |
 
-UseSenseAR always carries the core's version: the release builds both
-XCFrameworks from one tag, and SwiftPM serves both products from it.
-UseSenseAR is not pushed to CocoaPods Trunk (read-only from 2026-12-02); it
-ships as `UseSenseAR.xcframework.zip` on the GitHub release and as the
-SwiftPM product, and its podspec is used from the repository (`:git`/`:tag`
-or `:path`).
+UseSenseAddress and UseSenseAR always carry the core's version: the release
+builds every XCFramework from one tag, and SwiftPM serves every product from
+it. Neither is pushed to CocoaPods Trunk (read-only from 2026-12-02); they
+ship as `UseSenseAddress.xcframework.zip` and `UseSenseAR.xcframework.zip` on
+the GitHub release and as SwiftPM products, and their podspecs are used from
+the repository (`:git`/`:tag` or `:path`).
 
 ## Device test before publishing (required)
 

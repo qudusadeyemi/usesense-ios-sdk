@@ -10,7 +10,8 @@
 //
 
 import Foundation
-@_spi(UseSenseAR) import UseSenseSDK
+import UseSenseSDK
+@_spi(UseSenseAR) import UseSenseAddress
 
 final class DoorScanCoreAdapter: DoorScanCore {
     let run: FlowsClient?
