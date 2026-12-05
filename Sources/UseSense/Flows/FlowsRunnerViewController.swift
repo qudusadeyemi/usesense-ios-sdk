@@ -272,13 +272,14 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         switch action {
         case .captureFace(let toolId):
             presentFaceCapture(toolId: toolId)
-        case .captureDocument(let category, let documentTypes, let issuingCountries, let camera, let captureMethods):
+        case .captureDocument(let category, let documentTypes, let issuingCountries, let camera, let captureMethods, let retake):
             presentDocumentFlow(
                 category: category,
                 documentTypes: documentTypes,
                 issuingCountries: issuingCountries,
                 camera: camera,
-                methods: captureMethods
+                methods: captureMethods,
+                retake: retake
             )
         case .captureForm(let fields):
             presentForm(fields: fields)
@@ -903,10 +904,36 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         documentTypes: [String],
         issuingCountries: [String],
         camera: String?,
-        methods: [String]
+        methods: [String],
+        retake: DocumentRetake? = nil
     ) {
         let canScan = methods.isEmpty || methods.contains("camera")
         let canUpload = methods.isEmpty || methods.contains("upload")
+
+        // Asked again: say what happened, why and what to do, then straight to
+        // the camera (or the file picker), not the primer a second time.
+        if let retake {
+            let host = UIHostingController(rootView: FlowErrorView(
+                title: retake.title,
+                message: retake.message,
+                retryTitle: canScan
+                    ? FlowCopyResolver.text(\.buttons?.retake, default: "Take the photo again")
+                    : "Upload another file",
+                onRetry: { [weak self] in
+                    self?.dismiss(animated: true) {
+                        if canScan { self?.launchDocumentScanner() } else { self?.presentUploadPicker() }
+                    }
+                },
+                branding: brandingHeader,
+                secondaryTitle: (canScan && canUpload) ? "Upload a file instead" : nil,
+                onSecondary: (canScan && canUpload) ? { [weak self] in
+                    self?.dismiss(animated: true) { self?.presentUploadPicker() }
+                } : nil
+            ))
+            host.modalPresentationStyle = .fullScreen
+            present(host, animated: true)
+            return
+        }
 
         func showPrimer(docType: String?) {
             let host = UIHostingController(rootView: DocumentPrimerView(
@@ -1092,7 +1119,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// Upload a document (scanned or picked) and advance the run.
     private func uploadDocument(base64: String, captureMethod: String) {
         let category: String = {
-            if case .captureDocument(let cat, _, _, _, _) = view_?.pendingAction { return cat }
+            if case .captureDocument(let cat, _, _, _, _, _) = view_?.pendingAction { return cat }
             return "identity"
         }()
         // The confirm sheet has been dismissed; show the branded loader so the
@@ -1159,7 +1186,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// a capture surface is dismissed or an upload fails: the step is still
     /// parked server-side, so the subject can simply try again.
     private func restartDocumentCapture() {
-        guard case .captureDocument(let category, let documentTypes, let issuingCountries, let camera, let methods) = view_?.pendingAction else {
+        guard case .captureDocument(let category, let documentTypes, let issuingCountries, let camera, let methods, _) = view_?.pendingAction else {
             // The step moved on underneath us (or the run ended); re-render
             // against whatever the server now says rather than guessing.
             render()

@@ -175,6 +175,24 @@ public struct IdTypeSpec: Sendable, Equatable {
     }
 }
 
+/// A document capture asked again (server proof of address, rule 13): what
+/// happened, why and what to do, shown before the camera opens.
+/// `retriesLeft` counts the tries after this one.
+public struct DocumentRetake: Sendable, Equatable {
+    public let reason: String
+    public let title: String
+    public let message: String
+    public let retriesLeft: Int
+
+    static func decode(_ raw: Any?) -> DocumentRetake? {
+        guard let r = raw as? [String: Any],
+              let title = (r["title"] as? String)?.trimmingCharacters(in: .whitespaces), !title.isEmpty,
+              let message = (r["message"] as? String)?.trimmingCharacters(in: .whitespaces), !message.isEmpty
+        else { return nil }
+        return DocumentRetake(reason: (r["reason"] as? String) ?? "unreadable", title: title, message: message, retriesLeft: (r["retriesLeft"] as? Int) ?? 0)
+    }
+}
+
 /// The action the server parked at. The runner reads it and renders the
 /// matching native surface. A kind this SDK version does not know decodes as
 /// `.unsupported` (the rest of the view still decodes) and the runner shows a
@@ -182,7 +200,7 @@ public struct IdTypeSpec: Sendable, Equatable {
 /// See guides/flows/action-contract.mdx.
 public enum PendingAction: Sendable, Equatable {
     case captureFace(toolId: String?)
-    case captureDocument(category: String, documentTypes: [String], issuingCountries: [String], camera: String?, captureMethods: [String])
+    case captureDocument(category: String, documentTypes: [String], issuingCountries: [String], camera: String?, captureMethods: [String], retake: DocumentRetake? = nil)
     case captureForm(fields: [FormField])
     case captureIdNumber(idTypes: [IdTypeSpec])
     /// A step an optional module renders (`FlowStepExtension`): `kind` is
@@ -244,7 +262,7 @@ public enum PendingAction: Sendable, Equatable {
                 let camera = raw["camera"] as? String
                 let methodsRaw = (raw["captureMethods"] as? [String]) ?? []
                 let methods = methodsRaw.isEmpty ? ["camera", "upload"] : methodsRaw
-                return .captureDocument(category: category, documentTypes: types, issuingCountries: countries, camera: camera, captureMethods: methods)
+                return .captureDocument(category: category, documentTypes: types, issuingCountries: countries, camera: camera, captureMethods: methods, retake: DocumentRetake.decode(raw["retake"]))
             case "form":
                 let rawFields = raw["fields"] as? [Any] ?? []
                 return .captureForm(fields: rawFields.map(FormField.decode))
