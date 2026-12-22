@@ -127,12 +127,42 @@ public enum AddressCheck {
 
     /// Handles a tap on one of the module's local notifications. Returns
     /// false for anyone else's.
+    /// Also handles a tap on a push Sense sent through your APNs key
+    /// (hosted push): the server is told it was opened.
     @discardableResult
     public static func handle(notificationResponse: UNNotificationResponse) -> Bool {
-        guard let url = AddressReminderPlanner.link(fromUserInfo: notificationResponse.notification.request.content.userInfo),
+        let info = notificationResponse.notification.request.content.userInfo
+        if let prompt = AddressPushPayload.prompt(fromUserInfo: info) {
+            onMain { AddressModule.shared.accept(prompt) }
+            return true
+        }
+        guard let url = AddressReminderPlanner.link(fromUserInfo: info),
               let prompt = AddressPrompt.parseLocal(url) else { return false }
         onMain { AddressModule.shared.accept(prompt) }
         return true
+    }
+
+    /// True for a push Sense sent (hosted push). Use it in
+    /// `userNotificationCenter(_:willPresent:)` to show it in the foreground.
+    public static func isAddressPush(userInfo: [AnyHashable: Any]) -> Bool {
+        AddressPushPayload.prompt(fromUserInfo: userInfo) != nil
+    }
+
+    /// Hosted push (optional; your organisation adds its APNs key in Sense,
+    /// Settings, Data). Pass the token from
+    /// `application(_:didRegisterForRemoteNotificationsWithDeviceToken:)`.
+    /// The SDK registers it for every address check on this phone, and for
+    /// ones that start later. Without it Sense uses the other channels.
+    ///
+    /// `apnsEnvironment`: "sandbox" or "production"; nil reads it from the
+    /// build's provisioning profile (Xcode debug builds are sandbox).
+    public static func setPushToken(_ deviceToken: Data, apnsEnvironment: String? = nil) {
+        let env = apnsEnvironment == "sandbox" || apnsEnvironment == "production" ? apnsEnvironment! : AddressPushDevice.detectEnvironment()
+        let device = AddressPushDevice(token: AddressPushDevice.hex(deviceToken), apnsEnvironment: env)
+        onMain {
+            AddressPushTokenStore.save(device)
+            Task { @MainActor in await AddressModule.shared.registerPush() }
+        }
     }
 
     /// Presents the progress screen: the units, health, the next action,
@@ -262,7 +292,9 @@ final class AddressModule {
         exchange = Task { @MainActor in
             do {
                 let token = try await client.exchange(code: code, binding: binding, prompt: prompt, now: now)
-                return .success(store.save(token))
+                let saved = store.save(token)
+                if let id = saved.windowId { await self.registerPush(only: id) }
+                return .success(saved)
             } catch let e as FlowError {
                 return .failure(e)
             } catch {
@@ -386,7 +418,19 @@ final class AddressModule {
 
     /// `AddressCheck.clear()`: every token, the exchange binding and the
     /// module's reminders. Nothing is sent to the server.
+    /// Hosted push: registers the stored push token for every observation
+    /// window held (or one). Quiet on failure; the next launch tries again.
+    var pushDevice: () -> AddressPushDevice? = { AddressPushTokenStore.load() }
+
+    func registerPush(only windowId: String? = nil) async {
+        guard let device = pushDevice() else { return }
+        for token in store.all() where token.isObservation && (windowId == nil || token.windowId == windowId) {
+            try? await client(for: token).registerPush(token: token, device: device)
+        }
+    }
+
     func clear() async {
+        AddressPushTokenStore.save(nil)
         exchange?.cancel()
         exchange = nil
         pendingPrompt = nil
@@ -652,6 +696,7 @@ final class AddressModule {
                                   subjectRegion: token.subjectRegion, operatorName: token.operatorName)
         store.save(window)
         store.activate(windowId: id)
+        Task { @MainActor in await self.registerPush(only: id) }
         return store.load(windowId: id) ?? window
     }
 
@@ -977,8 +1022,11 @@ final class AddressProgressModel: ObservableObject {
             return
         case .needsSwitch(let current, let incoming):
             // Nothing replaced: the screen asks, naming both checks.
-            let named = await module.named(incoming)
-            switchRequest = SwitchRequest(current: current, incoming: named)
+            // Both named from their progress now: a check saved before the
+            // server named its place would otherwise read "An address check".
+            async let namedIncoming = module.named(incoming)
+            async let namedCurrent = module.named(current)
+            switchRequest = SwitchRequest(current: await namedCurrent, incoming: await namedIncoming)
             announce("This link is for a different address check. Choose which one to show.")
             return
         case .ready(let token):
@@ -1401,8 +1449,9 @@ struct AddressProgressScreen: View {
                 .accessibilityAddTraits(.isHeader)
             Text("This link is for a different address check from the one on this phone. Both are kept; choose which one to show.")
                 .font(.usBody(14)).foregroundColor(USColors.mutedForeground).fixedSize(horizontal: false, vertical: true)
-            Text("Shown now: \(AddressProgressCopy.label(request.current))").font(.usBody(14)).foregroundColor(USColors.foreground)
-            Text("This link: \(AddressProgressCopy.label(request.incoming))").font(.usBody(14)).foregroundColor(USColors.foreground)
+            let names = AddressProgressCopy.switchLabels(current: request.current, incoming: request.incoming)
+            Text("Shown now: \(names.current)").font(.usBody(14)).foregroundColor(USColors.foreground)
+            Text("This link: \(names.incoming)").font(.usBody(14)).foregroundColor(USColors.foreground)
             USButton("Switch to this link's check", variant: .primary, size: .small, fullWidth: false) { Task { await model.confirmSwitch() } }
             USButton("Keep the one shown now", variant: .ghost, size: .small, fullWidth: false) { Task { await model.keepCurrent() } }
         }

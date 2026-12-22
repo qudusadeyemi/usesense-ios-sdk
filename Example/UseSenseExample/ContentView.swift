@@ -268,9 +268,10 @@ struct ContentView: View {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue(useProduction ? "production" : "sandbox", forHTTPHeaderField: "x-environment")
+        let runRef = ExamplePush.newRunRef()
         var payload: [String: Any] = [
             "flowId": flowId,
-            "subject": ["externalRef": "ios-demo-\(Int(Date().timeIntervalSince1970))"],
+            "subject": ["externalRef": runRef],
             "mint_sdk_token": true,
             "sdk_version": "ios-demo",
         ]
@@ -308,6 +309,7 @@ struct ContentView: View {
                     isRunningFlow = false
                     return
                 }
+                ExamplePush.registerWithRelay(ref: runRef, environment: useProduction ? "production" : "sandbox")
                 launchFlow(flowRunId: runId, sdkToken: sdkToken)
             }
         }.resume()
@@ -343,10 +345,21 @@ struct ContentView: View {
 
     // Walk to the top-most presented view controller to present the (UIKit)
     // Flow runner from a SwiftUI app.
+    /// Active scenes first; a scene still becoming active (a notification
+    /// tap) is the next best.
+    private static func rank(_ s: UIScene.ActivationState) -> Int {
+        switch s {
+        case .foregroundActive: return 0
+        case .foregroundInactive: return 1
+        default: return 2
+        }
+    }
+
     static func topViewController() -> UIViewController? {
         let scene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
+            .sorted { rank($0.activationState) < rank($1.activationState) }
+            .first { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
         let keyWindow = scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
         var top = keyWindow?.rootViewController
         while let presented = top?.presentedViewController {

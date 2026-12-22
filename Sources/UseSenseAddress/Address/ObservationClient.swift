@@ -82,8 +82,9 @@ final class ObservationClient: @unchecked Sendable {
         return r
     }
 
-    static func heartbeatRequest(base: URL, token: String, windowId: String, heartbeat: [String: Any]) -> URLRequest? {
-        let body: [String: Any] = ["window_id": windowId, "sdk": ObservationBatch.sdk(), "heartbeat": heartbeat]
+    static func heartbeatRequest(base: URL, token: String, windowId: String, heartbeat: [String: Any], replacedBy: String? = nil) -> URLRequest? {
+        var body: [String: Any] = ["window_id": windowId, "sdk": ObservationBatch.sdk(), "heartbeat": heartbeat]
+        if let replacedBy { body["replaced_by"] = replacedBy }
         guard let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]) else { return nil }
         var r = request(base: base, path: "/v1/address/ingest/heartbeats", token: token)
         r.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")

@@ -18,15 +18,101 @@ final class ExampleAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
                                apiBaseURL: URL(string: kApiBase),
                                accessWiFiInformation: false)
         UNUserNotificationCenter.current().delegate = self
+        // Push: a token is issued without asking; showing alerts needs the
+        // notification permission, which the address check asks for.
+        application.registerForRemoteNotifications()
         return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        ExamplePush.deviceToken = deviceToken.map { String(format: "%02x", $0) }.joined()
+        // Hosted push: Sense pushes with the APNs key the organisation added in Settings.
+        AddressCheck.setPushToken(deviceToken)
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        print("[UseSense example] no push token: \(error.localizedDescription)")
+    }
+
+    /// Address pushes show while the app is open too.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let info = notification.request.content.userInfo
+        done(AddressCheck.isAddressPush(userInfo: info) || ExamplePush.relayLink(info) != nil ? [.banner, .list, .sound] : [])
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
-        if AddressCheck.handle(notificationResponse: response), let root = ContentView.topViewController() {
-            AddressCheck.open(from: root)
-        }
+        let info = response.notification.request.content.userInfo
+        // A push from the test relay carries the prompt's deep link, as a
+        // customer's own push would: opened like any link on our scheme.
+        let handled = ExamplePush.relayLink(info).map { AddressCheck.handle(url: $0) } ?? AddressCheck.handle(notificationResponse: response)
+        if handled { ExamplePush.openAddressCheck() }
         done()
+    }
+}
+
+/// Push for the example app. Two ways in, both optional:
+/// - hosted push: Sense sends with the APNs key in the organisation's
+///   Settings (`AddressCheck.setPushToken` above);
+/// - the test relay (functions/address-test-relay), standing in for a
+///   customer backend that receives `address.capture_prompt_due` and pushes
+///   the prompt itself. Each run registers this phone under its ref.
+enum ExamplePush {
+    static let productionRelay = "https://tzfsrqsjgxcpsxypxjof.supabase.co/functions/v1/address-test-relay"
+    static let stagingRelay = "https://emtkzbuqiiafxiacsert.supabase.co/functions/v1/address-test-relay"
+
+    static var deviceToken: String? {
+        get { UserDefaults.standard.string(forKey: "examplePushToken") }
+        set { UserDefaults.standard.set(newValue, forKey: "examplePushToken") }
+    }
+
+    /// The run's subject ref: random, so no other phone can claim its prompts at the relay.
+    static func newRunRef() -> String {
+        "ios-demo-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(20)
+    }
+
+    /// Shows the address check for a prompt the SDK just accepted. A tap on a
+    /// notification arrives while the app is still becoming active, when
+    /// there may be no screen to present on yet: then it waits for the app
+    /// to become active (once).
+    static func openAddressCheck() {
+        if let root = ContentView.topViewController() {
+            AddressCheck.open(from: root)
+            return
+        }
+        var token: NSObjectProtocol?
+        token = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            if let token { NotificationCenter.default.removeObserver(token) }
+            // One more turn of the run loop: SwiftUI attaches its root after activation.
+            DispatchQueue.main.async {
+                if let root = ContentView.topViewController() { AddressCheck.open(from: root) }
+            }
+        }
+    }
+
+    static func relayLink(_ info: [AnyHashable: Any]) -> URL? {
+        ((info["relay"] as? [String: Any])?["deep_link"] as? String).flatMap(URL.init(string:))
+    }
+
+    /// Registers this phone with the test relay for the run's ref. Quiet on failure.
+    static func registerWithRelay(ref: String, environment: String) {
+        guard let token = deviceToken,
+              let url = URL(string: (UserDefaults.standard.bool(forKey: "useStaging") ? stagingRelay : productionRelay) + "/devices") else { return }
+        var r = URLRequest(url: url)
+        r.httpMethod = "POST"
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        #if DEBUG
+        let apns = "sandbox"
+        #else
+        let apns = "production"
+        #endif
+        r.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "external_ref": ref, "platform": "ios", "token": token, "apns_environment": apns, "environment": environment,
+        ])
+        URLSession.shared.dataTask(with: r) { _, response, _ in
+            print("[UseSense example] relay registration: HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
+        }.resume()
     }
 }
 
@@ -48,10 +134,10 @@ struct UseSenseExampleApp: App {
             } else if CapturePreview.isEnabled {
                 CapturePreview()
             } else {
-                ContentView().onOpenURL { _ = AddressCheck.handle(url: $0) }
+                ContentView().onOpenURL { if AddressCheck.handle(url: $0) { ExamplePush.openAddressCheck() } }
             }
             #else
-            ContentView().onOpenURL { _ = AddressCheck.handle(url: $0) }
+            ContentView().onOpenURL { if AddressCheck.handle(url: $0) { ExamplePush.openAddressCheck() } }
             #endif
         }
     }

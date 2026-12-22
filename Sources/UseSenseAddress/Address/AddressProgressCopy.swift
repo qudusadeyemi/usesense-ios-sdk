@@ -62,6 +62,34 @@ enum AddressProgressCopy {
         }
     }
 
+    /// The two checks on the switch prompt, named so the person can tell
+    /// them apart: by place and operator, and, when those read the same (two
+    /// checks at one address), by when each was added to this phone.
+    static func switchLabels(current: AddressToken, incoming: AddressToken, now: Date = Date(),
+                             calendar: Calendar = .current, locale: Locale = Locale(identifier: "en_GB")) -> (current: String, incoming: String) {
+        let a = label(current), b = label(incoming)
+        guard a == b else { return (a, b) }
+        let added = { (t: AddressToken) in "\(a), added \(addedWhen(t.firstSeenAt, now: now, calendar: calendar, locale: locale))" }
+        return (added(current), added(incoming))
+    }
+
+    /// "today at 18:36", "yesterday at 09:10", "4 Dec".
+    static func addedWhen(_ date: Date, now: Date, calendar: Calendar, locale: Locale) -> String {
+        let time = DateFormatter()
+        time.locale = locale
+        time.calendar = calendar
+        time.timeZone = calendar.timeZone
+        time.dateFormat = "HH:mm"
+        if calendar.isDate(date, inSameDayAs: now) { return "today at \(time.string(from: date))" }
+        if let y = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: y) { return "yesterday at \(time.string(from: date))" }
+        let day = DateFormatter()
+        day.locale = locale
+        day.calendar = calendar
+        day.timeZone = calendar.timeZone
+        day.dateFormat = "d MMM"
+        return day.string(from: date)
+    }
+
     /// "2 of 3 nights confirmed. Ends Sunday." or, once ended, the stop
     /// code's message.
     static func headline(_ p: AddressProgress, calendar: Calendar = .current, locale: Locale = Locale(identifier: "en_GB")) -> String {

@@ -342,6 +342,17 @@ struct ObservationGeofence: Equatable {
     let radiusM: Double
     let outerRadiusM: Double?
 
+    /// Bug 10: within this, two checks' centres are one place (the server's `SAME_PLACE_M`).
+    static let samePlaceM = 200.0
+
+    /// The two centres are one place: a newer check here replaces an older one, another person's included.
+    func isSamePlace(as other: ObservationGeofence) -> Bool {
+        let r = 6_371_000.0, toRad = Double.pi / 180
+        let dLat = (other.lat - lat) * toRad, dLng = (other.lng - lng) * toRad
+        let a = sin(dLat / 2) * sin(dLat / 2) + cos(lat * toRad) * cos(other.lat * toRad) * sin(dLng / 2) * sin(dLng / 2)
+        return 2 * r * asin(min(1, sqrt(a))) <= Self.samePlaceM
+    }
+
     static func decode(_ raw: Any?) -> ObservationGeofence? {
         guard let r = raw as? [String: Any], let c = r["centre"] as? [String: Any],
               let lat = (c["lat"] as? NSNumber)?.doubleValue, let lng = (c["lng"] as? NSNumber)?.doubleValue,
@@ -417,8 +428,27 @@ final class ObservationWindow {
     /// from the first opening, so reopening never restarts them).
     var countdownId: String?
     var countdownStartedAt: Date?
+    /// Bug 10 (Dec 2026 field test): a newer check of the same kind was set
+    /// up on this phone; this one is told so (a heartbeat with
+    /// `replaced_by`, under this window's own token) until the server has
+    /// heard it, and the server ends it.
+    var replacedBy: String?
 
     var isCollecting: Bool { !stopped && route == "passive" }
+
+    /// RE-29 (Dec 2026 field test, bug 6): the phone keeps watching for this
+    /// long past `collect_until`, so an extension the server decided while
+    /// the phone was out of reach still finds it collecting. What it reads
+    /// in that time stays on the phone (`isHeld`) until the server moves
+    /// `collect_until` past it, and is deleted if it never does: nothing
+    /// read after the end the person agreed to leaves the phone.
+    static let graceSeconds: TimeInterval = 24 * 3600
+
+    /// Past `collect_until` and still inside the grace.
+    func isInGrace(_ now: Date) -> Bool {
+        guard let collectUntil else { return false }
+        return now >= collectUntil && now < collectUntil.addingTimeInterval(Self.graceSeconds)
+    }
 
     /// SDK-19: whether a burst with `trigger` may be taken at `now`. Region
     /// and visit events are taken at any hour of the collection period;
@@ -427,7 +457,7 @@ final class ObservationWindow {
     func allows(trigger: String, at now: Date, calendar: Calendar) -> Bool {
         guard isCollecting else { return false }
         if let collectFrom, now < collectFrom { return false }
-        if let collectUntil, now >= collectUntil { return false }
+        if let collectUntil, now >= collectUntil.addingTimeInterval(Self.graceSeconds) { return false }
         switch trigger {
         case "geofence_enter", "geofence_exit", "visit", "foreground", "setup_test":
             return true
@@ -437,9 +467,10 @@ final class ObservationWindow {
         }
     }
 
-    /// Section 9: collection ends at `collect_until`, reachable or not.
+    /// Section 9: collection ends at `collect_until` plus the grace,
+    /// reachable or not.
     func isPastCollection(_ now: Date) -> Bool {
-        collectUntil.map { now >= $0 } ?? false
+        collectUntil.map { now >= $0.addingTimeInterval(Self.graceSeconds) } ?? false
     }
 
     /// The Wi-Fi block may be sent: the server asked for it and the pepper is known.
@@ -825,7 +856,7 @@ extension ObservationWindow {
         for (k, v) in dates { if let v { d[k] = v.timeIntervalSince1970 } }
         let texts: [(String, String?)] = [("pe", pepper), ("sr", stopReason), ("ht", haltedToken), ("h", health),
                                           ("ds", dailyPeriod?.start), ("de", dailyPeriod?.end), ("tz", timeZone),
-                                          ("us", unannouncedSlotStart), ("ci", countdownId)]
+                                          ("us", unannouncedSlotStart), ("ci", countdownId), ("rb", replacedBy)]
         if let c = countdownStartedAt { d["cs"] = c.timeIntervalSince1970 }
         d["uh"] = unannouncedSlotHours
         for (k, v) in texts { if let v { d[k] = v } }
@@ -851,6 +882,7 @@ extension ObservationWindow {
         radioWifi = (d["rw"] as? Bool) ?? false; activityConsented = (d["ac"] as? Bool) ?? false; stopped = (d["st"] as? Bool) ?? false
         pepper = d["pe"] as? String; stopReason = d["sr"] as? String; haltedToken = d["ht"] as? String; health = d["h"] as? String
         timeZone = d["tz"] as? String; unannouncedSlotStart = d["us"] as? String; countdownId = d["ci"] as? String
+        replacedBy = d["rb"] as? String
         countdownStartedAt = date("cs"); unannouncedSlotHours = int("uh", 3)
         if let s = d["ds"] as? String, let e = d["de"] as? String { dailyPeriod = DailyPeriod(start: s, end: e) }
         if let week = d["dp"] as? [String: [[String]]] {

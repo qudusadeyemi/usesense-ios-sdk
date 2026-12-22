@@ -288,9 +288,30 @@ final class ObservationRuntime: NSObject {
         w.refusals = 0
         tokens.save(AddressToken(token: answer.token, tokenType: "observation", windowId: w.windowId, expiresAt: answer.tokenExpiresAt,
                                  firstSeenAt: now(), apiBaseURL: apiBaseURL.absoluteString))
+        // The person set this check up on this phone just now: it is the one
+        // shown. Only a link from elsewhere asks before taking over.
+        tokens.activate(windowId: w.windowId)
+        // Hosted push: a token the app already handed over covers this window too.
+        let windowId = w.windowId
+        Task { @MainActor in await AddressModule.shared.registerPush(only: windowId) }
         state.windows.removeAll { $0.windowId == w.windowId }
         state.windows.append(w)
         stateStore.save(state)
+        // Bug 10: the phone follows one check of each kind at a place. An
+        // older one at the same place stops here and the server is told it
+        // was replaced; a check of another place (another person's home on an
+        // agent's phone) stands.
+        let older = state.windows.filter { o in
+            guard o.windowId != w.windowId, o.profile == w.profile, o.replacedBy == nil,
+                  !(o.stopped && (o.stopReason == "window_ended" || o.stopReason == "replaced")),
+                  let a = o.geofence, let b = w.geofence, a.isSamePlace(as: b) else { return false }
+            return true
+        }
+        for o in older {
+            update(o.windowId) { $0.replacedBy = w.windowId }
+            if !o.stopped { stopCollection(windowId: o.windowId, reason: "replaced", upload: true) }
+        }
+        if !older.isEmpty { Task { await self.reportReplaced() } }
         var stop: Task<Void, Never>?
         if w.isCollecting && manager.authorization == .always {
             reregister()
@@ -323,6 +344,10 @@ final class ObservationRuntime: NSObject {
     /// the task, so the cancellations never undo it.
     @discardableResult
     func stopCollection(windowId: String, reason: String?, upload: Bool) -> Task<Void, Never> {
+        // Bug 6: what was read in the grace past collect_until never goes up
+        // unless an extension moved collect_until past it, which it has not
+        // by the time collection stops.
+        if let until = window(windowId)?.collectUntil { queue?.deleteBursts(windowId: windowId, from: until) }
         update(windowId) {
             $0.stopped = true
             if let reason { $0.stopReason = reason }
@@ -532,12 +557,31 @@ final class ObservationRuntime: NSObject {
         return h
     }
 
+    /// Bug 10: tells the server, under each replaced window's own token,
+    /// which check replaced it, until it has heard (a 200 or the window
+    /// already ended). Run on adopt and on every launch.
+    func reportReplaced() async {
+        for w in state.windows where w.replacedBy != nil {
+            guard let newer = w.replacedBy, let token = tokens.load(windowId: w.windowId), let base = URL(string: token.apiBaseURL),
+                  let request = ObservationClient.heartbeatRequest(base: base, token: token.token, windowId: w.windowId, heartbeat: heartbeat(for: w), replacedBy: newer)
+            else { continue }
+            switch await client.send(request) {
+            case .ok, .windowEnded, .unauthorized, .invalid:
+                // Heard, already over, or the token is gone: nothing more to tell.
+                update(w.windowId) { $0.replacedBy = nil; $0.stopped = true; $0.stopReason = "replaced" }
+            default:
+                break // offline or rate limited: tried again on the next launch
+            }
+        }
+    }
+
     /// Every launch or relaunch, once per window (the server takes one per
     /// window per minute). A refused token gets this one try whatever its
     /// backoff. True when a refused token was taken again (its queue may go).
     @discardableResult
     func sendLaunchHeartbeats(fix: ObservationFix?) async -> Bool {
         launchHeartbeatDue = false
+        await reportReplaced()
         let t = now()
         var recovered = false
         for w in collecting {
@@ -650,7 +694,7 @@ final class ObservationRuntime: NSObject {
         let heartbeat = heartbeat(for: w)
         let limit = min(w.maxReadings, w.batchReadingLimit ?? w.maxReadings)
         let maxCompressed = w.maxCompressedBytes
-        return queue.freezeBatch(windowId: w.windowId, maxReadings: limit, build: { batchId, seq, bursts, dropped, since in
+        return queue.freezeBatch(windowId: w.windowId, maxReadings: limit, heldFrom: w.collectUntil, build: { batchId, seq, bursts, dropped, since in
             try ObservationBatch.body(batchId: batchId, windowId: w.windowId, seq: seq, pepperVersion: w.pepperVersion,
                                       bursts: ActivityMapping.attach(samples, to: bursts), dropped: dropped, droppedSince: since, heartbeat: heartbeat)
         }, fits: { body in
@@ -763,7 +807,10 @@ final class ObservationRuntime: NSObject {
             manager.stopMonitoringRegion(id: Self.regionPrefix + windowId)
             manager.startMonitoringRegion(id: Self.regionPrefix + windowId, lat: g.lat, lng: g.lng, radiusM: g.radiusM)
         }
-        if stop == nil && w.isCollecting && w.isPastCollection(now()) {
+        // The server answered: past collect_until it would have extended by
+        // now if it meant to (it decides before the last night), so the
+        // grace (bug 6) is over at once.
+        if stop == nil && w.isCollecting && (w.isPastCollection(now()) || w.isInGrace(now())) {
             stop = stopCollection(windowId: windowId, reason: "window_ended", upload: true)
         }
         await stop?.value

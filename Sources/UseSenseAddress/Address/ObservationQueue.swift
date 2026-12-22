@@ -262,10 +262,12 @@ final class ObservationQueue {
         locked { pendingUnlocked(windowId) }
     }
 
-    private func pendingUnlocked(_ windowId: String) -> [(id: Int, readings: Int, burst: [String: Any])] {
+    private func pendingUnlocked(_ windowId: String, before: Date? = nil) -> [(id: Int, readings: Int, burst: [String: Any])] {
         var out: [(Int, Int, [String: Any])] = []
         var unreadable: [(Int, Int)] = []
-        run("SELECT id, readings, body FROM bursts WHERE window_id = ? ORDER BY at, id", [.text(windowId)]) { s in
+        let sql = "SELECT id, readings, body FROM bursts WHERE window_id = ?" + (before == nil ? "" : " AND at < ?") + " ORDER BY at, id"
+        let args: [Value] = [.text(windowId)] + (before.map { [.real($0.timeIntervalSince1970)] } ?? [])
+        run(sql, args) { s in
             let id = Int(sqlite3_column_int64(s, 0))
             if let data = self.sealer.open(Self.blob(s, 2)), let burst = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                 out.append((id, Int(sqlite3_column_int64(s, 1)), burst))
@@ -314,9 +316,11 @@ final class ObservationQueue {
     /// into the body, which must pass `fits` (fewer bursts are tried until it
     /// does). The bursts leave the bursts table and the drop count moves into
     /// the batch. Nil when nothing waits.
-    func freezeBatch(windowId: String, maxReadings: Int, build: (String, Int, [[String: Any]], Int, Date?) throws -> Data, fits: (Data) -> Bool) -> QueuedBatch? {
+    /// `heldFrom`: bursts taken at or after it wait (the grace past
+    /// `collect_until`, bug 6) and are not frozen.
+    func freezeBatch(windowId: String, maxReadings: Int, heldFrom: Date? = nil, build: (String, Int, [[String: Any]], Int, Date?) throws -> Data, fits: (Data) -> Bool) -> QueuedBatch? {
         locked {
-            let pending = pendingUnlocked(windowId)
+            let pending = pendingUnlocked(windowId, before: heldFrom)
             let dropped = droppedUnlocked(windowId)
             guard !pending.isEmpty || dropped.readings > 0 else { return nil }
             var take: [(id: Int, readings: Int, burst: [String: Any])] = []
@@ -354,6 +358,18 @@ final class ObservationQueue {
                 }
                 take.removeLast(max(1, take.count / 2))
             }
+        }
+    }
+
+    /// Bug 6: the bursts taken at or after `from` (the grace past
+    /// `collect_until`) are deleted unsent. Returns how many readings went.
+    @discardableResult
+    func deleteBursts(windowId: String, from: Date) -> Int {
+        locked {
+            var n = 0
+            run("SELECT COALESCE(SUM(readings), 0) FROM bursts WHERE window_id = ? AND at >= ?", [.text(windowId), .real(from.timeIntervalSince1970)]) { n = Int(sqlite3_column_int64($0, 0)) }
+            run("DELETE FROM bursts WHERE window_id = ? AND at >= ?", [.text(windowId), .real(from.timeIntervalSince1970)])
+            return n
         }
     }
 

@@ -1000,4 +1000,26 @@ final class AddressWindowsTests: XCTestCase {
         let clear: ((() -> Void)?) -> Void = AddressCheck.clear(completion:)
         XCTAssertNotNil(clear)
     }
+
+    func testSwitchLabelsTellSameNamedChecksApartByWhenAdded() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Europe/London")!
+        let now = Date(timeIntervalSince1970: 1_797_187_000) // 13 Dec 2026, 18:36 London
+        func token(_ id: String, seen: Date, area: String? = nil) -> AddressToken {
+            AddressToken(token: "t_\(id)", windowId: id, claimId: nil, expiresAt: nil, firstSeenAt: seen,
+                         apiBaseURL: "https://example.test", subjectArea: area, operatorName: "Sense QA")
+        }
+        // Different places: named by place, no dates needed.
+        let a = AddressProgressCopy.switchLabels(current: token("w1", seen: now, area: "Ikeja"), incoming: token("w2", seen: now, area: "Yaba"), now: now, calendar: cal)
+        XCTAssertEqual(a.current, "Ikeja, for Sense QA")
+        XCTAssertEqual(a.incoming, "Yaba, for Sense QA")
+        // Same name: when each was added tells them apart.
+        let old = now.addingTimeInterval(-9 * 86_400)
+        let b = AddressProgressCopy.switchLabels(current: token("w1", seen: old), incoming: token("w2", seen: now), now: now, calendar: cal)
+        XCTAssertEqual(b.current, "An address check for Sense QA, added 4 Dec")
+        XCTAssertEqual(b.incoming, "An address check for Sense QA, added today at 18:36")
+        let y = AddressProgressCopy.switchLabels(current: token("w1", seen: now.addingTimeInterval(-86_400)), incoming: token("w2", seen: now), now: now, calendar: cal)
+        XCTAssertEqual(y.current, "An address check for Sense QA, added yesterday at 18:36")
+    }
+
 }

@@ -427,6 +427,15 @@ final class AddressModuleClient: @unchecked Sendable {
         _ = try await send(try request("POST", Self.windowPath(windowId, "/prompts/\(id)/handled"), token: token.token, body: ["how": how]))
     }
 
+    /// Hosted push: this phone's push token, registered for the window's
+    /// person (`PUT .../push-token`). The organisation's own APNs key sends.
+    func registerPush(token: AddressToken, device: AddressPushDevice) async throws {
+        guard let windowId = token.windowId else { return }
+        var body: [String: Any] = ["platform": "ios", "token": device.token]
+        body["apns_environment"] = device.apnsEnvironment
+        _ = try await send(try request("PUT", Self.windowPath(windowId, "/push-token"), token: token.token, body: body))
+    }
+
     /// Withdraws one purpose (PR-2: the others are untouched).
     func withdraw(token: AddressToken, purpose: String, textVersion: String?) async throws {
         guard let windowId = token.windowId else { return }

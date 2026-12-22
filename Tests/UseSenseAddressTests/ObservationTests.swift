@@ -267,7 +267,12 @@ final class ObservationWireTests: XCTestCase {
         XCTAssertTrue(w.allows(trigger: "geofence_enter", at: at("2026-12-02T14:00:00Z"), calendar: utc), "arrival at any hour")
         XCTAssertTrue(w.allows(trigger: "visit", at: at("2026-12-02T14:00:00Z"), calendar: utc))
         XCTAssertFalse(w.allows(trigger: "geofence_enter", at: at("2026-12-01T11:00:00Z"), calendar: utc), "before collect_from")
-        XCTAssertFalse(w.allows(trigger: "geofence_enter", at: at("2026-12-05T12:00:00Z"), calendar: utc), "from collect_until")
+        // Bug 6: the 24-hour grace past collect_until; the readings are held, not sent.
+        XCTAssertTrue(w.allows(trigger: "geofence_enter", at: at("2026-12-05T12:00:00Z"), calendar: utc), "in the grace")
+        XCTAssertTrue(w.isInGrace(at("2026-12-05T12:00:00Z")))
+        XCTAssertFalse(w.isPastCollection(at("2026-12-06T11:59:00Z")))
+        XCTAssertFalse(w.allows(trigger: "geofence_enter", at: at("2026-12-06T12:00:00Z"), calendar: utc), "from collect_until plus 24 hours")
+        XCTAssertTrue(w.isPastCollection(at("2026-12-06T12:00:00Z")))
         let stopped = window()
         stopped.stopped = true
         XCTAssertFalse(stopped.allows(trigger: "geofence_enter", at: at("2026-12-02T22:00:00Z"), calendar: utc))
@@ -832,7 +837,8 @@ final class ObservationRuntimeTests: XCTestCase {
         center = FakeObsCenter()
         http = FakeObsHTTP()
         stateStorage = InMemoryAddressSecretStorage()
-        tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage())
+        // The test clock, not the real one: the fixture token expires 2026-12-10.
+        tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage(), now: { [weak self] in self?.now ?? Date() })
         queue = ObsTestSupport.tempQueue(now: { [weak self] in self?.now ?? Date() })
         service = FakeAttestService()
         attestor = CheckInAttestor(service: service, store: CheckInAttestationTests.memoryStore())
@@ -855,11 +861,11 @@ final class ObservationRuntimeTests: XCTestCase {
         return r
     }
 
-    private func answer(route: String = "passive", wifi: Bool = false) -> ObservationSetupAnswer {
+    private func answer(route: String = "passive", wifi: Bool = false, windowId: String = "w1", token: String = "obs_abc", lat: Double = 6.6) -> ObservationSetupAnswer {
         ObservationSetupAnswer.decode([
-            "window_id": "w1", "observation_token": "obs_abc", "token_expires_at": "2026-12-10T00:00:00Z", "route": route,
+            "window_id": windowId, "observation_token": token, "token_expires_at": "2026-12-10T00:00:00Z", "route": route,
             "collect_from": "2026-12-01T00:00:00Z", "collect_until": "2026-12-08T00:00:00Z",
-            "daily_period": ["start": "21:00", "end": "06:00"], "geofence": ["centre": ["lat": 6.6, "lng": 3.35], "radius_m": 150],
+            "daily_period": ["start": "21:00", "end": "06:00"], "geofence": ["centre": ["lat": lat, "lng": 3.35], "radius_m": 150],
             "cadence": ["still_seconds": 900, "period_margin_minutes": 60], "pepper": "sense-pepper-v1", "pepper_version": 1,
             "radio": ["wifi": wifi, "cell": false],
             "notifications": [["notification_id": "n1", "template": "NT-FIRST-EVENING", "title": "Address check", "body": "Tonight is night 1",
@@ -891,6 +897,94 @@ final class ObservationRuntimeTests: XCTestCase {
 
     /// 8.5: passive setup registers region (150 m, the server's centre),
     /// visits, significant changes and the refresh task; prompts are shown.
+    /// A check set up on this phone is the one shown, even with an older
+    /// check held; only a link from elsewhere asks before taking over.
+    func test_adopt_makesTheNewCheckTheShownOne() async {
+        tokens.save(AddressToken(token: "obs_old", tokenType: "observation", windowId: "w0", expiresAt: now.addingTimeInterval(30 * 86_400),
+                                 firstSeenAt: now.addingTimeInterval(-9 * 86_400), apiBaseURL: "https://api.test"))
+        XCTAssertEqual(tokens.load()?.windowId, "w0")
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        XCTAssertEqual(tokens.load()?.windowId, "w1", "the check just set up is shown")
+        XCTAssertNotNil(tokens.load(windowId: "w0"), "the older check is kept")
+    }
+
+    /// Bug 10: a newer check of the same kind set up on this phone replaces
+    /// the older one: it stops, and the server hears it under the older
+    /// check's own token, once.
+    func test_adopt_replacesTheOlderCheck_andTellsTheServer() async throws {
+        let r = runtime()
+        r.adopt(answer(windowId: "w0", token: "obs_old"), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        http.requests.removeAll()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        XCTAssertEqual(r.window("w0")?.stopped, true)
+        XCTAssertEqual(r.window("w0")?.stopReason, "replaced")
+        XCTAssertEqual(r.window("w1")?.stopped, false)
+        let told = http.heartbeats.filter { ($0.value(forHTTPHeaderField: "Authorization") ?? "").hasSuffix("obs_old") }
+        XCTAssertEqual(told.count, 1)
+        let body = ObsTestSupport.json(told[0].httpBody ?? Data())
+        XCTAssertEqual(body["window_id"] as? String, "w0")
+        XCTAssertEqual(body["replaced_by"] as? String, "w1")
+        XCTAssertNil(r.window("w0")?.replacedBy, "heard: not sent again")
+        // A later launch says nothing more about w0.
+        http.requests.removeAll()
+        await r.reportReplaced()
+        XCTAssertTrue(http.heartbeats.isEmpty)
+    }
+
+    /// Bug 10: a newer check of another place (another person's home on an
+    /// agent's phone) leaves the older one running.
+    func test_adopt_atAnotherPlace_leavesTheOlderCheckRunning() async {
+        let r = runtime()
+        r.adopt(answer(windowId: "w0", token: "obs_old", lat: 6.7), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        http.requests.removeAll()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        XCTAssertEqual(r.window("w0")?.stopped, false)
+        XCTAssertNil(r.window("w0")?.replacedBy)
+        XCTAssertTrue(http.heartbeats.filter { ($0.value(forHTTPHeaderField: "Authorization") ?? "").hasSuffix("obs_old") && ObsTestSupport.json($0.httpBody ?? Data())["replaced_by"] != nil }.isEmpty)
+    }
+
+    /// Bug 6: readings in the grace past collect_until stay on the phone;
+    /// they go up once an extension moves collect_until past them, and are
+    /// deleted unsent when the grace ends without one.
+    func test_grace_holdsReadingsUntilExtended_andDeletesThemOtherwise() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        now = CheckInCapture.date("2026-12-08T02:00:00Z")!
+        await runWake(r, trigger: "geofence_enter", windowId: "w1", fixes: [ObsTestSupport.fix(at: now)])
+        XCTAssertEqual(r.window("w1")?.stopped, false, "in the grace")
+        XCTAssertGreaterThan(queue.depth(windowId: "w1"), 0, "taken and held")
+        http.requests.removeAll()
+        await r.uploadAll()
+        XCTAssertTrue(http.batches.isEmpty, "held: nothing sent")
+        // No extension came: at the grace's end the held readings are deleted, unsent.
+        now = CheckInCapture.date("2026-12-09T00:00:01Z")!
+        await r.wake(trigger: "geofence_enter", windowId: "w1")
+        await settle()
+        XCTAssertEqual(r.window("w1")?.stopped, true)
+        XCTAssertEqual(queue.depth(windowId: "w1"), 0)
+        XCTAssertTrue(http.batches.isEmpty)
+    }
+
+    func test_grace_extensionReleasesTheHeldReadings() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        now = CheckInCapture.date("2026-12-08T02:00:00Z")!
+        await runWake(r, trigger: "geofence_enter", windowId: "w1", fixes: [ObsTestSupport.fix(at: now)])
+        // The server extends (a retune moving collect_until 3 days on).
+        r.window("w1")?.collectUntil = CheckInCapture.date("2026-12-11T00:00:00Z")
+        http.requests.removeAll()
+        await r.uploadAll()
+        XCTAssertEqual(http.batches.count, 1, "the held readings go up")
+    }
+
     func test_adoptPassive_registersEverything() async {
         let r = runtime()
         r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
@@ -1041,10 +1135,10 @@ final class ObservationRuntimeTests: XCTestCase {
         await r.wake(trigger: "significant_change", seed: [ObsTestSupport.fix(at: now)])
         XCTAssertEqual(queue.depth(windowId: "w1"), 0, "outside the daily period: nothing")
         XCTAssertEqual(manager.locationRequests, 0)
-        now = CheckInCapture.date("2026-12-08T00:00:01Z")!
+        now = CheckInCapture.date("2026-12-09T00:00:01Z")!
         await r.wake(trigger: "geofence_enter", windowId: "w1")
         await settle()
-        XCTAssertEqual(r.window("w1")?.stopped, true, "collect_until passed: stopped")
+        XCTAssertEqual(r.window("w1")?.stopped, true, "collect_until plus the grace passed: stopped")
         XCTAssertFalse(manager.visits)
         XCTAssertTrue(manager.regions.isEmpty)
     }
@@ -1426,10 +1520,14 @@ final class ObservationRuntimeTests: XCTestCase {
 
     /// A retune that moves collect_until into the past stops the window and
     /// still uploads what is queued.
+    /// Readings taken before the new end go up; any after it never leave
+    /// the phone (bug 6).
     func test_collectUntilPassed_byRetune_uploadsTheQueue() async {
         let r = await queuedRuntime()
+        let taken = now
+        now = now.addingTimeInterval(600)
         http.answers = [(200, ["ack": NSNull(), "command": "retune", "health": "working", "route": "passive",
-                               "retune": ["collect_until": CheckInCapture.isoString(now.addingTimeInterval(-60))]])]
+                               "retune": ["collect_until": CheckInCapture.isoString(taken.addingTimeInterval(60))]])]
         await r.sendLaunchHeartbeats(fix: nil)
         await settle()
         XCTAssertEqual(r.window("w1")?.stopped, true)
@@ -1577,8 +1675,9 @@ final class ObservationPlaceTimeTests: XCTestCase {
     private var now = CheckInCapture.date("2026-12-02T19:30:00Z")!
     private var manager = FakeObsLocationManager()
     private var center = FakeObsCenter()
-    private var tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage())
-    private var queue = ObsTestSupport.tempQueue()
+    // The test clock, not the real one: the fixture token expires 2026-12-10.
+    private lazy var tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage(), now: { [unowned self] in self.now })
+    private lazy var queue = ObsTestSupport.tempQueue(now: { [unowned self] in self.now })
     /// The zone each calendar was asked for.
     private var zonesAsked: [String?] = []
 
