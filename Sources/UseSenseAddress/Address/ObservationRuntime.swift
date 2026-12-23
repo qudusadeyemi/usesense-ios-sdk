@@ -315,6 +315,11 @@ final class ObservationRuntime: NSObject {
         var stop: Task<Void, Never>?
         if w.isCollecting && manager.authorization == .always {
             reregister()
+            // Dec 2026: setup happens at the place, often already inside the
+            // night. Its readings are the first evidence; without them a phone
+            // that then stays still gives iOS nothing to wake the app for.
+            let id = w.windowId
+            Task { @MainActor in await self.wake(trigger: "foreground", windowId: id) }
         } else {
             stop = stopCollection(windowId: w.windowId, reason: w.route == "check_in" ? "route_check_in" : "permission_withdrawn", upload: true)
         }
@@ -438,6 +443,16 @@ final class ObservationRuntime: NSObject {
             if self.burst?.generation == generation { await finishBurst() }
         }
         await withCheckedContinuation { burstWaiters.append($0) }
+    }
+
+    /// The server's silent wake push (passive/wake.ts on the server): a
+    /// periodic burst, taken only inside the daily period, its upload, and a
+    /// heartbeat, inside the 30 seconds iOS gives. True when anything was sent.
+    func pushWake() async -> Bool {
+        guard !collecting.isEmpty else { return false }
+        await wake(trigger: "periodic")
+        await sendLaunchHeartbeats(fix: nil)
+        return true
     }
 
     private func allows(_ w: ObservationWindow, trigger: String, windowId: String?) -> Bool {

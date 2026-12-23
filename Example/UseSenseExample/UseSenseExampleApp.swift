@@ -24,6 +24,12 @@ final class ExampleAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         return true
     }
 
+    // The address check's silent wake (hosted push), a few times a night.
+    func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+                     fetchCompletionHandler completion: @escaping (UIBackgroundFetchResult) -> Void) {
+        if !AddressCheck.handleBackgroundPush(userInfo: userInfo, completion: completion) { completion(.noData) }
+    }
+
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         ExamplePush.deviceToken = deviceToken.map { String(format: "%02x", $0) }.joined()
         // Hosted push: Sense pushes with the APNs key the organisation added in Settings.

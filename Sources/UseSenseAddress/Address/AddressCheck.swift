@@ -165,6 +165,25 @@ public enum AddressCheck {
         }
     }
 
+    /// Hosted push: the silent wake Sense sends a few times a night while
+    /// the check runs in the background. A phone that stays at home gives
+    /// iOS no location event to wake the app for, so this push is what lets
+    /// it take that night's readings. Call from
+    /// `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`
+    /// (list `remote-notification` under `UIBackgroundModes`). True when the
+    /// push was Sense's: the SDK takes its readings, uploads them and calls
+    /// `completion` within iOS's 30 seconds. False for anyone else's push,
+    /// whose `completion` stays yours to call.
+    @discardableResult
+    public static func handleBackgroundPush(userInfo: [AnyHashable: Any], completion: @escaping (UIBackgroundFetchResult) -> Void) -> Bool {
+        guard AddressPushPayload.isWake(userInfo) else { return false }
+        onMain {
+            guard let runtime = AddressModule.shared.observation else { completion(.noData); return }
+            Task { @MainActor in completion(await runtime.pushWake() ? .newData : .noData) }
+        }
+        return true
+    }
+
     /// Presents the progress screen: the units, health, the next action,
     /// reminders, and "What's collected and how to stop". `completion` runs
     /// when the screen is closed.

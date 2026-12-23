@@ -910,6 +910,55 @@ final class ObservationRuntimeTests: XCTestCase {
         XCTAssertNotNil(tokens.load(windowId: "w0"), "the older check is kept")
     }
 
+    /// Dec 2026 field test: setup takes the first readings at once (the
+    /// person is at the place, often already inside the night), whatever
+    /// the hour; a phone that then stays still gives iOS nothing to wake for.
+    func test_adopt_takesTheSetupReading() async {
+        now = ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z")!
+        let r = runtime()
+        manager.locationRequests = 0
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        XCTAssertEqual(manager.locationRequests, 1, "a reading is asked for at setup, outside the night too")
+        await r.locationsDelivered([ObsTestSupport.fix(at: now)])
+        await r.finishBurst()
+        await settle()
+        XCTAssertEqual(queuedBursts().first?["trigger"] as? String, "foreground")
+    }
+
+    /// The server's nightly silent push: Sense's payload only; inside the
+    /// night a periodic burst is taken and sent with a heartbeat, outside it
+    /// only the heartbeat.
+    func test_pushWake_takesTheNightsReading() async {
+        XCTAssertTrue(AddressPushPayload.isWake(["aps": ["content-available": 1], "usesense": ["kind": "observation_wake", "window_id": "w1"]]))
+        XCTAssertFalse(AddressPushPayload.isWake(["usesense": ["notification_id": "n1"]]))
+        XCTAssertFalse(AddressPushPayload.isWake(["aps": ["content-available": 1]]))
+        now = ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z")!
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        await r.finishBurst()
+        await settle()
+        // Midday, outside 21:00 to 06:00 with its hour's margin: a heartbeat, no reading.
+        now = now.addingTimeInterval(3600)
+        manager.locationRequests = 0
+        http.requests.removeAll()
+        let sentNoon = await r.pushWake()
+        XCTAssertTrue(sentNoon)
+        XCTAssertEqual(manager.locationRequests, 0)
+        XCTAssertEqual(http.heartbeats.count, 1)
+        // 01:30: a periodic burst.
+        now = ISO8601DateFormatter().date(from: "2026-12-02T01:30:00Z")!
+        let task = Task { await r.pushWake() }
+        await settle()
+        XCTAssertEqual(manager.locationRequests, 1)
+        await r.locationsDelivered([ObsTestSupport.fix(at: now)])
+        await r.finishBurst()
+        let sentNight = await task.value
+        XCTAssertTrue(sentNight)
+        XCTAssertTrue(queuedBursts().contains { $0["trigger"] as? String == "periodic" })
+    }
+
     /// Bug 10: a newer check of the same kind set up on this phone replaces
     /// the older one: it stops, and the server hears it under the older
     /// check's own token, once.
@@ -1740,6 +1789,8 @@ final class ObservationPlaceTimeTests: XCTestCase {
         tokens.save(AddressToken(token: "obs_abc", tokenType: "observation", windowId: "w1", expiresAt: nil, firstSeenAt: now,
                                  apiBaseURL: "https://api.test", placeTimeZone: "UTC"))
         r.adopt(answer(zone: "Africa/Lagos"), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        await r.finishBurst() // the setup reading's burst
         await settle()
         zonesAsked = []
         await r.wake(trigger: "significant_change", seed: (0..<5).map { _ in ObsTestSupport.fix(at: now) })

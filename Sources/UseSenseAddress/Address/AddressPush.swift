@@ -41,6 +41,10 @@ enum AddressPushPayload {
         return AddressPrompt(notificationId: id, action: nil, windowId: s("window_id"), claimId: s("claim_id"),
                              exchangeCode: nil, scheme: nil, visitId: s("visit_id"))
     }
+    /// The server's nightly silent wake (passive route): `{aps: {content-available: 1}, usesense: {kind: observation_wake}}`.
+    static func isWake(_ info: [AnyHashable: Any]) -> Bool {
+        (info["usesense"] as? [String: Any])?["kind"] as? String == "observation_wake"
+    }
 }
 
 /// Where the token handed to `setPushToken` is kept between launches, so a
