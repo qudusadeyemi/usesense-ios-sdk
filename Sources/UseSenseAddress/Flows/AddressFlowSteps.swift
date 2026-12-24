@@ -278,7 +278,8 @@ final class AddressRunHandler: FlowStepRunHandler {
                 case .idle:
                     model.secondaryStatus = nil
                 case .uploading:
-                    model.secondaryStatus = "Adding your photo..."
+                    // The inline card shows the upload (UPLOAD-v1).
+                    model.secondaryStatus = nil
                     model.secondaryStatusIsGood = false
                 case .done:
                     model.secondaryStatus = FlowCopyResolver.text(\.location?.frontageDone, default: "Photo added.")
@@ -352,7 +353,12 @@ final class AddressRunHandler: FlowStepRunHandler {
 
         Task {
             // A photo still uploading is waited for (bounded), with the form
-            // busy, so tapping Continue early does not drop it.
+            // busy, so tapping Continue early does not drop it, and the form
+            // says what it is waiting for.
+            if upload?.isUploading == true {
+                model.secondaryStatus = UploadCopyText.waiting
+                model.secondaryStatusIsGood = false
+            }
             let frontageDocumentId = await upload?.settle()
             // An error screen or the end of the run took the surface away
             // while we waited.
@@ -872,16 +878,23 @@ final class AddressRunHandler: FlowStepRunHandler {
 
     /// One photo: its own burst from the shutter (up to 10 s) while it
     /// uploads, at 960 px, quality 80, no EXIF. Only the document id and a
-    /// small preview are kept; nothing is written to disk.
+    /// small preview are kept; nothing is written to disk. The photo goes in
+    /// the thumbnail tray at once and uploads in the background (UPLOAD-v1):
+    /// the person can take the next one while it sends.
     func takeDoorPhoto(_ image: UIImage, shutterAt: Date, into model: DoorPhotoModel) {
-        let thumbnail = DoorPhotoCapture.thumbnail(image)
+        let item = UploadItem(kind: .doorPhoto)
+        item.thumbnail = DoorPhotoCapture.thumbnail(image)
+        model.group.append(item)
+        item.onRetake = { [weak self, weak model, weak item] in
+            if let item { model?.removeItem(item) }
+            self?.presentDoorCamera()
+        }
         guard let data = DoorPhotoCapture.encode(image) else {
-            model.setStatus("That photo could not be used. Please take it again.", good: false)
+            item.set(.needsRetake(reason: "unreadable", message: "That photo could not be used. Please take it again."))
             return
         }
+        item.totalBytes = Int64(data.count)
         let base64 = data.base64EncodedString()
-        model.uploading = true
-        model.setStatus("Adding your photo...", good: false)
         let burstId = CheckInCapture.newBurstId()
         #if canImport(CoreLocation)
         // The burst starts at the shutter, not at "Use Photo": what the
@@ -892,48 +905,72 @@ final class AddressRunHandler: FlowStepRunHandler {
         let burst: LocationBurstCollector? = remainingMs > 0 ? LocationBurstCollector() : nil
         burst?.start(timeoutMs: remainingMs, accuracyTargetM: nil)
         #endif
-        let client = runner.client
-        Task { [weak self, weak model] in
-            var result: FlowsClient.UploadDocumentResponse?
-            var failure: Error?
-            do {
-                result = try await client.uploadDocument(
-                    data: base64, mimeType: "image/jpeg", side: "single",
-                    documentType: DoorPhotoCapture.documentType, captureMethod: "camera"
-                )
-            } catch {
-                failure = error
-            }
+        // The photo's readings, once its burst ends (awaited by every try).
+        let readingsTask = Task { @MainActor () -> (readings: [LocationReading], endedAt: Date) in
+            var endedAt = shutterAt.addingTimeInterval(DoorPhotoCapture.burstWindowS)
             var readings: [LocationReading] = []
-            var burstEndedAt = shutterAt.addingTimeInterval(DoorPhotoCapture.burstWindowS)
             #if canImport(CoreLocation)
             if let burst {
                 _ = await burst.settle(timeoutNs: UInt64(remainingMs) * 1_000_000)
                 burst.cancel()
-                burstEndedAt = min(burstEndedAt, burst.endedAt ?? burstEndedAt)
+                endedAt = min(endedAt, burst.endedAt ?? endedAt)
             }
             readings = DoorPhotoCapture.readings(seenInCamera + (burst?.log ?? []), shutterAt: shutterAt)
             #endif
-            guard let self, let model, self.doorModel === model else { return }
-            model.uploading = false
-            guard let result, result.status != "failed" else {
-                model.setStatus(DoorPhotoCapture.visionRefusal(failure) ?? result?.message ?? "That photo did not upload. Please take it again.", good: false)
-                return
-            }
-            model.add(DoorPhotoModel.Taken(
-                thumbnail: thumbnail,
-                photo: DoorPhotoCapture.Photo(documentId: result.documentId, capturedAt: shutterAt, burstId: burstId, readings: readings, burstEndedAt: burstEndedAt),
-                seen: DoorPhotoCapture.seen(result.vision)
-            ))
+            return (readings, endedAt)
         }
+        let client = runner.client
+        let send: () -> Void = { [weak self, weak model, weak item] in
+            guard let item else { return }
+            item.task = Task { @MainActor [weak self, weak model] in
+                var result: FlowsClient.UploadDocumentResponse?
+                var failure: Error?
+                do {
+                    result = try await client.uploadDocument(
+                        data: base64, mimeType: "image/jpeg", side: "single",
+                        documentType: DoorPhotoCapture.documentType, captureMethod: "camera", item: item
+                    )
+                } catch is CancellationError {
+                    return
+                } catch {
+                    failure = error
+                }
+                let burst = await readingsTask.value
+                guard let self, let model, self.doorModel === model, model.group.items.contains(where: { $0 === item }) else { return }
+                if let result, result.status != "failed" {
+                    item.markDone(resultId: result.documentId)
+                    model.add(DoorPhotoModel.Taken(
+                        thumbnail: item.thumbnail ?? UIImage(),
+                        photo: DoorPhotoCapture.Photo(documentId: result.documentId, capturedAt: shutterAt, burstId: burstId,
+                                                      readings: burst.readings, burstEndedAt: burst.endedAt),
+                        seen: DoorPhotoCapture.seen(result.vision),
+                        itemId: item.id
+                    ))
+                } else if let result {
+                    item.set(.needsRetake(reason: result.reason ?? "unreadable",
+                                          message: result.message ?? "That photo did not upload. Please take it again."))
+                } else if let failure {
+                    item.set(UploadItem.failureState(for: failure, noun: item.noun, words: DoorPhotoCapture.visionRefusal))
+                }
+            }
+        }
+        item.onRetry = { [weak item] in item?.reset(); send() }
+        send()
     }
 
     func submitDoorPhotos() {
         guard let model = doorModel, model.canContinue else { return }
-        model.isBusy = true
         model.error = nil
-        let inputs = DoorPhotoCapture.buildInputs(model.photos, cameraError: model.photos.isEmpty ? model.cameraError : nil)
         Task {
+            // Only Continue waits for photos still sending, and says so.
+            if model.group.hasInFlight {
+                model.waitingForUploads = true
+                await model.group.waitUntilSettled()
+                model.waitingForUploads = false
+                guard doorModel === model, model.canContinue else { return }
+            }
+            model.isBusy = true
+            let inputs = DoorPhotoCapture.buildInputs(model.photos, cameraError: model.photos.isEmpty ? model.cameraError : nil)
             // Photos need the grant recorded first (an answer with
             // camera_error and no photos does not).
             if !model.photos.isEmpty, !(await consentGate.ensure(AddressConsent.doorCapture)) {
@@ -1005,16 +1042,51 @@ final class AddressRunHandler: FlowStepRunHandler {
     /// supporting artefact. The server stores a `frontage` upload and nothing
     /// more: it is never read as an ID document and never drives the run.
     func uploadFrontagePhoto(_ image: UIImage, captureMethod: String, into upload: FrontagePhotoUpload) {
-        guard let encoded = FlowUploadImage.encode(image) else {
+        // The inline card (UPLOAD-v1): the photo, its bytes, then checking.
+        let item = UploadItem(kind: .frontagePhoto)
+        item.thumbnail = UploadImagePrep.thumbnail(image)
+        item.set(.preparing)
+        formModel?.secondaryUpload = item
+        item.onRetake = { [weak self] in self?.presentFrontagePicker() }
+        guard let prepared = UploadImagePrep.prepare(image, kind: .frontagePhoto) else {
+            item.set(.needsRetake(reason: "unreadable", message: "That photo could not be used. Please take it again."))
             upload.markFailed()
             return
         }
+        item.totalBytes = Int64(prepared.data.count)
+        let encoded = prepared.data.base64EncodedString()
         let client = runner.client
-        upload.start {
-            try await client.uploadDocument(
+        let send: () -> Void = { [weak upload, weak item] in
+            guard let upload, let item else { return }
+            upload.start {
+                try await Self.sendFrontage(client: client, encoded: encoded, captureMethod: captureMethod, item: item)
+            }
+        }
+        item.onRetry = { [weak item] in item?.reset(); send() }
+        send()
+    }
+
+    /// One frontage upload, with the item's last state set from the answer.
+    static func sendFrontage(client: FlowsClient, encoded: String, captureMethod: String, item: UploadItem) async throws -> FlowsClient.UploadDocumentResponse {
+        do {
+            let response = try await client.uploadDocument(
                 data: encoded, mimeType: "image/jpeg", side: "single",
-                documentType: "frontage", captureMethod: captureMethod
+                documentType: "frontage", captureMethod: captureMethod, item: item
             )
+            if response.status == "failed" {
+                await MainActor.run {
+                    item.set(.needsRetake(reason: response.reason ?? "unreadable",
+                                          message: response.message ?? "That photo did not upload. Please take it again."))
+                }
+            } else {
+                await MainActor.run { item.markDone(resultId: response.documentId) }
+            }
+            return response
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            await MainActor.run { item.set(UploadItem.failureState(for: error, noun: item.noun, words: DoorPhotoCapture.visionRefusal)) }
+            throw error
         }
     }
 }

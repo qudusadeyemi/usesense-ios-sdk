@@ -42,6 +42,9 @@ import Combine
     /// from `statusLine` so neither overwrites the other.
     @Published public var secondaryStatus: String?
     @Published public var secondaryStatusIsGood: Bool = false
+    /// The secondary action's upload (UPLOAD-v1 inline card), drawn in place
+    /// of the status line while set.
+    @_spi(UseSenseAddress) @Published public var secondaryUpload: UploadItem?
 
     public init(fields: [FormField], serverErrors: [String: String] = [:]) {
         self.fields = fields
@@ -134,6 +137,9 @@ public struct FormScreen: View {
                             // No new photo while the step is being submitted.
                             .disabled(model.isBusy)
                             .opacity(model.isBusy ? 0.5 : 1)
+                            if let upload = model.secondaryUpload {
+                                UploadInlineCard(item: upload, showsCancel: false)
+                            }
                             if let status = model.secondaryStatus {
                                 HStack(spacing: 8) {
                                     Text(model.secondaryStatusIsGood ? "\u{2713}" : "\u{2022}")

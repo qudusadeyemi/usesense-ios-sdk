@@ -125,7 +125,7 @@ import UIKit
     public static var successHaptic: @MainActor () -> Void = UploadFeedback.successHaptic
 
     /// The task sending the item, so Cancel can stop it.
-    var task: Task<Void, Never>?
+    public var task: Task<Void, Never>?
     /// Set by Keep waiting / Try again on the very-slow hint.
     var userRetryRequested = false
     private var announcedQuarter = -1
@@ -250,5 +250,27 @@ import UIKit
         #if canImport(UIKit)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         #endif
+    }
+}
+
+@_spi(UseSenseAddress) public extension UploadItem {
+    /// The state a thrown upload error leaves an item in: a network or
+    /// server failure is `failed` with Try again (the work is kept); a
+    /// refusal of the content is `needsRetake` with its reason. `words`
+    /// gives a surface's own wording for a server code (e.g. the address
+    /// vision refusals).
+    nonisolated static func failureState(for error: Error, noun: String, words: ((Error) -> String?)? = nil) -> UploadState {
+        let custom = words?(error)
+        guard let e = error as? FlowError else {
+            return .failed(message: custom ?? UploadCopyText.failed(noun), retryable: true)
+        }
+        switch e.code {
+        case .networkUnavailable, .providerUnavailable:
+            return .failed(message: custom ?? UploadCopyText.failed(noun), retryable: true)
+        case .tokenExpired, .tokenInvalid:
+            return .failed(message: custom ?? e.message, retryable: false)
+        default:
+            return .needsRetake(reason: e.serverCode ?? "invalid", message: custom ?? UploadCopyText.failed(noun))
+        }
     }
 }

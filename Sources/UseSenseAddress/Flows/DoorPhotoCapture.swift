@@ -232,17 +232,9 @@ enum DoorPhotoCapture {
     /// a new bitmap, so no metadata from the camera (EXIF, GPS) survives:
     /// the JPEG carries only what UIKit writes for a plain bitmap.
     static func encode(_ image: UIImage) -> Data? {
-        let longest = max(image.size.width, image.size.height)
-        guard longest > 0 else { return nil }
-        let ratio = min(1, maxEdge / longest)
-        let target = CGSize(width: (image.size.width * ratio).rounded(), height: (image.size.height * ratio).rounded())
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 1
-        format.opaque = true
-        let redrawn = UIGraphicsImageRenderer(size: target, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: target))
-        }
-        return redrawn.jpegData(compressionQuality: jpegQuality)
+        // One image prep for every upload (UPLOAD-v1 section 6): upright,
+        // 960 px, quality 0.8, no metadata.
+        UploadImagePrep.prepare(image, kind: .doorPhoto)?.data
     }
 
     /// A small preview for the review list, held in memory only.
