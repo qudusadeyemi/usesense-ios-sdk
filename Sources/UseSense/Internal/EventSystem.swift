@@ -17,6 +17,9 @@ public enum UseSenseEventType: String, CaseIterable, Sendable {
     case uploadStarted = "upload_started"
     case uploadProgress = "upload_progress"
     case uploadCompleted = "upload_completed"
+    /// An upload outside the face scan ended without being sent or was
+    /// refused (UPLOAD-v1): `{item_id, kind, reason, retryable}`.
+    case uploadFailed = "upload_failed"
     case completeStarted = "complete_started"
     case decisionReceived = "decision_received"
     case imageQualityCheck = "image_quality_check"

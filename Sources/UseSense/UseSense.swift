@@ -13,7 +13,15 @@ public final class UseSense: @unchecked Sendable {
     /// Initialize the UseSense SDK with configuration.
     public init(config: UseSenseConfig) {
         self.config = config
+        // Upload events of documents, photos and scans (UPLOAD-v1) reach
+        // this instance's listeners too.
+        let emitter = globalEventEmitter
+        uploadForwarding = UseSenseUploads.addListener { [weak emitter] event in emitter?.emit(event) }
     }
+
+    private var uploadForwarding: (() -> Void)?
+
+    deinit { uploadForwarding?() }
 
     /// Create a new verification session (Standard Init).
     /// Your backend calls POST /v1/sessions, then passes credentials to the client.
