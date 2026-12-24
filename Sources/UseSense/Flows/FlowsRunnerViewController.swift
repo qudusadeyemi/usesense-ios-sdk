@@ -1132,7 +1132,7 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     }
 
     /// The step's screen while the document sends: the inline card in place
-    /// of the full-screen "Submitting your document..." loader.
+    /// of the full-screen "Submitting your document…" loader.
     private func presentDocumentCard(_ item: UploadItem) {
         documentItem?.cancel()
         documentItem = item

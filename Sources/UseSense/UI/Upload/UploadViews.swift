@@ -19,7 +19,8 @@ import UIKit
 @_spi(UseSenseAddress) public struct USLoaderIndicator: View {
     private let size: CGFloat
     private let style: AppearanceLoader.Style?
-    @SwiftUI.Environment(\.accessibilityReduceMotion) private var reduceMotion
+    // UIKit, not a SwiftUI environment read (SDK-1 size guard).
+    private var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
     @State private var phase = false
 
     public init(size: CGFloat = 48, style: AppearanceLoader.Style? = nil) {
@@ -58,7 +59,8 @@ import UIKit
 /// motion).
 struct UploadIndeterminateBar: View {
     var height: CGFloat = 6
-    @SwiftUI.Environment(\.accessibilityReduceMotion) private var reduceMotion
+    // UIKit, not a SwiftUI environment read (SDK-1 size guard).
+    private var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
     @State private var sweep = false
 
     var body: some View {
@@ -457,7 +459,8 @@ struct UploadTrayRow: View {
 @_spi(UseSenseAddress) public struct UploadThumbnail: View {
     @ObservedObject var item: UploadItem
     var size: CGFloat = 72
-    @SwiftUI.Environment(\.accessibilityReduceMotion) private var reduceMotion
+    // UIKit, not a SwiftUI environment read (SDK-1 size guard).
+    private var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
     @State private var spin = false
 
     public init(item: UploadItem, size: CGFloat = 72) {
@@ -580,7 +583,7 @@ struct UploadTrayRow: View {
 // MARK: Full-screen card (a Flow document)
 
 /// The step's screen while its document sends: the inline card in place of
-/// the full-screen "Submitting your document..." loader.
+/// the full-screen "Submitting your document…" loader.
 @_spi(UseSenseAddress) public struct UploadCardScreen: View {
     @ObservedObject var item: UploadItem
     let branding: USBrandingHeader?
