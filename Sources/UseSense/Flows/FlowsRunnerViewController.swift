@@ -3,6 +3,7 @@ import UIKit
 import SwiftUI
 import SafariServices
 import VisionKit
+import UniformTypeIdentifiers
 
 /// Drives a Flow Run end to end. One state machine; one of four surfaces
 /// rendered per parked action (face / document / form / consent). Mirrors the
@@ -23,6 +24,9 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// Branded loader (FlowLoadingView) hosted over the runner: between steps and
     /// during document upload. Typed so its message can be updated in place.
     private var loadingHost: UIHostingController<FlowLoadingView>?
+    /// The document on its way (UPLOAD-v1 inline card) and its screen.
+    private var documentItem: UploadItem?
+    private weak var documentCardHost: UIViewController?
     private var contentContainer: UIView!
     private var safari: SFSafariViewController?
     /// Per-field server validation errors from the last advance(). Keyed on
@@ -998,12 +1002,61 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         present(scanner, animated: true)
     }
 
-    /// Photo-library / file upload.
+    /// Upload: a photo from the library, or a file (PDF or image) from
+    /// Files (UPLOAD-v1 decision 3).
     private func presentUploadPicker() {
+        let sheet = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "Choose a photo", style: .default) { [weak self] _ in self?.presentPhotoLibrary() })
+        sheet.addAction(UIAlertAction(title: "Choose a file (PDF or image)", style: .default) { [weak self] _ in self?.presentFilePicker() })
+        sheet.addAction(UIAlertAction(title: FlowCopyResolver.text(\.buttons?.cancel, default: "Cancel"), style: .cancel) { [weak self] _ in
+            self?.restartDocumentCapture()
+        })
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = view
+            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 80, width: 1, height: 1)
+        }
+        present(sheet, animated: true)
+    }
+
+    private func presentPhotoLibrary() {
         let picker = UIImagePickerController()
         picker.sourceType = .photoLibrary
         picker.delegate = self
         present(picker, animated: true)
+    }
+
+    private func presentFilePicker() {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf, .image], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    /// The upload kind of the pending document step.
+    private var pendingDocumentKind: UploadKind {
+        if case .captureDocument(let cat, _, _, _, _, _) = view_?.pendingAction, cat == "proof_of_address" { return .proofOfAddress }
+        return .document
+    }
+
+    /// A file chosen in Files: a PDF is sent as it is (12 MB cap); an
+    /// image gets the confirm step like a picked photo.
+    fileprivate func useFile(at url: URL) {
+        let isPDF = (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)?.conforms(to: .pdf) ?? (url.pathExtension.lowercased() == "pdf")
+        guard let data = try? Data(contentsOf: url) else { return restartDocumentCapture() }
+        if isPDF {
+            guard UploadImagePrep.acceptsPDF(data) else {
+                return presentDocumentRetry(message: FlowCopyResolver.text(\.errors?.documentUnreadable, default: "That file is too large. Please use one under 12 MB."))
+            }
+            let item = UploadItem(kind: pendingDocumentKind, fileName: url.lastPathComponent)
+            item.isPDF = true
+            item.totalBytes = Int64(data.count)
+            presentDocumentCard(item)
+            sendDocument(base64: data.base64EncodedString(), mimeType: "application/pdf", captureMethod: "upload", item: item)
+        } else if let image = UIImage(data: data) {
+            presentDocumentConfirm(image: image, captureMethod: "upload") { [weak self] in self?.presentUploadPicker() }
+        } else {
+            presentDocumentRetry(message: FlowCopyResolver.text(\.errors?.documentUnreadable, default: "We couldn't read that document. Please retake it."))
+        }
     }
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
@@ -1027,17 +1080,6 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         }
     }
 
-    /// Largest decoded upload the documents endpoint accepts (5MB). Encoding
-    /// targets a margin below it so the multipart/JSON envelope cannot tip a
-    /// borderline capture over the edge.
-    private static let documentUploadByteLimit = 5 * 1024 * 1024
-    private static let documentUploadByteTarget = 4 * 1024 * 1024
-
-    /// Longest edge kept for an uploaded document. Modern iPhone captures run
-    /// 4000px+, which costs upload seconds on a mobile network without helping
-    /// OCR: 2000px comfortably resolves MRZ and licence text.
-    private static let documentMaxEdge: CGFloat = 2000
-
     /// JPEG-encode a captured document small enough for the endpoint to accept.
     ///
     /// A full-resolution VisionKit scan at quality 0.85 can exceed 5MB and be
@@ -1045,31 +1087,8 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
     /// an unexplained failure after they have already done the work. Downscale
     /// first, then step quality down until it fits.
     static func encodeDocumentForUpload(_ image: UIImage) -> String? {
-        let scaled = downscale(image, maxEdge: documentMaxEdge)
-        for quality in [CGFloat(0.85), 0.7, 0.55, 0.4] {
-            guard let data = scaled.jpegData(compressionQuality: quality) else { continue }
-            if data.count <= documentUploadByteTarget {
-                return data.base64EncodedString()
-            }
-        }
-        // Last resort: accept anything under the hard limit rather than fail.
-        guard let fallback = scaled.jpegData(compressionQuality: 0.3),
-              fallback.count <= documentUploadByteLimit else { return nil }
-        return fallback.base64EncodedString()
-    }
-
-    /// Aspect-preserving downscale. Returns the original when already smaller,
-    /// so an upload picked from a low-resolution file is never upscaled.
-    private static func downscale(_ image: UIImage, maxEdge: CGFloat) -> UIImage {
-        let longest = max(image.size.width, image.size.height)
-        guard longest > maxEdge, longest > 0 else { return image }
-        let ratio = maxEdge / longest
-        let target = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 1
-        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: target))
-        }
+        // One image prep for every upload (UPLOAD-v1 section 6).
+        UploadImagePrep.prepare(image, kind: .document)?.data.base64EncodedString()
     }
 
     /// Hosted parity: confirm the captured document (preview + Use / Retake)
@@ -1089,20 +1108,134 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         present(host, animated: true)
     }
 
-    /// Encode and upload a capture. Encoding cannot fail for a real capture,
-    /// but uploading "" would have the server reject an empty document and
-    /// read to the subject as a mysterious rejection.
+    /// Prepare and upload a capture behind the inline card. Preparing
+    /// cannot fail for a real capture, but uploading "" would have the
+    /// server reject an empty document and read to the subject as a
+    /// mysterious rejection.
     private func useDocument(_ image: UIImage, captureMethod: String) {
-        guard let base64 = Self.encodeDocumentForUpload(image) else {
-            presentDocumentRetry(
-                message: FlowCopyResolver.text(
-                    \.errors?.documentUnreadable,
-                    default: "We couldn't read that document. Please retake it."
-                )
-            )
-            return
+        let kind = pendingDocumentKind
+        let item = UploadItem(kind: kind)
+        item.thumbnail = UploadImagePrep.thumbnail(image, maxEdge: 480)
+        item.set(.preparing)
+        presentDocumentCard(item)
+        Task { [weak self] in
+            let prepared = await Task.detached(priority: .userInitiated) { UploadImagePrep.prepare(image, kind: kind) }.value
+            guard let self, self.documentItem === item else { return }
+            guard let prepared else {
+                item.set(.needsRetake(reason: "unreadable", message: FlowCopyResolver.text(
+                    \.errors?.documentUnreadable, default: "We couldn't read that document. Please retake it.")))
+                return
+            }
+            item.totalBytes = Int64(prepared.data.count)
+            self.sendDocument(base64: prepared.data.base64EncodedString(), mimeType: prepared.mimeType, captureMethod: captureMethod, item: item)
         }
-        uploadDocument(base64: base64, captureMethod: captureMethod)
+    }
+
+    /// The step's screen while the document sends: the inline card in place
+    /// of the full-screen "Submitting your document..." loader.
+    private func presentDocumentCard(_ item: UploadItem) {
+        documentItem?.cancel()
+        documentItem = item
+        item.onCancel = { [weak self, weak item] in
+            item?.cancel()
+            self?.closeDocumentCard { self?.restartDocumentCapture() }
+        }
+        item.onRetake = { [weak self] in
+            self?.closeDocumentCard { self?.restartDocumentCapture() }
+        }
+        hideSpinner()
+        let host = UIHostingController(rootView: UploadCardScreen(item: item, branding: brandingHeader))
+        host.modalPresentationStyle = .fullScreen
+        documentCardHost = host
+        usTopPresenter.present(host, animated: true)
+    }
+
+    private func closeDocumentCard(animated: Bool = true, then: (() -> Void)? = nil) {
+        documentItem = nil
+        guard let host = documentCardHost, host.presentingViewController != nil else { then?(); return }
+        documentCardHost = nil
+        host.dismiss(animated: animated) { then?() }
+    }
+
+    /// Upload a document (scanned, picked or a PDF) and advance the run. A
+    /// network or server error never ends the run: the card says so and
+    /// offers Try again, with the document kept.
+    private func sendDocument(base64: String, mimeType: String, captureMethod: String, item: UploadItem) {
+        let category: String = {
+            if case .captureDocument(let cat, _, _, _, _, _) = view_?.pendingAction { return cat }
+            return "identity"
+        }()
+        item.onRetry = { [weak self, weak item] in
+            guard let self, let item else { return }
+            item.reset()
+            self.sendDocument(base64: base64, mimeType: mimeType, captureMethod: captureMethod, item: item)
+        }
+        let client = self.client
+        item.task = Task { [weak self] in
+            do {
+                let response = try await client.uploadDocument(data: base64, mimeType: mimeType, side: "single", documentType: category, captureMethod: captureMethod, item: item)
+                guard let self, self.documentItem === item else { return }
+                if response.status == "failed" {
+                    // Recoverable by definition: the subject still holds the
+                    // document, so the card offers a retake inside the flow.
+                    // 'incomplete' is the bytes arriving cut short: sending
+                    // again is the remedy. 'provider' is an outage upstream:
+                    // nothing is wrong with the document, so Try again.
+                    let message = Self.documentFailureWords(reason: response.reason, serverMessage: response.message)
+                    if response.reason == "provider" {
+                        item.set(.failed(message: message, retryable: true))
+                    } else {
+                        item.set(.needsRetake(reason: response.reason ?? "unreadable", message: message))
+                    }
+                    return
+                }
+                item.markDone(resultId: response.documentId)
+                // A beat on the tick, then on with the run.
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard self.documentItem === item else { return }
+                self.closeDocumentCard(animated: false) {
+                    Task { await self.advance(inputs: ["document_id": response.documentId]) }
+                }
+            } catch is CancellationError {
+                return
+            } catch let e as FlowError {
+                guard let self, self.documentItem === item else { return }
+                switch e.code {
+                case _ where e.serverCode == FlowsClient.runStateChanged:
+                    // A retry met a run that had moved on: read it again.
+                    self.closeDocumentCard(animated: false) { Task { await self.load() } }
+                case .tokenExpired, .tokenInvalid:
+                    self.closeDocumentCard(animated: false) { self.presentTerminalError(e) }
+                case .networkUnavailable, .providerUnavailable:
+                    item.set(.failed(message: UploadCopyText.failed(item.noun), retryable: true))
+                default:
+                    item.set(.needsRetake(reason: e.serverCode ?? "invalid", message: Self.documentFailureWords(reason: e.serverCode, serverMessage: nil)))
+                }
+            } catch {
+                guard let self, self.documentItem === item else { return }
+                item.set(.failed(message: UploadCopyText.failed(item.noun), retryable: true))
+            }
+        }
+    }
+
+    /// The words for a refused document, by the server's reason.
+    static func documentFailureWords(reason: String?, serverMessage: String?) -> String {
+        switch reason {
+        case "provider":
+            return FlowCopyResolver.text(\.errors?.providerUnavailable, default: "Verification is temporarily unavailable.")
+        case "incomplete":
+            return serverMessage ?? FlowCopyResolver.text(
+                \.errors?.documentIncomplete,
+                default: "That image did not upload completely. Check your connection and send it again."
+            )
+        case "too_large":
+            return serverMessage ?? FlowCopyResolver.text(
+                \.errors?.documentUnreadable,
+                default: "That image is too large. Please use a smaller file."
+            )
+        default:
+            return FlowCopyResolver.text(\.errors?.documentUnreadable, default: "We couldn't read that document. Please retake it.")
+        }
     }
 
     func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
@@ -1114,61 +1247,6 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
 
     func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
         controller.dismiss(animated: true) { [weak self] in self?.presentUploadPicker() }
-    }
-
-    /// Upload a document (scanned or picked) and advance the run.
-    private func uploadDocument(base64: String, captureMethod: String) {
-        let category: String = {
-            if case .captureDocument(let cat, _, _, _, _, _) = view_?.pendingAction { return cat }
-            return "identity"
-        }()
-        // The confirm sheet has been dismissed; show the branded loader so the
-        // subject sees upload progress instead of a blank runner (mirrors the
-        // hosted page's "Submitting your document…").
-        showSpinner(message: FlowCopyResolver.text(\.loading?.submittingDocument, default: "Submitting your document…"))
-        Task {
-            do {
-                let response = try await client.uploadDocument(data: base64, mimeType: "image/jpeg", side: "single", documentType: category, captureMethod: captureMethod)
-                if response.status == "failed" {
-                    // Recoverable by definition: the subject still holds the
-                    // document. Tearing the runner down here (as this used to)
-                    // ejected them mid-flow with a half-finished run, and the
-                    // host app's only move was to cancel and start over, which
-                    // is what turned an upstream OCR timeout into an abandoned
-                    // verification. Offer a retake inside the flow instead.
-                    // 'incomplete' is neither branch: the bytes arrived cut
-                    // short, so nothing upstream is wrong and the photo was
-                    // never the problem. Sending the same file again is the
-                    // remedy; a retake is not. Before this existed the case
-                    // arrived as 'provider' and told the subject to wait out an
-                    // outage that was not happening.
-                    let message: String
-                    switch response.reason {
-                    case "provider":
-                        message = FlowCopyResolver.text(\.errors?.providerUnavailable, default: "Verification is temporarily unavailable.")
-                    case "incomplete":
-                        message = response.message ?? FlowCopyResolver.text(
-                            \.errors?.documentIncomplete,
-                            default: "That image did not upload completely. Check your connection and send it again."
-                        )
-                    case "too_large":
-                        message = response.message ?? FlowCopyResolver.text(
-                            \.errors?.documentUnreadable,
-                            default: "That image is too large. Please use a smaller file."
-                        )
-                    default:
-                        message = FlowCopyResolver.text(\.errors?.documentUnreadable, default: "We couldn't read that document. Please retake it.")
-                    }
-                    presentDocumentRetry(message: message)
-                    return
-                }
-                await advance(inputs: ["document_id": response.documentId])
-            } catch let e as FlowError {
-                presentTerminalError(e)
-            } catch {
-                presentTerminalError(FlowError(code: .unknown, message: error.localizedDescription))
-            }
-        }
     }
 
     func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
@@ -1251,10 +1329,10 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         // Already showing: just update the message (e.g. "Loading" -> "Submitting
         // your document…") instead of stacking a second loader.
         if let host = loadingHost {
-            host.rootView = FlowLoadingView(title: message)
+            host.rootView = FlowLoadingView(title: message, branding: brandingHeader)
             return
         }
-        let host = UIHostingController(rootView: FlowLoadingView(title: message))
+        let host = UIHostingController(rootView: FlowLoadingView(title: message, branding: brandingHeader))
         host.view.translatesAutoresizingMaskIntoConstraints = false
         addChild(host)
         view.addSubview(host.view)
@@ -1274,6 +1352,18 @@ final class FlowsRunnerViewController: UIViewController, UIImagePickerController
         host.view.removeFromSuperview()
         host.removeFromParent()
         loadingHost = nil
+    }
+}
+
+extension FlowsRunnerViewController: UIDocumentPickerDelegate {
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return restartDocumentCapture() }
+        useFile(at: url)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        // As with the photo picker: a change of mind about how, not whether.
+        restartDocumentCapture()
     }
 }
 
