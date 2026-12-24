@@ -29,6 +29,8 @@ enum AddressDoorWords {
         case "door.scan_received": return "Thank you. We've received your scan."
         case "door.scan_photos_only": return "Please take photos of your door instead."
         case "door.retake.shop_front": return FlowCopyResolver.text(help: "door.retake.shop_front", "We need a photo of the shop front. Please take it again from outside the shop.")
+        case "door.retake.frontage": return FlowCopyResolver.text(help: "door.retake.frontage", "We couldn't make out your front door in those photos. Please take them again in daylight, from outside, with the door and any building name or number in view.")
+        case "door.retake.not_at_place": return FlowCopyResolver.text(help: "door.retake.not_at_place", "Those photos weren't taken at your address. Please take them again when you're at the front door.")
         default: return "Thank you. Your door capture was received."
         }
     }
