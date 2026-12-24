@@ -545,6 +545,38 @@ struct UploadTrayRow: View {
     }
 }
 
+/// The tray in a row, for a fixed-height panel (the door scan review):
+/// each thumbnail draws its state, with the summary and Try again under it.
+@_spi(UseSenseAddress) public struct UploadThumbnailStrip: View {
+    @ObservedObject var group: UploadGroup
+    var size: CGFloat
+
+    public init(group: UploadGroup, size: CGFloat = 96) {
+        self.group = group
+        self.size = size
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ForEach(group.items) { UploadThumbnail(item: $0, size: size) }
+            }
+            Text(group.summary)
+                .font(.usBody(13))
+                .foregroundColor(USColors.mutedForeground)
+                .accessibilityAddTraits(.updatesFrequently)
+            if let stuck = group.stopped.first {
+                switch stuck.state {
+                case .failed(let message, _), .needsRetake(_, let message):
+                    Text(message).font(.usBody(13)).foregroundColor(USColors.criticalText)
+                        .fixedSize(horizontal: false, vertical: true)
+                default: EmptyView()
+                }
+            }
+        }
+    }
+}
+
 // MARK: Full-screen card (a Flow document)
 
 /// The step's screen while its document sends: the inline card in place of
