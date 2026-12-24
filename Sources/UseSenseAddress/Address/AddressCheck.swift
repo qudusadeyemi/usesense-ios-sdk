@@ -2,6 +2,7 @@
 import SwiftUI
 @_spi(UseSenseAddress) import UseSenseSDK
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 /// The address module (HaA spec 8.3, 8.5, 8.10, 8.11): the observation
@@ -803,31 +804,148 @@ final class AddressModule {
         host.present(FormScreen.host(sheet.model, onContinue: sheet.onContinue), animated: true)
     }
 
-    /// Proof of address outside a run: the camera (or photos when there is
-    /// none) through the frontage picker, the same encoding as the run's
-    /// document upload, then the claim's documents route.
+    /// Proof of address outside a run (UPLOAD-v1): the camera, a photo, or a
+    /// file (PDF or image) from Files; a photo is previewed and confirmed;
+    /// then the inline card shows it sending and being checked, with Try
+    /// again or Retake on the card. The same image prep as every upload.
     private static var documentPicker: FrontagePickerCoordinator?
+    private static var filePicker: AddressDocumentFilePicker?
 
     func presentDocument(over host: UIViewController, model: AddressProgressModel) {
-        guard let token = model.shownToken else { return }
+        guard model.shownToken != nil else { return }
+        let sheet = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            sheet.addAction(UIAlertAction(title: "Take a photo", style: .default) { [weak self, weak host, weak model] _ in
+                guard let self, let host, let model else { return }
+                self.presentDocumentPhoto(.camera, over: host, model: model)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Choose a photo", style: .default) { [weak self, weak host, weak model] _ in
+            guard let self, let host, let model else { return }
+            self.presentDocumentPhoto(.photoLibrary, over: host, model: model)
+        })
+        sheet.addAction(UIAlertAction(title: "Choose a file (PDF or image)", style: .default) { [weak self, weak host, weak model] _ in
+            guard let self, let host, let model else { return }
+            self.presentDocumentFile(over: host, model: model)
+        })
+        sheet.addAction(UIAlertAction(title: FlowCopyResolver.text(\.buttons?.cancel, default: "Cancel"), style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = host.view
+            popover.sourceRect = CGRect(x: host.view.bounds.midX, y: host.view.bounds.maxY - 80, width: 1, height: 1)
+        }
+        host.usTopPresenter.present(sheet, animated: true)
+    }
+
+    private func presentDocumentPhoto(_ source: UIImagePickerController.SourceType, over host: UIViewController, model: AddressProgressModel) {
         let picker = UIImagePickerController()
-        picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
+        picker.sourceType = source
         let coordinator = FrontagePickerCoordinator()
-        coordinator.onPick = { [weak self, weak model] image, method in
-            guard let self, let model else { return }
-            let client = self.client(for: token)
-            Task { @MainActor in
-                await model.documentSent {
-                    guard let jpeg = FlowUploadImage.encode(image).flatMap({ Data(base64Encoded: $0) }) else { return [:] }
-                    return try await client.claimDocument(token, jpeg: jpeg, captureMethod: method)
-                }
-            }
+        coordinator.onPick = { [weak self, weak host, weak model] image, method in
+            guard let self, let host, let model else { return }
+            self.confirmDocument(image, captureMethod: method, over: host, model: model)
         }
         coordinator.onEnd = { Self.documentPicker = nil }
         Self.documentPicker = coordinator
         picker.delegate = coordinator
         picker.presentationController?.delegate = coordinator
-        host.present(picker, animated: true)
+        host.usTopPresenter.present(picker, animated: true)
+    }
+
+    private func presentDocumentFile(over host: UIViewController, model: AddressProgressModel) {
+        let picker = AddressDocumentFilePicker()
+        picker.onPick = { [weak self, weak host, weak model] url in
+            guard let self, let host, let model else { return }
+            let isPDF = (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)?.conforms(to: .pdf) ?? (url.pathExtension.lowercased() == "pdf")
+            guard let data = try? Data(contentsOf: url) else { return }
+            if isPDF {
+                guard UploadImagePrep.acceptsPDF(data) else {
+                    model.documentRefused(FlowCopyResolver.text(help: "address.document.too_large", "That file is too large. Please use one under 12 MB."))
+                    return
+                }
+                let item = UploadItem(kind: .proofOfAddress, fileName: url.lastPathComponent)
+                item.isPDF = true
+                item.totalBytes = Int64(data.count)
+                self.sendDocument(data, isPDF: true, captureMethod: "upload", item: item, over: host, model: model)
+            } else if let image = UIImage(data: data) {
+                self.confirmDocument(image, captureMethod: "upload", over: host, model: model)
+            }
+        }
+        picker.onEnd = { Self.filePicker = nil }
+        Self.filePicker = picker
+        host.usTopPresenter.present(picker.controller(), animated: true)
+    }
+
+    /// The photo, with Use / Retake, before anything is sent.
+    private func confirmDocument(_ image: UIImage, captureMethod: String, over host: UIViewController, model: AddressProgressModel) {
+        let confirm = UIHostingController(rootView: DocumentConfirmView(
+            image: image,
+            onUse: { [weak self, weak host, weak model] in
+                guard let self, let host, let model else { return }
+                host.dismiss(animated: false) {
+                    let item = UploadItem(kind: .proofOfAddress)
+                    item.thumbnail = UploadImagePrep.thumbnail(image, maxEdge: 480)
+                    item.set(.preparing)
+                    guard let prepared = UploadImagePrep.prepare(image, kind: .proofOfAddress) else {
+                        model.documentRefused(FlowCopyResolver.text(help: "address.document.failed", "We couldn't read that document. Please try again."))
+                        return
+                    }
+                    item.totalBytes = Int64(prepared.data.count)
+                    self.sendDocument(prepared.data, isPDF: false, captureMethod: captureMethod, item: item, over: host, model: model)
+                }
+            },
+            onRetake: { [weak self, weak host, weak model] in
+                guard let self, let host, let model else { return }
+                host.dismiss(animated: true) { self.presentDocument(over: host, model: model) }
+            }
+        ))
+        confirm.modalPresentationStyle = .fullScreen
+        host.usTopPresenter.present(confirm, animated: true)
+    }
+
+    /// The inline card while the document sends and is checked.
+    private func sendDocument(_ data: Data, isPDF: Bool, captureMethod: String, item: UploadItem, over host: UIViewController, model: AddressProgressModel) {
+        guard let token = model.shownToken else { return }
+        let client = self.client(for: token)
+        let card = UIHostingController(rootView: UploadCardScreen(item: item))
+        card.modalPresentationStyle = .fullScreen
+        let close: (@escaping () -> Void) -> Void = { [weak card] then in
+            guard let card, card.presentingViewController != nil else { return then() }
+            card.dismiss(animated: true, completion: then)
+        }
+        item.onCancel = { [weak item] in item?.cancel(); close {} }
+        item.onRetake = { [weak self, weak host, weak model] in
+            close { if let self, let host, let model { self.presentDocument(over: host, model: model) } }
+        }
+        let send: () -> Void = { [weak item, weak model] in
+            guard let item, let model else { return }
+            item.task = Task { @MainActor in
+                await model.documentSent {
+                    do {
+                        let answer = try await client.claimDocument(token, jpeg: data, captureMethod: captureMethod, isPDF: isPDF, item: item)
+                        if answer["status"] as? String == "received" {
+                            item.markDone(resultId: answer["document_id"] as? String)
+                        } else {
+                            item.set(.needsRetake(reason: answer["reason"] as? String ?? "unreadable",
+                                                  message: answer["message"] as? String
+                                                    ?? FlowCopyResolver.text(help: "address.document.failed", "We couldn't read that document. Please try again.")))
+                        }
+                        return answer
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        item.set(UploadItem.failureState(for: error, noun: item.noun) { AddressDoorWords.uploadWords($0) })
+                        throw error
+                    }
+                }
+                if item.state == .done {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    close {}
+                }
+            }
+        }
+        item.onRetry = { [weak item] in item?.reset(); send() }
+        host.usTopPresenter.present(card, animated: true)
+        send()
     }
 
     /// "This is wrong" (15.5): the five explanations and an optional text
@@ -1277,6 +1395,12 @@ final class AddressProgressModel: ObservableObject {
         announce(shownMessage ?? "")
     }
 
+    /// A document refused before it was sent (too large, unreadable).
+    func documentRefused(_ words: String) {
+        message = words
+        announce(words)
+    }
+
     /// The document upload's answer: received is done; unreadable or
     /// incomplete can be tried again.
     func documentSent(_ send: () async throws -> [String: Any]) async {
@@ -1613,5 +1737,24 @@ enum CheckInStages {
     static let starting = "Starting your check-in"
     static let saving = "Saving your check-in"
     static let keepOpen = "This can take a few seconds. Keep this screen open."
+}
+/// Files (PDF or image) for a proof of address outside a run.
+final class AddressDocumentFilePicker: NSObject, UIDocumentPickerDelegate {
+    var onPick: ((URL) -> Void)?
+    var onEnd: (() -> Void)?
+
+    func controller() -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf, .image], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = self
+        return picker
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        if let url = urls.first { onPick?(url) }
+        onEnd?()
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { onEnd?() }
 }
 #endif
