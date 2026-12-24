@@ -335,7 +335,10 @@ struct UploadIndeterminateBar: View {
             if item.slowHint == .verySlow {
                 HStack(spacing: 10) {
                     USButton(UploadCopyText.keepWaiting, variant: .secondary, size: .default) { item.keepWaiting() }
-                    USButton(UploadCopyText.retry, variant: .primary, size: .default) { item.retryNow() }
+                    // Checking: the body is out; never Try again (Keep waiting only).
+                    if item.offersTryAgainNow {
+                        USButton(UploadCopyText.retry, variant: .primary, size: .default) { item.retryNow() }
+                    }
                 }
             } else if showsCancel, item.state.isInFlight, let cancel = item.onCancel {
                 USButton(UploadCopyText.cancel, variant: .ghost, size: .default, action: cancel)
@@ -420,7 +423,9 @@ struct UploadTrayRow: View {
                 if item.slowHint == .verySlow {
                     HStack(spacing: 10) {
                         USButton(UploadCopyText.keepWaiting, variant: .secondary, size: .small) { item.keepWaiting() }
-                        USButton(UploadCopyText.retry, variant: .secondary, size: .small) { item.retryNow() }
+                        if item.offersTryAgainNow {
+                            USButton(UploadCopyText.retry, variant: .secondary, size: .small) { item.retryNow() }
+                        }
                     }
                 }
             }

@@ -19,8 +19,8 @@ public enum UseSenseUploads {
         emitter.addListener(callback)
     }
 
-    static func emit(_ type: UseSenseEventType, data: [String: String]) {
-        emitter.emit(type, data: data)
+    static func emit(_ type: UseSenseEventType, data: [String: UseSenseEventValue]) {
+        emitter.emit(UseSenseEvent(type: type, payload: data))
     }
 }
 
@@ -46,26 +46,38 @@ enum UploadEvents {
         case .done:
             UseSenseUploads.emit(.uploadCompleted, data: data(item, sent: item.totalBytes, total: item.totalBytes))
         case .needsRetake(let reason, _):
-            UseSenseUploads.emit(.uploadFailed, data: failure(item, reason: reason, retryable: false))
+            UseSenseUploads.emit(.uploadFailed, data: failure(item, reason: item.failureReason ?? reason, retryable: false))
         case .failed(_, let retryable):
-            UseSenseUploads.emit(.uploadFailed, data: failure(item, reason: retryable ? "network" : "rejected", retryable: retryable))
+            // The server's code when it answered with one, else network or
+            // timeout (set by the engine).
+            UseSenseUploads.emit(.uploadFailed, data: failure(item, reason: item.failureReason ?? "network", retryable: retryable))
         case .queued, .preparing, .paused, .retrying:
             break
         }
     }
 
-    @MainActor static func data(_ item: UploadItem, sent: Int64, total: Int64) -> [String: String] {
-        let percent = total > 0 ? Int((Double(sent) / Double(total)) * 100) : 0
+    @MainActor static func data(_ item: UploadItem, sent: Int64, total: Int64) -> [String: UseSenseEventValue] {
+        let percent = total > 0 ? Int64((Double(sent) / Double(total)) * 100) : 0
         return [
-            "item_id": item.id,
-            "kind": item.kind.rawValue,
-            "bytes_sent": String(sent),
-            "bytes_total": String(total),
-            "percent": String(min(100, max(0, percent))),
+            "item_id": .string(item.id),
+            "kind": .string(item.kind.rawValue),
+            "bytes_sent": .int(sent),
+            "bytes_total": .int(total),
+            "percent": .int(min(100, max(0, percent))),
         ]
     }
 
-    @MainActor static func failure(_ item: UploadItem, reason: String, retryable: Bool) -> [String: String] {
-        ["item_id": item.id, "kind": item.kind.rawValue, "reason": reason, "retryable": retryable ? "true" : "false"]
+    /// `{item_id, kind, bytes_sent, bytes_total, percent}` plus `reason` and
+    /// `retryable`, as Android and web send it.
+    @MainActor static func failure(_ item: UploadItem, reason: String, retryable: Bool) -> [String: UseSenseEventValue] {
+        let sent: Int64
+        switch item.state {
+        case .sending(let s, _): sent = s
+        default: sent = 0
+        }
+        var payload = data(item, sent: sent, total: item.totalBytes)
+        payload["reason"] = .string(reason)
+        payload["retryable"] = .bool(retryable)
+        return payload
     }
 }

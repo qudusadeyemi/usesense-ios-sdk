@@ -128,6 +128,9 @@ import UIKit
     public var task: Task<Void, Never>?
     /// Set by Keep waiting / Try again on the very-slow hint.
     var userRetryRequested = false
+    /// The reason an `upload_failed` event carries: the server's code when
+    /// it answered with one, else "network" or "timeout".
+    public var failureReason: String?
     private var announcedQuarter = -1
     private var startedEmitted = false
     private var lastEmittedPercent = -1
@@ -151,10 +154,13 @@ import UIKit
         set(.done)
     }
 
-    /// Put a finished or failed item back to the start for another try.
+    /// Put a failed item back to the start for another try of the same
+    /// bytes. The id (the Idempotency-Key) and the attempt count are kept,
+    /// so the server replays or dedupes and a run-state answer after a
+    /// retry is still read as one.
     public func reset() {
         slowHint = nil
-        attempts = 0
+        failureReason = nil
         announcedQuarter = -1
         startedEmitted = false
         lastEmittedPercent = -1
@@ -179,9 +185,19 @@ import UIKit
     /// Try again on the very-slow hint: the attempt in flight is dropped
     /// and a new one starts at once (not counted as a retry).
     public func retryNow() {
+        // Never while checking: the body is out and the server is working.
+        guard state != .checking else { return keepWaiting() }
         slowHint = nil
         keptWaiting = false
         userRetryRequested = true
+    }
+
+    /// Whether the very-slow hint offers Try again: only while bytes are
+    /// still going out, never while checking (the server has the body).
+    public var offersTryAgainNow: Bool {
+        guard slowHint == .verySlow else { return false }
+        if case .sending = state { return true }
+        return false
     }
 
     /// The `{item}` word for this item.

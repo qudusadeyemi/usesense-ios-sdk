@@ -288,9 +288,9 @@ public final class FlowsClient: @unchecked Sendable {
         do {
             answer = try Self.interpret(data: data, http: http)
         } catch let e as FlowError where attempts > 1 && Self.isRunStateAnswer(status: http.statusCode, error: e) {
-            // The documents route has no idempotency: a retry after a lost
-            // answer can meet a run that already moved on. Say so, so the
-            // runner reads the run again instead of failing.
+            // A retry (automatic or Try again, same key) can still meet a
+            // run that already moved on. Say so, so the runner reads the run
+            // again instead of failing.
             throw FlowError(code: .unknown, message: e.message, serverCode: Self.runStateChanged)
         }
         guard let json = answer as? [String: Any],
@@ -314,6 +314,9 @@ public final class FlowsClient: @unchecked Sendable {
     @_spi(UseSenseAddress) public static let runStateChanged = "run_state_changed"
 
     static func isRunStateAnswer(status: Int, error: FlowError) -> Bool {
+        // upload_in_progress is the same upload still running, never run
+        // state (the engine waits and re-sends it; this is a guard).
+        if error.serverCode == UploadInProgress.code { return false }
         if status == 409 { return true }
         let words = (error.message + " " + (error.serverCode ?? "")).lowercased()
         return words.contains("not awaiting") || words.contains("not_awaiting")
@@ -347,6 +350,12 @@ public final class FlowsClient: @unchecked Sendable {
         do {
             let (data, http) = try await engine.send(item, request: request)
             let attempts = await item.attempts
+            if !(200..<300).contains(http.statusCode) {
+                // upload_failed carries the server's code when there is one.
+                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let code = (json?["code"] as? String) ?? ((json?["error"] as? [String: Any])?["code"] as? String)
+                await MainActor.run { item.failureReason = code ?? (http.statusCode >= 500 || http.statusCode == 429 ? "network" : "http_\(http.statusCode)") }
+            }
             if owned {
                 let ok = (200..<300).contains(http.statusCode)
                 await MainActor.run { ok ? item.markDone() : item.set(.failed(message: UploadCopyText.failed(item.noun), retryable: http.statusCode >= 500)) }

@@ -49,6 +49,17 @@ import Network
         config.waitsForConnectivity = false
         return URLSessionUploadHTTP(session: URLSession(configuration: config))
     }()
+
+    /// The session a video uses: its budget grows with its size (at least
+    /// 300 s, bytes at 16 KB/s), which the engine enforces, so the session
+    /// only stops a transfer the engine has long given up on.
+    public static let video: URLSessionUploadHTTP = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = UploadLimits.standard.videoIdleTimeout + 30
+        config.timeoutIntervalForResource = 60 * 60
+        config.waitsForConnectivity = false
+        return URLSessionUploadHTTP(session: URLSession(configuration: config))
+    }()
 }
 
 /// A plain fetcher (tests, or a client built with one): no byte progress,
@@ -216,60 +227,84 @@ import Network
     /// the answer and sets checking -> done / needsRetake / failed.
     public func send(_ item: UploadItem, request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         var request = request
+        // One key per item (per set of bytes): the same on every automatic
+        // retry and on the person's Try again; a retake is a new item.
         request.setValue(item.id, forHTTPHeaderField: "Idempotency-Key")
         if item.totalBytes == 0 { item.totalBytes = Int64(request.httpBody?.count ?? 0) }
         if !item.state.isInFlight || item.state == .preparing { item.set(.queued) }
+        item.failureReason = nil
 
         await slots.acquire()
         defer { slots.release() }
 
+        // The budget is per item; time paused offline is not counted.
+        let limits = self.limits.forItem(kind: item.kind, bytes: item.totalBytes)
         var deadline = clock.now() + limits.totalTimeout
         var retries = 0
-        while true {
-            try Task.checkCancellation()
-            if !monitor.isOnline {
-                deadline += await pauseUntilOnline(item)
-                continue
-            }
-            if clock.now() >= deadline { throw UploadTransportError.timedOut }
-            item.attempts += 1
-            item.userRetryRequested = false
-            item.set(.sending(sent: 0, total: item.totalBytes))
-            let outcome = await attempt(item, request: request, deadline: deadline)
-            try Task.checkCancellation()
-            switch outcome {
-            case .response(let data, let http):
-                // Every byte is out: late progress callbacks cannot move the
-                // item back to sending.
-                if case .sending = item.state { item.set(.checking) }
-                let decision = UploadRetryPolicy.decide(status: http.statusCode, retryAfter: http.value(forHTTPHeaderField: "Retry-After"),
-                                                        retriesSoFar: retries, limits: limits)
-                switch decision {
-                case .deliver, .giveUp:
-                    USTrace.log("upload \(item.kind.rawValue) answered \(http.statusCode) after \(item.attempts) attempt(s)")
-                    return (data, http)
-                case .retry(let delay):
-                    retries += 1
-                    try await wait(item, retries: retries, delay: delay)
+        var inProgressWaits = 0
+        do {
+            while true {
+                try Task.checkCancellation()
+                if !monitor.isOnline {
+                    deadline += try await pauseUntilOnline(item, limits: limits)
+                    continue
                 }
-            case .noResponse, .idle:
-                let reason: String = { if case .noResponse(let m) = outcome { return m }; return "idle timeout" }()
-                if !monitor.isOnline { deadline += await pauseUntilOnline(item); continue }
-                switch UploadRetryPolicy.decide(status: nil, retryAfter: nil, retriesSoFar: retries, limits: limits) {
-                case .retry(let delay):
-                    retries += 1
-                    try await wait(item, retries: retries, delay: delay)
-                default:
-                    USTrace.log("upload \(item.kind.rawValue) gave up: \(reason)")
-                    throw UploadTransportError.noResponse(reason)
+                if clock.now() >= deadline { throw UploadTransportError.timedOut }
+                item.attempts += 1
+                item.userRetryRequested = false
+                item.set(.sending(sent: 0, total: item.totalBytes))
+                let outcome = await attempt(item, request: request, deadline: deadline, limits: limits)
+                try Task.checkCancellation()
+                switch outcome {
+                case .response(let data, let http):
+                    // Every byte is out: late progress callbacks cannot move the
+                    // item back to sending.
+                    if case .sending = item.state { item.set(.checking) }
+                    if UploadInProgress.matches(status: http.statusCode, body: data) {
+                        // The first request with this key is still running on
+                        // the server: wait and send again with the same key.
+                        let delay = limits.inProgressWait(retryAfter: http.value(forHTTPHeaderField: "Retry-After"), waitsSoFar: inProgressWaits)
+                        inProgressWaits += 1
+                        if clock.now() + delay >= deadline { throw UploadTransportError.timedOut }
+                        USTrace.log("upload \(item.kind.rawValue) in progress on the server, again in \(delay) s")
+                        try await clock.sleep(delay)
+                        continue
+                    }
+                    let decision = UploadRetryPolicy.decide(status: http.statusCode, retryAfter: http.value(forHTTPHeaderField: "Retry-After"),
+                                                            retriesSoFar: retries, limits: limits)
+                    switch decision {
+                    case .deliver, .giveUp:
+                        USTrace.log("upload \(item.kind.rawValue) answered \(http.statusCode) after \(item.attempts) attempt(s)")
+                        return (data, http)
+                    case .retry(let delay):
+                        retries += 1
+                        try await wait(item, retries: retries, delay: delay)
+                    }
+                case .noResponse, .idle:
+                    let reason: String = { if case .noResponse(let m) = outcome { return m }; return "idle timeout" }()
+                    if !monitor.isOnline { deadline += try await pauseUntilOnline(item, limits: limits); continue }
+                    switch UploadRetryPolicy.decide(status: nil, retryAfter: nil, retriesSoFar: retries, limits: limits) {
+                    case .retry(let delay):
+                        retries += 1
+                        try await wait(item, retries: retries, delay: delay)
+                    default:
+                        USTrace.log("upload \(item.kind.rawValue) gave up: \(reason)")
+                        throw UploadTransportError.noResponse(reason)
+                    }
+                case .offline:
+                    deadline += try await pauseUntilOnline(item, limits: limits)
+                case .userRetry:
+                    continue
+                case .totalTimeout:
+                    throw UploadTransportError.timedOut
                 }
-            case .offline:
-                deadline += await pauseUntilOnline(item)
-            case .userRetry:
-                continue
-            case .totalTimeout:
-                throw UploadTransportError.timedOut
             }
+        } catch UploadTransportError.timedOut {
+            item.failureReason = "timeout"
+            throw UploadTransportError.timedOut
+        } catch let e as UploadTransportError {
+            item.failureReason = "network"
+            throw e
         }
     }
 
@@ -278,19 +313,22 @@ import Network
         try await clock.sleep(delay)
     }
 
-    /// Paused until the device is back online; the time paused.
-    private func pauseUntilOnline(_ item: UploadItem) async -> TimeInterval {
+    /// Paused until the device is back online (or the item is cancelled);
+    /// the time paused.
+    private func pauseUntilOnline(_ item: UploadItem, limits: UploadLimits) async throws -> TimeInterval {
         let started = clock.now()
         item.set(.paused)
-        await monitor.waitUntilOnline()
+        while !monitor.isOnline {
+            try Task.checkCancellation()
+            try await clock.sleep(limits.tick)
+        }
         return clock.now() - started
     }
 
     /// One attempt, raced against the watchdog (idle, offline, slow hints,
     /// the very-slow Try again and the total limit).
-    private func attempt(_ item: UploadItem, request: URLRequest, deadline: TimeInterval) async -> Attempt {
+    private func attempt(_ item: UploadItem, request: URLRequest, deadline: TimeInterval, limits: UploadLimits) async -> Attempt {
         let clock = self.clock
-        let limits = self.limits
         let transport = self.transport
         let monitor = self.monitor
         let progress = ProgressBox(now: clock.now())
@@ -315,12 +353,17 @@ import Network
                 while !Task.isCancelled {
                     do { try await clock.sleep(limits.tick) } catch { return .noResponse("cancelled") }
                     let now = clock.now()
-                    if item.userRetryRequested { return .userRetry }
+                    let snapshot = progress.snapshot()
+                    // Try again only drops a send whose body is not all out;
+                    // once checking, nothing re-sends on its own (rule 2).
+                    if item.userRetryRequested {
+                        if snapshot.bodySent { item.userRetryRequested = false } else { return .userRetry }
+                    }
                     if !monitor.isOnline { return .offline }
                     if now >= deadline { return .totalTimeout }
-                    let snapshot = progress.snapshot()
                     if snapshot.bodySent {
-                        // Checking: the server is working. Hints only.
+                        // Checking: the server is working. Hints and Keep
+                        // waiting only; only the item's budget ends it.
                         if case .sending = item.state { item.set(.checking) }
                         let waited = now - snapshot.lastAt
                         Self.hint(item, waited: waited, slow: limits.checkingSlowAfter, verySlow: limits.checkingVerySlowAfter)

@@ -28,15 +28,60 @@ public enum UseSenseEventType: String, CaseIterable, Sendable {
     case error = "error"
 }
 
+/// One value of an event's typed payload: a string, a whole number or a
+/// boolean, as Android and web send them.
+public enum UseSenseEventValue: Sendable, Equatable {
+    case string(String)
+    case int(Int64)
+    case bool(Bool)
+
+    /// The plain value (String, Int64 or Bool), for JSON or a bridge.
+    public var value: Any {
+        switch self {
+        case .string(let s): return s
+        case .int(let n): return n
+        case .bool(let b): return b
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .string(let s): return s
+        case .int(let n): return String(n)
+        case .bool(let b): return b ? "true" : "false"
+        }
+    }
+}
+
 public struct UseSenseEvent: Sendable {
     public let type: UseSenseEventType
     public let timestamp: Date
+    /// Every value as text (kept for existing listeners).
     public let data: [String: String]?
+    /// The same values with numbers as numbers and booleans as booleans
+    /// (the upload events: `bytes_sent`, `bytes_total`, `percent`,
+    /// `retryable`). Nil for events that only carry text.
+    public let payload: [String: UseSenseEventValue]?
 
     public init(type: UseSenseEventType, data: [String: String]? = nil) {
         self.type = type
         self.timestamp = Date()
         self.data = data
+        self.payload = nil
+    }
+
+    public init(type: UseSenseEventType, payload: [String: UseSenseEventValue]) {
+        self.type = type
+        self.timestamp = Date()
+        self.data = payload.mapValues(\.text)
+        self.payload = payload
+    }
+
+    /// The payload as plain values (numbers and booleans typed), falling
+    /// back to the text values.
+    public var values: [String: Any]? {
+        if let payload { return payload.mapValues(\.value) }
+        return data
     }
 }
 

@@ -57,6 +57,8 @@ final class ScriptedHTTP: UploadHTTP, @unchecked Sendable {
         case hang
         /// Sends the body in steps over `seconds`, then answers 200.
         case slow(seconds: TimeInterval)
+        /// Sends the whole body, then never answers (the server checking).
+        case sentThenHang
     }
 
     private let lock = NSLock()
@@ -86,6 +88,10 @@ final class ScriptedHTTP: UploadHTTP, @unchecked Sendable {
             return (data, HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: headers)!)
         case .noResponse:
             throw URLError(.networkConnectionLost)
+        case .sentThenHang:
+            progress(total, total)
+            while !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
+            throw URLError(.cancelled)
         case .hang:
             while !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
             throw URLError(.cancelled)
@@ -257,9 +263,102 @@ final class UploadEngineTests: XCTestCase {
         XCTAssertEqual(item.slowHint, .slow)
         try await Task.sleep(nanoseconds: 120_000_000)
         XCTAssertEqual(item.slowHint, .verySlow)
+        XCTAssertTrue(item.offersTryAgainNow, "bytes still going out: Try again is offered")
         item.retryNow()
         _ = try await task.value
         XCTAssertEqual(http.calls, 2, "Try again on the very-slow hint starts a new attempt")
+    }
+
+    // MARK: Review rules (idempotency contract)
+
+    func test_tryAgainKeepsTheSameKey_andTheAttemptCount() async throws {
+        let http = ScriptedHTTP([.noResponse, .noResponse, .noResponse, .noResponse, .status(200)])
+        let e = engine(http)
+        let item = UploadItem(kind: .document)
+        do { _ = try await e.send(item, request: request()); XCTFail("expected give up") } catch {}
+        XCTAssertEqual(item.failureReason, "network")
+        item.set(.failed(message: "x", retryable: true))
+        item.reset()
+        XCTAssertNil(item.failureReason)
+        _ = try await e.send(item, request: request())
+        XCTAssertEqual(http.calls, 5)
+        XCTAssertEqual(Set(http.keys.compactMap { $0 }), [item.id], "one key for the same bytes, across retries and Try again")
+        XCTAssertEqual(item.attempts, 5, "the attempt count survives Try again (run-state recovery reads it)")
+    }
+
+    func test_checkingNeverOffersTryAgain_neverResends_andOnlyTheBudgetEndsIt() async throws {
+        var l = limits
+        l.idleTimeout = 0.05
+        l.checkingSlowAfter = 0.03
+        l.checkingVerySlowAfter = 0.06
+        l.totalTimeout = 0.4
+        let http = ScriptedHTTP([.sentThenHang, .status(200)])
+        let item = UploadItem(kind: .document)
+        let e = engine(http, limits: l)
+        let task = Task { @MainActor in try await e.send(item, request: request()) }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(item.state, .checking)
+        XCTAssertEqual(item.slowHint, .verySlow, "the hint shows while checking")
+        XCTAssertFalse(item.offersTryAgainNow, "no Try again while checking")
+        item.retryNow()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(http.calls, 1, "nothing re-sends while checking, and idle does not apply")
+        do { _ = try await task.value; XCTFail("expected the budget to end it") } catch UploadTransportError.timedOut {}
+        XCTAssertEqual(http.calls, 1)
+        XCTAssertEqual(item.failureReason, "timeout")
+    }
+
+    func test_409UploadInProgressWaitsRetryAfter_andResendsWithTheSameKey() async throws {
+        let inProgress: [String: Any] = ["code": "upload_in_progress"]
+        let http = ScriptedHTTP([
+            .status(409, headers: ["Retry-After": "2"], body: inProgress),
+            .status(409, body: inProgress),
+            .status(409, body: inProgress),
+            .status(200, headers: ["Idempotent-Replayed": "true"], body: ["document_id": "doc_1"]),
+        ])
+        let clock = RecordingClock(tick: limits.tick)
+        let item = UploadItem(kind: .document)
+        let (_, answer) = try await engine(http, clock: clock).send(item, request: request())
+        XCTAssertEqual(answer.statusCode, 200)
+        XCTAssertEqual(http.calls, 4)
+        XCTAssertEqual(clock.waits, [2, 4, 8], "Retry-After first, then 4 s and 8 s; not counted as failures")
+        XCTAssertEqual(Set(http.keys.compactMap { $0 }), [item.id])
+        XCTAssertFalse(FlowsClient.isRunStateAnswer(status: 409, error: FlowError(code: .unknown, message: "busy", serverCode: "upload_in_progress")))
+        XCTAssertTrue(FlowsClient.isRunStateAnswer(status: 409, error: FlowError(code: .unknown, message: "Run is not awaiting input")))
+    }
+
+    func test_videoBudgetGrowsWithSize_andIdleIs60Seconds() async throws {
+        let small = UploadLimits.standard.forItem(kind: .video, bytes: 1_000_000)
+        XCTAssertEqual(small.totalTimeout, 300)
+        XCTAssertEqual(small.idleTimeout, 60)
+        let big = UploadLimits.standard.forItem(kind: .video, bytes: 16 * 1024 * 600)
+        XCTAssertEqual(big.totalTimeout, 600, accuracy: 0.001)
+        XCTAssertEqual(UploadLimits.standard.forItem(kind: .document, bytes: 50_000_000).totalTimeout, 120)
+        XCTAssertEqual(UploadLimits.standard.forItem(kind: .document, bytes: 1).idleTimeout, 20)
+
+        // The engine uses the video limits: a stall shorter than the video
+        // idle limit (but past the standard one) does not end the attempt.
+        var l = limits
+        l.idleTimeout = 0.05
+        l.videoIdleTimeout = 2
+        l.videoMinTotal = 5
+        let http = ScriptedHTTP([.slow(seconds: 0.3)])
+        let item = UploadItem(kind: .video)
+        _ = try await engine(http, limits: l).send(item, request: request())
+        XCTAssertEqual(http.calls, 1)
+    }
+
+    func test_cancelWhilePausedOfflineEndsTheItem() async throws {
+        let monitor = FakePathMonitor(online: false)
+        let http = ScriptedHTTP([.status(200)])
+        let item = UploadItem(kind: .document)
+        let e = engine(http, monitor: monitor)
+        let task = Task { @MainActor in try await e.send(item, request: request()) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(item.state, .paused)
+        task.cancel()
+        do { _ = try await task.value; XCTFail("expected cancel") } catch is CancellationError {}
+        XCTAssertEqual(http.calls, 0)
     }
 }
 
@@ -344,11 +443,24 @@ final class UploadItemTests: XCTestCase {
         XCTAssertEqual(mine[2].data?["bytes_total"], "200")
         XCTAssertEqual(mine.last?.data?["kind"], "door_photo")
 
+        XCTAssertEqual(mine[2].payload?["percent"], .int(50), "numbers as numbers")
+        XCTAssertEqual(mine[2].payload?["bytes_total"], .int(200))
+
         let failed = UploadItem(kind: .document)
         failed.set(.failed(message: "x", retryable: true))
         let f = events.first { $0.data?["item_id"] == failed.id }
         XCTAssertEqual(f?.type, .uploadFailed)
         XCTAssertEqual(f?.data?["retryable"], "true")
+        XCTAssertEqual(f?.payload?["retryable"], .bool(true), "booleans as booleans")
+        XCTAssertEqual(f?.payload?["reason"], .string("network"))
+        XCTAssertNotNil(f?.payload?["bytes_total"])
+
+        let refused = UploadItem(kind: .document)
+        refused.failureReason = "document_too_large"
+        refused.set(.failed(message: "x", retryable: false))
+        let r = events.first { $0.data?["item_id"] == refused.id }
+        XCTAssertEqual(r?.payload?["reason"], .string("document_too_large"), "the server's code when there is one")
+        XCTAssertEqual(r?.payload?["retryable"], .bool(false))
         XCTAssertEqual(UseSenseEventType.uploadFailed.rawValue, "upload_failed")
     }
 

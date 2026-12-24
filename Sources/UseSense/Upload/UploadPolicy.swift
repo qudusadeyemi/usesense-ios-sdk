@@ -23,12 +23,52 @@ import Foundation
     public var checkingVerySlowAfter: TimeInterval = 40
     /// How often the watchdog looks.
     public var tick: TimeInterval = 0.25
+    /// Waits before re-sending after 409 `upload_in_progress` when the
+    /// answer carries no Retry-After (the same request is still running on
+    /// the server): 2 s, then 4 s, then 8 s.
+    public var inProgressBackoff: [TimeInterval] = [2, 4, 8]
+    /// A video (kind `video`) gets max(300 s, bytes at 16 KB/s) in all and
+    /// 60 s of no bytes moving before an attempt ends.
+    public var videoMinTotal: TimeInterval = 300
+    public var videoBytesPerSecond: Double = 16 * 1024
+    public var videoIdleTimeout: TimeInterval = 60
 
     public static let standard = UploadLimits()
 
     public init() {}
 
     public var maxRetries: Int { backoff.count }
+
+    /// The limits for one item: a video's budget grows with its size.
+    public func forItem(kind: UploadKind, bytes: Int64) -> UploadLimits {
+        guard kind == .video else { return self }
+        var l = self
+        l.totalTimeout = max(videoMinTotal, Double(bytes) / videoBytesPerSecond)
+        l.idleTimeout = videoIdleTimeout
+        return l
+    }
+
+    /// The wait before re-sending after 409 `upload_in_progress`.
+    public func inProgressWait(retryAfter: String?, waitsSoFar: Int) -> TimeInterval {
+        if let header = retryAfter, let seconds = UploadRetryPolicy.parseRetryAfter(header) {
+            return min(max(seconds, 0), retryAfterCap)
+        }
+        return inProgressBackoff[min(waitsSoFar, inProgressBackoff.count - 1)]
+    }
+}
+
+/// 409 with `{code: "upload_in_progress"}`: the first request with this
+/// Idempotency-Key is still running on the server. Not a failure, and not a
+/// run-state answer: wait and send the same bytes with the same key.
+@_spi(UseSenseAddress) public enum UploadInProgress {
+    public static let code = "upload_in_progress"
+
+    public static func matches(status: Int, body: Data) -> Bool {
+        guard status == 409 else { return false }
+        let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        let code = (json?["code"] as? String) ?? ((json?["error"] as? [String: Any])?["code"] as? String)
+        return code == Self.code
+    }
 }
 
 /// What to do with one attempt's outcome.

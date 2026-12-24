@@ -76,13 +76,15 @@ enum V4UploadClient {
         let item = await UploadItem(kind: .video)
         req.setValue(item.id, forHTTPHeaderField: "x-idempotency-key")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = UploadLimits.standard.totalTimeout
+        // The engine gives a video max(300 s, bytes at 16 KB/s) in all and
+        // 60 s of no bytes moving (UploadLimits.forItem).
+        req.timeoutInterval = UploadLimits.standard.videoIdleTimeout + 30
         req.httpBody = body
 
         let uploadResp: Data
         let http: HTTPURLResponse
         do {
-            (uploadResp, http, _) = try await FlowsClient.sendUpload(req, item: item, kind: .video, http: URLSessionUploadHTTP.shared)
+            (uploadResp, http, _) = try await FlowsClient.sendUpload(req, item: item, kind: .video, http: URLSessionUploadHTTP.video)
         } catch {
             await MainActor.run { item.set(.failed(message: UploadCopyText.failed(item.noun), retryable: true)) }
             throw V4UploadError.uploadFailed(status: -1, body: (error as? FlowError)?.message ?? error.localizedDescription)
