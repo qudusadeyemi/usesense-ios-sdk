@@ -414,6 +414,8 @@ final class ObservationWindow {
     var lastHeartbeatAt: Date?
     var lastUploadAt: Date?
     var lastActivityQueryAt: Date?
+    /// HS-9: the motion history has been sent up to here (a heartbeat the server took).
+    var motionSentThrough: Date?
     var nextUploadAt: Date?
     var failures = 0
     /// 413: the next batch carries at most this many readings.
@@ -729,6 +731,56 @@ enum RadioHash {
 
 // MARK: - Activity (CMMotionActivity at upload time)
 
+/// HS-9 (Dec 2026 field test): the phone's own motion history for a time
+/// the app was not running. CoreMotion records it whatever the app is doing
+/// and keeps 7 days, so the next launch can send what happened while iOS
+/// kept the app asleep. Spans of one activity, low confidence and unknown
+/// left out (they only end the span before them), neighbours joined.
+enum MotionHistory {
+    static let maxSpans = 500
+    /// A gap shorter than this is not worth sending.
+    static let minGapSeconds: TimeInterval = 30 * 60
+    /// CoreMotion keeps 7 days; a little less, so the query never asks past it.
+    static let keptSeconds: TimeInterval = 7 * 24 * 3600 - 600
+
+    /// The server's word for a CoreMotion activity, or nil when it is not sent.
+    static func wireType(_ t: String) -> String? {
+        switch t {
+        case "still", "walking", "running", "in_vehicle": return t
+        case "on_bicycle": return "cycling"
+        default: return nil
+        }
+    }
+
+    /// The spans from `from` to `to`: each sample lasts until the next one starts.
+    static func spans(_ samples: [ActivitySample], from: Date, to: Date) -> [(start: Date, end: Date, type: String)] {
+        let sorted = samples.sorted { $0.start < $1.start }
+        var out: [(start: Date, end: Date, type: String)] = []
+        for (i, s) in sorted.enumerated() {
+            let start = max(s.start, from)
+            let end = min(i + 1 < sorted.count ? sorted[i + 1].start : to, to)
+            guard end > start, s.confidence >= 60, let type = wireType(s.type) else { continue }
+            if let last = out.last, last.type == type, last.end >= start {
+                out[out.count - 1].end = max(last.end, end)
+            } else {
+                out.append((start, end, type))
+            }
+        }
+        return out.count > maxSpans ? Array(out.suffix(maxSpans)) : out
+    }
+
+    /// The heartbeat's `motion` block.
+    static func json(_ samples: [ActivitySample], from: Date, to: Date) -> [String: Any] {
+        let s = spans(samples, from: from, to: to)
+        let start = s.count == maxSpans ? s[0].start : from
+        return [
+            "from": CheckInCapture.isoString(start),
+            "to": CheckInCapture.isoString(to),
+            "spans": s.map { ["start": CheckInCapture.isoString($0.start), "end": CheckInCapture.isoString($0.end), "type": $0.type] },
+        ]
+    }
+}
+
 struct ActivitySample {
     let start: Date
     /// still, walking, running, on_bicycle, in_vehicle, unknown.
@@ -852,7 +904,8 @@ extension ObservationWindow {
         ]
         let dates: [(String, Date?)] = [("cf", collectFrom), ("cu", collectUntil), ("ea", endsAt), ("lf", lastFixAt),
                                         ("lw", lastBackgroundWakeAt), ("lh", lastHeartbeatAt), ("lu", lastUploadAt),
-                                        ("la", lastActivityQueryAt), ("nu", nextUploadAt), ("hat", haltedAt)]
+                                        ("la", lastActivityQueryAt), ("nu", nextUploadAt), ("hat", haltedAt),
+                                        ("mt", motionSentThrough)]
         for (k, v) in dates { if let v { d[k] = v.timeIntervalSince1970 } }
         let texts: [(String, String?)] = [("pe", pepper), ("sr", stopReason), ("ht", haltedToken), ("h", health),
                                           ("ds", dailyPeriod?.start), ("de", dailyPeriod?.end), ("tz", timeZone),
@@ -876,6 +929,7 @@ extension ObservationWindow {
         collectFrom = date("cf"); collectUntil = date("cu"); endsAt = date("ea"); lastFixAt = date("lf")
         lastBackgroundWakeAt = date("lw"); lastHeartbeatAt = date("lh"); lastUploadAt = date("lu")
         lastActivityQueryAt = date("la"); nextUploadAt = date("nu"); haltedAt = date("hat")
+        motionSentThrough = date("mt")
         periodMarginMinutes = int("pm", 60); stillSeconds = int("ss", 900); pepperVersion = int("pv", 1)
         maxReadings = int("mr", 200); maxCompressedBytes = int("mc", 65_536); minIntervalSeconds = int("mi", 10)
         failures = int("f", 0); refusals = int("rf", 0); batchReadingLimit = d["bl"] as? Int

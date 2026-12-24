@@ -550,8 +550,23 @@ final class ObservationRuntime: NSObject {
         )
     }
 
-    /// The heartbeat as it stands now. `fix` only on a launch heartbeat.
-    func heartbeat(for w: ObservationWindow, fix: ObservationFix? = nil) -> [String: Any] {
+    /// HS-9: the motion history since the server last heard from this
+    /// window (its last reading or the motion it last took), for a launch
+    /// heartbeat. Nil without the activity consent and permission, or when
+    /// the gap is short.
+    func motionGap(for w: ObservationWindow, to t: Date) async -> [String: Any]? {
+        guard w.activityConsented, let motion, motion.authorization == .granted else { return nil }
+        let heard = [w.motionSentThrough, w.lastFixAt].compactMap { $0 }.max() ?? w.collectFrom
+        guard let heard else { return nil }
+        let from = max(heard, t.addingTimeInterval(-MotionHistory.keptSeconds))
+        guard t.timeIntervalSince(from) >= MotionHistory.minGapSeconds else { return nil }
+        // An hour before, so the activity already in force at `from` is known.
+        let samples = await motion.samples(from: from.addingTimeInterval(-3600), to: t)
+        return MotionHistory.json(samples, from: from, to: t)
+    }
+
+    /// The heartbeat as it stands now. `fix` only on a launch heartbeat; `motion` (HS-9) likewise.
+    func heartbeat(for w: ObservationWindow, fix: ObservationFix? = nil, motion gap: [String: Any]? = nil) -> [String: Any] {
         let t = now()
         func iso(_ d: Date?) -> Any { d.map { CheckInCapture.isoString($0) as Any } ?? NSNull() }
         var h: [String: Any] = [
@@ -569,6 +584,7 @@ final class ObservationRuntime: NSObject {
             ).json,
         ]
         if let fix, let r = ObservationWire.reading(fix, capturedAt: t) { h["fix"] = r }
+        if let gap { h["motion"] = gap }
         return h
     }
 
@@ -601,12 +617,16 @@ final class ObservationRuntime: NSObject {
         var recovered = false
         for w in collecting {
             if let last = w.lastHeartbeatAt, t.timeIntervalSince(last) < 60 { continue }
-            guard let token = usableToken(w, launch: true), let base = URL(string: token.apiBaseURL),
-                  let request = ObservationClient.heartbeatRequest(base: base, token: token.token, windowId: w.windowId,
-                                                                   heartbeat: heartbeat(for: w, fix: (w.collectFrom ?? t) <= t ? fix : nil)) else { continue }
+            guard let token = usableToken(w, launch: true), let base = URL(string: token.apiBaseURL) else { continue }
+            let gap = await motionGap(for: w, to: t)
+            guard let request = ObservationClient.heartbeatRequest(base: base, token: token.token, windowId: w.windowId,
+                                                                   heartbeat: heartbeat(for: w, fix: (w.collectFrom ?? t) <= t ? fix : nil, motion: gap)) else { continue }
             let wasHalted = w.haltedToken == token.token
             update(w.windowId) { $0.lastHeartbeatAt = t }
-            await handle(await client.send(request), windowId: w.windowId, token: token, batch: nil)
+            let outcome = await client.send(request)
+            // HS-9: sent once: the next launch starts from here.
+            if gap != nil, case .ok = outcome { update(w.windowId) { $0.motionSentThrough = t } }
+            await handle(outcome, windowId: w.windowId, token: token, batch: nil)
             if wasHalted && window(w.windowId)?.haltedToken == nil { recovered = true }
         }
         return recovered

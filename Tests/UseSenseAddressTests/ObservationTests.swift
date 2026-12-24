@@ -1227,6 +1227,65 @@ final class ObservationRuntimeTests: XCTestCase {
         XCTAssertEqual(activity?["type"] as? String, "still")
     }
 
+    /// HS-9: a launch after a silent night sends the motion history for
+    /// the gap (from the last reading), once; the next launch starts where
+    /// the last one the server took ended. Without consent, nothing.
+    func test_launchHeartbeat_sendsMotionHistoryForTheGap() async throws {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        r.setActivityConsent(true, windowId: "w1")
+        now = CheckInCapture.date("2026-12-02T23:35:00Z")!
+        await runWake(r, trigger: "significant_change", fixes: [ObsTestSupport.fix(at: now)])
+        let lastFix = try XCTUnwrap(r.window("w1")?.lastFixAt)
+        now = CheckInCapture.date("2026-12-03T09:50:00Z")!
+        motion.samplesToReturn = [
+            ActivitySample(start: CheckInCapture.date("2026-12-02T23:00:00Z")!, type: "still", confidence: 90),
+            ActivitySample(start: CheckInCapture.date("2026-12-03T02:00:00Z")!, type: "in_vehicle", confidence: 90),
+            ActivitySample(start: CheckInCapture.date("2026-12-03T02:30:00Z")!, type: "still", confidence: 60),
+        ]
+        http.requests.removeAll()
+        await r.sendLaunchHeartbeats(fix: nil)
+        let hb = try XCTUnwrap(ObsTestSupport.json(try XCTUnwrap(http.heartbeats.last?.httpBody))["heartbeat"] as? [String: Any])
+        let m = try XCTUnwrap(hb["motion"] as? [String: Any])
+        XCTAssertEqual(m["from"] as? String, CheckInCapture.isoString(lastFix))
+        XCTAssertEqual(m["to"] as? String, CheckInCapture.isoString(now))
+        XCTAssertEqual((m["spans"] as? [[String: Any]])?.map { $0["type"] as? String }, ["still", "in_vehicle", "still"])
+        XCTAssertEqual(r.window("w1")?.motionSentThrough, now)
+
+        // Two hours on: only the new gap.
+        let sent = now
+        now = now.addingTimeInterval(2 * 3600)
+        http.requests.removeAll()
+        await r.sendLaunchHeartbeats(fix: nil)
+        let next = try XCTUnwrap(ObsTestSupport.json(try XCTUnwrap(http.heartbeats.last?.httpBody))["heartbeat"] as? [String: Any])
+        XCTAssertEqual((next["motion"] as? [String: Any])?["from"] as? String, CheckInCapture.isoString(sent))
+
+        // Withdrawn: no motion block.
+        r.setActivityConsent(false, windowId: "w1")
+        now = now.addingTimeInterval(2 * 3600)
+        http.requests.removeAll()
+        await r.sendLaunchHeartbeats(fix: nil)
+        let last = try XCTUnwrap(ObsTestSupport.json(try XCTUnwrap(http.heartbeats.last?.httpBody))["heartbeat"] as? [String: Any])
+        XCTAssertNil(last["motion"])
+    }
+
+    /// HS-9: spans drop low confidence and unknown, join neighbours, map cycling, and stay inside from..to.
+    func test_motionHistory_spans() {
+        let t0 = CheckInCapture.date("2026-12-03T00:00:00Z")!
+        func at(_ m: Double) -> Date { t0.addingTimeInterval(m * 60) }
+        let s = MotionHistory.spans([
+            ActivitySample(start: at(-30), type: "still", confidence: 90),
+            ActivitySample(start: at(10), type: "still", confidence: 60),
+            ActivitySample(start: at(20), type: "walking", confidence: 30),
+            ActivitySample(start: at(25), type: "on_bicycle", confidence: 90),
+            ActivitySample(start: at(40), type: "unknown", confidence: 90),
+            ActivitySample(start: at(50), type: "in_vehicle", confidence: 90),
+        ], from: t0, to: at(60))
+        XCTAssertEqual(s.map { $0.type }, ["still", "cycling", "in_vehicle"])
+        XCTAssertEqual(s.map { $0.start }, [t0, at(25), at(50)])
+        XCTAssertEqual(s.map { $0.end }, [at(20), at(40), at(60)])
+    }
+
     /// Wi-Fi: the connected network only, hashed, only when asked and entitled.
     func test_wifi_connectedOnlyWhenEntitled() async throws {
         let r = runtime()
