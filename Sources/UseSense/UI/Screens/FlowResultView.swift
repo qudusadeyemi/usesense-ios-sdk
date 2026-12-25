@@ -15,9 +15,9 @@ public struct FlowResultView: View {
     private let branding: USBrandingHeader?
     /// Phase 4: "This is wrong" under Continue, when an address step
     /// resolved review or reject.
-    var onWrong: (() -> Void)? = nil
+    @_spi(UseSenseAddress) public var onWrong: (() -> Void)? = nil
     /// AV-21: "Change or cancel the visit" while an agent visit is open.
-    var onVisit: (() -> Void)? = nil
+    @_spi(UseSenseAddress) public var onVisit: (() -> Void)? = nil
 
     public init(
         kind: Kind,
@@ -75,8 +75,19 @@ public struct FlowResultView: View {
                 USResultIcon(iconKind)
             }
             .frame(width: 104, height: 104)
+        } else if UseSenseIllustrationLayout.showsArt {
+            UseSenseIllustrationSlot(name: art)
         } else {
             USResultIcon(iconKind)
+        }
+    }
+
+    /// Our art when the appearance sets no result illustration.
+    var art: UseSenseArt {
+        switch kind {
+        case .success: return .verified
+        case .review: return .inReview
+        case .notVerified: return .notVerified
         }
     }
 

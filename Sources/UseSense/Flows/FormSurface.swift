@@ -1,8 +1,9 @@
 import Foundation
 
-/// The runner shows form, location, address and door photo steps on one kind
-/// of surface (a presented screen that holds the customer's answers). This decides what a render does with the surface
-/// that is already up.
+/// The runner shows form steps, and an extension's held steps (location,
+/// address, door photos, visit), on one kind of surface (a presented screen
+/// that holds the customer's answers). This decides what a render does with
+/// the surface that is already up.
 ///
 /// The surface is reused only for a re-render of the same step, which is what
 /// a server `invalid_input` produces: the person's typing must survive it.
@@ -11,7 +12,8 @@ import Foundation
 /// already presenting, so a new surface presented over the old one would
 /// never appear, and the old one would be dismissed onto a blank runner.
 enum FormSurface {
-    enum Kind: Equatable { case form, location, address, door, visit }
+    /// `form`, or an extension's surface kind (`FlowStepSurface.kind`).
+    typealias Kind = String
 
     /// Identifies the step a surface was built for. The field keys are part
     /// of it so two different steps are still told apart when the server
@@ -42,16 +44,10 @@ enum FormSurface {
     static func key(for action: PendingAction?, stepId: String?) -> Key? {
         switch action {
         case .captureForm(let fields):
-            return Key(kind: .form, stepId: stepId, fieldKeys: fields.map(\.key))
-        case .captureLocation(let spec):
-            return Key(kind: .location, stepId: stepId, fieldKeys: spec.descriptorFields.map(\.key))
-        case .captureAddress:
-            return Key(kind: .address, stepId: stepId, fieldKeys: [])
-        case .captureDoorPhoto:
-            return Key(kind: .door, stepId: stepId, fieldKeys: [])
-        case .captureVisit(let spec):
-            // A rebooking is another screen from the first booking.
-            return Key(kind: .visit, stepId: stepId, fieldKeys: spec.rebooking ? ["rebooking"] : [])
+            return Key(kind: "form", stepId: stepId, fieldKeys: fields.map(\.key))
+        case .extended(let kind, let data):
+            guard let surface = FlowStepExtensions.handler(for: kind)?.surface(kind: kind, action: data) else { return nil }
+            return Key(kind: surface.kind, stepId: stepId, fieldKeys: surface.fieldKeys)
         default:
             return nil
         }

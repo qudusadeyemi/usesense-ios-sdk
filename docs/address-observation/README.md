@@ -16,7 +16,7 @@ and the review notes. Until your app has passed App Review with these, mark its 
 | `NSLocationAlwaysAndWhenInUseUsageDescription` | For example: "To confirm your address over a few nights, we check now and then, in the background, whether your phone is at home. This stops when the check ends." |
 | `NSMotionUsageDescription` | Optional. For example: "Whether your phone was still or moving helps confirm your address sooner." Without it, motion is never used. |
 | `BGTaskSchedulerPermittedIdentifiers` | Both `ai.usesense.address.refresh` and `ai.usesense.address.upload` (keep any of your own). |
-| `UIBackgroundModes` | `fetch` and `processing`. Do **not** add `location`: the SDK never uses it, so there is no blue status bar. |
+| `UIBackgroundModes` | `fetch`, `processing`, `remote-notification` and `location`. With `location`, the SDK keeps a low-power location session open (3 km accuracy, no GPS) while a check collects, so iOS keeps the app running overnight instead of ending it. With Always permission there is no blue status bar. Without `location` the check still works, but iOS may end the app in the background and nights can be missed. In App Store review, explain that the app checks the person's home address over a few nights. |
 
 Optional: the **Access Wi-Fi Information** entitlement (`com.apple.developer.networking.wifi-info`). With it, the
 SDK hashes the BSSID of the Wi-Fi network the phone is connected to (never its name) on the phone; tell the SDK
@@ -27,6 +27,11 @@ called at launch; otherwise Sense uses check-ins.
 
 ## 2. The launch call
 
+Human at Address is the optional `UseSenseAddress` module: add the `UseSenseAddress` product (Swift Package
+Manager), `UseSenseAddress.xcframework`, or the `UseSenseAddress` pod from this repository (see the SDK README), and
+`import UseSenseAddress`. `AddressCheck.configure` registers the module's Flow steps; without the module the SDK
+announces none of them and Sense uses its fallbacks.
+
 Call it in `application(_:didFinishLaunchingWithOptions:)`, on the main thread, **before returning**. iOS relaunches
 your app in the background for location events and background tasks, and the SDK must register its handlers before
 launch finishes.
@@ -34,24 +39,24 @@ launch finishes.
 ```swift
 func application(_ application: UIApplication,
                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-    UseSenseAddress.configure(launchOptions: launchOptions,
-                              deepLinkScheme: "acmebank",        // your scheme for address prompts
-                              accessWiFiInformation: false)       // true only with the entitlement
+    AddressCheck.configure(launchOptions: launchOptions,
+                           deepLinkScheme: "acmebank",        // your scheme for address prompts
+                           accessWiFiInformation: false)       // true only with the entitlement
     return true
 }
 
 // Notifications the SDK shows (reminders, check-in slots, results):
 func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                             withCompletionHandler done: @escaping () -> Void) {
-    if UseSenseAddress.handle(notificationResponse: response) { UseSenseAddress.open(from: rootViewController) }
+    if AddressCheck.handle(notificationResponse: response) { AddressCheck.open(from: rootViewController) }
     done()
 }
 ```
 
-Other calls: `UseSenseAddress.status()` (the window, its route, whether this phone is collecting, and why not),
-`UseSenseAddress.open(from:completion:)` (the progress screen, check-ins, "What's collected and how to stop"),
-`UseSenseAddress.stop()` (stops the check on the server and every monitor and task on the phone) and
-`UseSenseAddress.clear()` (sign-out: forgets everything on the phone). The Phase 1
+Other calls: `AddressCheck.status()` (the window, its route, whether this phone is collecting, and why not),
+`AddressCheck.open(from:completion:)` (the progress screen, check-ins, "What's collected and how to stop"),
+`AddressCheck.stop()` (stops the check on the server and every monitor and task on the phone) and
+`AddressCheck.clear()` (sign-out: forgets everything on the phone). The Phase 1
 `configure(deepLinkScheme:apiBaseURL:)` still works; it does not enable background observation.
 
 A Flow run that reaches the observation step shows the setup screens, then returns to your app with

@@ -24,74 +24,90 @@ struct HostedResultView: View {
         VStack(spacing: 0) {
             HostedPageHeader(branding: branding)
 
-            ScrollView {
-                VStack(spacing: 24) {
-                    Spacer().frame(height: 40)
+            GeometryReader { room in
+                ScrollView {
+                    VStack(spacing: 24) {
+                        Spacer().frame(height: 40)
 
-                    // Icon in circle
-                    ZStack {
-                        Circle()
-                            .fill(resultBgColor.opacity(0.15))
-                            .frame(width: 80, height: 80)
+                        // Our art, or the icon in a circle when there is no room.
+                        if UseSenseIllustrationLayout.height(available: room.size.height, category: UseSenseIllustrationLayout.category) != nil {
+                            UseSenseIllustrationHeader(art, available: room.size.height, palette: .hosted(branding))
+                                .padding(.horizontal, 24)
+                        } else {
+                            ZStack {
+                                Circle()
+                                    .fill(resultBgColor.opacity(0.15))
+                                    .frame(width: 80, height: 80)
 
-                        Image(systemName: resultIcon)
-                            .font(.system(size: 48))
-                            .foregroundColor(resultColor)
-                    }
-
-                    Text(resultTitle)
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundColor(Color(red: 0.059, green: 0.090, blue: 0.165))
-
-                    // Result message in colored container
-                    resultMessageView
-                        .padding(.horizontal, 24)
-
-                    // Action authorization confirmation
-                    if case .verificationAction = flowType,
-                       decision.uppercased() == "APPROVE",
-                       let action = actionText {
-                        VStack(spacing: 8) {
-                            Text("You have authorised:")
-                                .font(.system(size: 14))
-                                .foregroundColor(Color(red: 0.278, green: 0.333, blue: 0.412))
-                            Text(action)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(Color(red: 0.059, green: 0.090, blue: 0.165))
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity)
-                        .background(Color(red: 0.969, green: 0.973, blue: 0.976))
-                        .cornerRadius(12)
-                        .padding(.horizontal, 24)
-                    }
-
-                    // Close/Continue button
-                    HostedPrimaryButton(
-                        title: branding.redirectUrl != nil ? "Continue" : "Close",
-                        branding: branding,
-                        action: {
-                            if let redirectUrl = branding.redirectUrl,
-                               let url = URL(string: redirectUrl) {
-                                #if canImport(UIKit)
-                                UIApplication.shared.open(url)
-                                #endif
+                                Image(systemName: resultIcon)
+                                    .font(.system(size: 48))
+                                    .foregroundColor(resultColor)
                             }
-                            onClose()
                         }
-                    )
-                    .padding(.horizontal, 24)
 
-                    Spacer().frame(height: 24)
+                        Text(resultTitle)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundColor(Color(red: 0.059, green: 0.090, blue: 0.165))
+
+                        // Result message in colored container
+                        resultMessageView
+                            .padding(.horizontal, 24)
+
+                        // Action authorization confirmation
+                        if case .verificationAction = flowType,
+                           decision.uppercased() == "APPROVE",
+                           let action = actionText {
+                            VStack(spacing: 8) {
+                                Text("You have authorised:")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(Color(red: 0.278, green: 0.333, blue: 0.412))
+                                Text(action)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundColor(Color(red: 0.059, green: 0.090, blue: 0.165))
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity)
+                            .background(Color(red: 0.969, green: 0.973, blue: 0.976))
+                            .cornerRadius(12)
+                            .padding(.horizontal, 24)
+                        }
+
+                        // Close/Continue button
+                        HostedPrimaryButton(
+                            title: branding.redirectUrl != nil ? "Continue" : "Close",
+                            branding: branding,
+                            action: {
+                                if let redirectUrl = branding.redirectUrl,
+                                   let url = URL(string: redirectUrl) {
+                                    #if canImport(UIKit)
+                                    UIApplication.shared.open(url)
+                                    #endif
+                                }
+                                onClose()
+                            }
+                        )
+                        .padding(.horizontal, 24)
+
+                        Spacer().frame(height: 24)
+                    }
                 }
-            }
 
+            }
             HostedPageFooter()
         }
         .background(Color.white.ignoresSafeArea())
     }
 
     // MARK: - Result Styling
+
+    /// Our art for the decision.
+    var art: UseSenseArt {
+        switch decision.uppercased() {
+        case "APPROVE": return .verified
+        case "REJECT": return .notVerified
+        default: return .inReview
+        }
+    }
 
     private var resultColor: Color {
         switch decision.uppercased() {

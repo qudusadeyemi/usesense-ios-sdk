@@ -1,22 +1,28 @@
 PODS:
+  - UseSenseAddress (4.14.1):
+    - UseSenseSDK (= 4.14.1)
   - UseSenseMediaPipe (4.14.1)
   - UseSenseSDK (4.14.1):
     - UseSenseMediaPipe (= 4.14.1)
 
 DEPENDENCIES:
+  - UseSenseAddress (from `../`)
   - UseSenseMediaPipe (from `/Users/opeyemiadeyemi/work/usesense-workspace/usesense-ios-sdk/Example/.mediapipe/UseSenseMediaPipe.local.podspec`)
   - UseSenseSDK (from `../`)
 
 EXTERNAL SOURCES:
+  UseSenseAddress:
+    :path: "../"
   UseSenseMediaPipe:
     :podspec: "/Users/opeyemiadeyemi/work/usesense-workspace/usesense-ios-sdk/Example/.mediapipe/UseSenseMediaPipe.local.podspec"
   UseSenseSDK:
     :path: "../"
 
 SPEC CHECKSUMS:
+  UseSenseAddress: cf16534d5c2bc7f8cb0170e62709b413819abe08
   UseSenseMediaPipe: 23719c9064f98ac28f4c7b510c9b08f10015a9b1
   UseSenseSDK: 337503ad7ae79e9bd5fce007299c1c463ed40401
 
-PODFILE CHECKSUM: 0d4f044756f303cae5a0e3c7db34d13c973ed69d
+PODFILE CHECKSUM: d97101f7315acd0029f4870752c9dcb04520d512
 
 COCOAPODS: 1.16.2

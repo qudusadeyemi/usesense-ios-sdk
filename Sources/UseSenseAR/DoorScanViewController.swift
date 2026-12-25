@@ -14,8 +14,9 @@ import ARKit
 import AVFoundation
 import CoreLocation
 import CoreMotion
+import SwiftUI
 import UIKit
-import UseSenseSDK
+@_spi(UseSenseAddress) import UseSenseSDK
 
 final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessionDelegate, CLLocationManagerDelegate {
     enum Stage { case intro, start, walking, review, sending, answer, stopped }
@@ -94,7 +95,7 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = UIColor(USColors.background)
         buildOverlay()
         let center = NotificationCenter.default
         // DR-10: foreground only; leaving the app stops the scan.
@@ -394,15 +395,15 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
         progress.isHidden = true
         guidanceLabel.text = nil
         thumbnails.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for jpeg in [s, m, d] {
-            let v = UIImageView(image: DoorScanKeyframeEncoder.thumbnail(jpeg).map { UIImage(cgImage: $0) })
-            v.contentMode = .scaleAspectFill
-            v.clipsToBounds = true
-            v.layer.cornerRadius = 8
-            v.isAccessibilityElement = true
-            v.accessibilityLabel = "Photo taken during the scan"
-            thumbnails.addArrangedSubview(v)
+        // The thumbnail tray (UPLOAD-v1): each keyframe draws its upload state.
+        for (item, jpeg) in zip(box.items, [s, m, d]) {
+            item.thumbnail = DoorScanKeyframeEncoder.thumbnail(jpeg).map { UIImage(cgImage: $0) }
         }
+        let tray = UIHostingController(rootView: UploadThumbnailStrip(group: box.group, size: 88))
+        tray.view.backgroundColor = .clear
+        addChild(tray)
+        thumbnails.addArrangedSubview(tray.view)
+        tray.didMove(toParent: self)
         thumbnails.isHidden = false
         show(title: "Your scan", body: "These three photos and the path you walked will be sent.",
              primary: ("Use this scan", { [weak self] in self?.send() }),
@@ -411,6 +412,7 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
 
     private func again() {
         thumbnails.isHidden = true
+        children.filter { $0 is UIHostingController<UploadThumbnailStrip> }.forEach { $0.willMove(toParent: nil); $0.removeFromParent() }
         sceneView?.isHidden = false
         showStart()
     }
@@ -420,8 +422,8 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
     private func send() {
         guard let outbox else { return }
         stage = .sending
-        thumbnails.isHidden = true
-        setBusy("Sending your scan...")
+        // The tray stays up: the person sees the keyframes finish sending.
+        setBusy(outbox.group.hasInFlight ? UploadCopyText.waiting : UploadCopyText.sending(UploadCopyText.noun(.scan)))
         Task { @MainActor in
             do {
                 let answer = try await outbox.send()
@@ -438,8 +440,13 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
 
     private func showNotSent(_ error: Error) {
         var retry: (String, () -> Void)?
-        if (error as? FlowError)?.code == .networkUnavailable {
-            retry = ("Try again", { [weak self] in self?.send() })
+        switch DoorScanAnswer.retry(error) {
+        case .sameScan: retry = ("Try again", { [weak self] in self?.send() })
+        case .newScan:
+            // A refused keyframe: a new scan with new photos.
+            outbox = nil
+            retry = ("Scan again", { [weak self] in self?.again() })
+        case .none: break
         }
         show(title: "Not sent", body: DoorScanAnswer.failureMessage(error),
              primary: ("Take photos instead", { [weak self] in self?.finish() }), secondary: retry)
@@ -447,6 +454,7 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
 
     private func handle(_ answer: DoorScanAnswer) {
         stage = .answer
+        thumbnails.isHidden = true
         switch answer.next {
         case .done:
             answered = true
@@ -528,27 +536,35 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
     // MARK: Overlay
 
     private func buildOverlay() {
-        titleLabel.font = .preferredFont(forTextStyle: .title2)
+        // Theme tokens (FlowAppearance), not system fonts and colours.
+        titleLabel.font = USUIKitTheme.displayFont(22, textStyle: .title2)
+        titleLabel.textColor = USUIKitTheme.foreground
         titleLabel.adjustsFontForContentSizeCategory = true
         titleLabel.numberOfLines = 0
         titleLabel.accessibilityTraits = .header
         for l in [bodyLabel, guidanceLabel] {
-            l.font = .preferredFont(forTextStyle: .body)
+            l.font = USUIKitTheme.bodyFont(16)
+            l.textColor = USUIKitTheme.foreground
             l.adjustsFontForContentSizeCategory = true
             l.numberOfLines = 0
         }
-        guidanceLabel.font = .preferredFont(forTextStyle: .headline)
+        guidanceLabel.font = USUIKitTheme.bodyFont(17, semibold: true, textStyle: .headline)
+        bodyLabel.textColor = USUIKitTheme.mutedForeground
         progress.isHidden = true
-        thumbnails.axis = .horizontal
-        thumbnails.distribution = .fillEqually
+        thumbnails.axis = .vertical
         thumbnails.spacing = 8
         thumbnails.isHidden = true
-        thumbnails.heightAnchor.constraint(equalToConstant: 160).isActive = true
-        primary.titleLabel?.font = .preferredFont(forTextStyle: .headline)
-        primary.backgroundColor = view.tintColor
-        primary.setTitleColor(.white, for: .normal)
-        primary.setTitleColor(UIColor.white.withAlphaComponent(0.5), for: .disabled)
-        primary.layer.cornerRadius = 12
+        thumbnails.heightAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+        primary.titleLabel?.font = USUIKitTheme.bodyFont(17, semibold: true, textStyle: .headline)
+        primary.titleLabel?.adjustsFontForContentSizeCategory = true
+        primary.backgroundColor = USUIKitTheme.primary
+        primary.setTitleColor(USUIKitTheme.primaryForeground, for: .normal)
+        primary.setTitleColor(USUIKitTheme.primaryForeground.withAlphaComponent(0.5), for: .disabled)
+        primary.layer.cornerRadius = USUIKitTheme.buttonRadius
+        secondary.titleLabel?.font = USUIKitTheme.bodyFont(16, semibold: true)
+        secondary.titleLabel?.adjustsFontForContentSizeCategory = true
+        secondary.setTitleColor(USUIKitTheme.primary, for: .normal)
+        secondary.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         primary.heightAnchor.constraint(greaterThanOrEqualToConstant: 50).isActive = true
         primary.addTarget(self, action: #selector(tapPrimary), for: .touchUpInside)
         secondary.addTarget(self, action: #selector(tapSecondary), for: .touchUpInside)
@@ -557,8 +573,8 @@ final class DoorScanViewController: UIViewController, ARSCNViewDelegate, ARSessi
         stack.axis = .vertical
         stack.spacing = 12
         let card = UIView()
-        card.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.92)
-        card.layer.cornerRadius = 16
+        card.backgroundColor = USUIKitTheme.card.withAlphaComponent(0.95)
+        card.layer.cornerRadius = USUIKitTheme.cardRadius + 4
         card.translatesAutoresizingMaskIntoConstraints = false
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)

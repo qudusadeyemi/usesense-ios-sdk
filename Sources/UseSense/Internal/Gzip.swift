@@ -14,12 +14,12 @@ import Compression
 ///
 /// Returns nil when compression fails or would not help; callers must fall back
 /// to sending the payload uncompressed, which the server still accepts.
-enum Gzip {
+@_spi(UseSenseAddress) public enum Gzip {
     /// RFC 1952 fixed header: magic, DEFLATE method, no flags, no mtime,
     /// no extra flags, unknown OS.
     private static let header: [UInt8] = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]
 
-    static func compress(_ data: Data) -> Data? {
+    public static func compress(_ data: Data) -> Data? {
         guard let out = frame(data) else { return nil }
         // Only worth sending if it actually got smaller.
         return out.count < data.count ? out : nil
@@ -28,7 +28,7 @@ enum Gzip {
     /// Always gzip, whatever the size: for a route that requires
     /// `Content-Encoding: gzip` (the address batches). Nil only when
     /// compression itself fails.
-    static func frame(_ data: Data) -> Data? {
+    public static func frame(_ data: Data) -> Data? {
         guard !data.isEmpty else { return nil }
 
         guard let deflated = rawDeflate(data) else { return nil }

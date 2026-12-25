@@ -62,7 +62,7 @@ public enum FlowCopyResolver {
 
     /// A help slot keyed by a contract copy key (the address module's
     /// `address.*` keys), else the built-in English.
-    static func text(help key: String, _ fallback: String) -> String {
+    @_spi(UseSenseAddress) public static func text(help key: String, _ fallback: String) -> String {
         help(key) ?? fallback
     }
 

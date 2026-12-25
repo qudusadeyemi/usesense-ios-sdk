@@ -35,9 +35,33 @@ enum GuidedScreen: Equatable {
         var secondary: String?
         /// `appearance.icons` slot that replaces the icon tile (result pages).
         var iconSlot: String?
+        /// The art above the title when no `iconSlot` image is set.
+        var art: UseSenseArt?
+    }
+
+    /// The art for each page.
+    var art: UseSenseArt {
+        switch self {
+        case .primerTwoSteps: return .whatToExpect
+        case .approved: return .verified
+        case .review: return .inReview
+        case .rejected: return .notVerified
+        case .cameraDenied, .cameraRequest: return .cameraAccess
+        case .cameraStopped: return .cameraStopped
+        case .offline: return .offline
+        case .expired: return .timedOut
+        case .error, .uploadFailed: return .tryAgain
+        case .micNeeded: return .microphone
+        }
     }
 
     func content(appName: String = GuidedScreen.appName) -> Content {
+        var content = words(appName: appName)
+        content.art = art
+        return content
+    }
+
+    private func words(appName: String) -> Content {
         let app = appName
         let App = appName.prefix(1).uppercased() + appName.dropFirst()
         typealias T = CaptureText

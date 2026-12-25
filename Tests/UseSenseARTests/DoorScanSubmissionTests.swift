@@ -1,5 +1,6 @@
 import XCTest
-@_spi(UseSenseAR) import UseSenseSDK
+import UseSenseSDK
+@_spi(UseSenseAR) import UseSenseAddress
 @testable import UseSenseAR
 
 /// A core that records the order of calls.
@@ -298,6 +299,20 @@ final class DoorScanScreenTests: XCTestCase {
         XCTAssertTrue(DoorScanViewController.stops(background, at: .start))
         XCTAssertTrue(DoorScanViewController.stops(background, at: .walking))
         XCTAssertFalse(DoorScanViewController.stops(background, at: .review))
+    }
+
+    /// Vision contract section 4: a refused keyframe offers a new scan (or
+    /// photos); an outage offers the same scan again, never a failure.
+    func testVisionRefusalsOfAKeyframe() {
+        func e(_ code: String) -> FlowError { FlowError(code: .unknown, message: "x", serverCode: code) }
+        XCTAssertEqual(DoorScanAnswer.retry(e("not_checked:frontage_blur")), .newScan)
+        XCTAssertEqual(DoorScanAnswer.retry(e("interior_image")), .newScan)
+        XCTAssertEqual(DoorScanAnswer.retry(e("vision_unavailable")), .sameScan)
+        XCTAssertEqual(DoorScanAnswer.retry(FlowError(code: .networkUnavailable, message: "x")), .sameScan)
+        XCTAssertEqual(DoorScanAnswer.retry(e("scan_not_offered")), .none)
+        XCTAssertTrue(DoorScanAnswer.failureMessage(e("interior_image")).contains("inside"))
+        XCTAssertEqual(DoorScanAnswer.failureMessage(e("vision_unavailable")), "We can't check photos right now. Please try again in a few minutes.")
+        XCTAssertFalse(DoorScanAnswer.failureMessage(e("not_checked:frontage_blur")).contains("blurred"))
     }
 }
 #endif

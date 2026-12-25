@@ -5,12 +5,14 @@
 //  The optional door scan for Human at Address (Phase 2b contract section
 //  1). Add the UseSenseAR product (Swift Package Manager) or pod, then call
 //  `UseSenseAR.register()` once at launch, next to
-//  `UseSenseAddress.configure`. Without it the core SDK takes frontage
-//  photos only. ARKit is linked by this module alone.
+//  `AddressCheck.configure`. Without it the address module
+//  (UseSenseAddress) takes frontage photos only. ARKit is linked by this
+//  module alone.
 //
 
 import Foundation
 import UseSenseSDK
+import UseSenseAddress
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -19,13 +21,15 @@ import ARKit
 #endif
 
 public enum UseSenseAR {
-    /// Registers the door scan with the core SDK. Call once at launch, on
+    /// Registers the door scan (and the address steps). Call once at launch, on
     /// the main thread:
     /// ```swift
-    /// UseSenseAddress.configure(launchOptions: launchOptions, deepLinkScheme: "acmebank")
+    /// AddressCheck.configure(launchOptions: launchOptions, deepLinkScheme: "acmebank")
     /// UseSenseAR.register()
     /// ```
     public static func register() {
+        // The door step is the address module's: register it too.
+        AddressCheck.register()
         #if canImport(UIKit)
         UseSenseDoorScan.provider = ARDoorScanProvider.shared
         #endif

@@ -10,9 +10,10 @@
 //
 
 import Foundation
-@_spi(UseSenseAR) import UseSenseSDK
+@_spi(UseSenseAddress) import UseSenseSDK
+@_spi(UseSenseAR) import UseSenseAddress
 
-final class DoorScanCoreAdapter: DoorScanCore {
+final class DoorScanCoreAdapter: DoorScanCore, DoorScanItemUploading {
     let run: FlowsClient?
     let window: DoorScanWindowAPI?
     let attestor: CheckInAttestor
@@ -45,6 +46,17 @@ final class DoorScanCoreAdapter: DoorScanCore {
     }
 
     func beginSend() async { await attestor.beginSend() }
+
+    // MARK: DoorScanItemUploading (UPLOAD-v1)
+
+    @MainActor func uploadKeyframe(_ jpeg: Data, item: UploadItem) async throws -> String {
+        if let window { return try await window.upload(jpeg, item: item) }
+        guard let run else { throw FlowError(code: .unknown, message: "No run") }
+        let r = try await run.uploadDocument(data: jpeg.base64EncodedString(), mimeType: "image/jpeg", side: "single",
+                                             documentType: "frontage", captureMethod: "scan_keyframe", item: item)
+        guard r.status != "failed" else { throw FlowError(code: .invalidInput, message: r.message ?? "The keyframe was not accepted") }
+        return r.documentId
+    }
     func endSend() async { await attestor.endSend() }
 
     /// The shared key's assertion, registered with the run's or the
@@ -104,7 +116,8 @@ struct DoorScanWindowAPI {
     let base: URL
     let token: String
     let windowId: String
-    var fetch: Fetcher = { try await URLSession.shared.data(for: $0) }
+    /// Set in tests; nil uses the network (uploads with byte progress).
+    var fetch: Fetcher?
 
     /// Registers the shared App Attest key with the window's organisation
     /// (the Phase 1 route), when the core asks.
@@ -153,12 +166,19 @@ struct DoorScanWindowAPI {
         return body
     }
 
-    /// `POST .../frontage-uploads`: `{document_id}`.
-    func upload(_ jpeg: Data) async throws -> String {
+    /// `POST .../frontage-uploads`: `{document_id}`. Through the upload
+    /// engine (UPLOAD-v1): retries, timeouts, offline pause, and the item's
+    /// id as the Idempotency-Key on every attempt.
+    func upload(_ jpeg: Data, item: UploadItem? = nil) async throws -> String {
         guard jpeg.count <= Self.maxUploadBytes else { throw FlowError(code: .invalidInput, message: "The keyframe is too large") }
         let boundary = "usesense-" + UUID().uuidString
-        let r = request("/frontage-uploads", body: Self.multipart(jpeg, boundary: boundary), contentType: "multipart/form-data; boundary=\(boundary)")
-        guard let id = (try await send(r))["document_id"] as? String, !id.isEmpty else {
+        var r = request("/frontage-uploads", body: Self.multipart(jpeg, boundary: boundary), contentType: "multipart/form-data; boundary=\(boundary)")
+        r.timeoutInterval = UploadLimits.standard.totalTimeout
+        let http: UploadHTTP = fetch.map { FetcherUploadHTTP($0) } ?? URLSessionUploadHTTP.shared
+        let (data, response, _) = try await FlowsClient.sendUpload(r, item: item, kind: .doorKeyframe, http: http)
+        let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        guard (200..<300).contains(response.statusCode) else { throw Self.error(status: response.statusCode, body: body) }
+        guard let id = body["document_id"] as? String, !id.isEmpty else {
             throw FlowError(code: .unknown, message: "Malformed upload response")
         }
         return id
@@ -173,7 +193,7 @@ struct DoorScanWindowAPI {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await fetch(request)
+            (data, response) = try await (fetch ?? { try await URLSession.shared.data(for: $0) })(request)
         } catch {
             throw FlowError(code: .networkUnavailable, message: error.localizedDescription)
         }

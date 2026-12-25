@@ -15,8 +15,8 @@ Native iOS SDK for human presence verification. Verify real humans, detect deepf
 | Key | When it is needed |
 |---|---|
 | `NSCameraUsageDescription` | Always. Face and document capture, the optional photo of the building on a location step, check-ins and door photos. |
-| `NSLocationWhenInUseUsageDescription` | To use location steps and check-ins in a Flow. See below before you leave it out. |
-| A URL type with your app's own scheme (for example `acmebank`) | To open address check prompts from a message (the address module). The same scheme you pass to `UseSenseAddress.configure(deepLinkScheme:)`. |
+| `NSLocationWhenInUseUsageDescription` | With the optional `UseSenseAddress` module: location steps and check-ins in a Flow. See below before you leave it out. |
+| A URL type with your app's own scheme (for example `acmebank`) | With `UseSenseAddress`: to open address check prompts from a message. The same scheme you pass to `AddressCheck.configure(deepLinkScheme:)`. |
 | `NSMotionUsageDescription` | With the optional `UseSenseAR` door scan: the barometer reading taken while the person walks to the door. Without it the scan still runs and sends no pressure. |
 
 See [Location steps](#location-steps) for what the location key does and what
@@ -322,9 +322,45 @@ The client result is for your UI only. Decide on your server, from the `flow_run
 | `.unsupportedAction` | The Flow uses a step this SDK version cannot show; upgrade the SDK. |
 | `.cancelled`, `.invalidInput`, `.unknown` | `.invalidInput` is shown inline by the runner; treat the rest as a failed attempt. |
 
+### Human at Address (optional `UseSenseAddress`)
+
+The address steps below (location, address, check-in, door photos, agent
+visits and the background check over a few nights) ship as a separate
+product, `UseSenseAddress`, so an app that does not verify addresses never
+adds or links them (CoreLocation, MapKit, BackgroundTasks,
+UserNotifications). Without it the SDK announces none of these steps, and the
+server sends its fallback instead: a plain form for an address, so a typed
+address still works.
+
+- Swift Package Manager: add the `UseSenseAddress` product from this package
+  as well as `UseSenseSDK`.
+- XCFramework: add `UseSenseAddress.xcframework` from the same GitHub release
+  as `UseSenseSDK.xcframework`, embedded next to it.
+- CocoaPods: like `UseSenseAR`, `UseSenseAddress` is not on CocoaPods Trunk.
+  Take its podspec from this repository at the release tag, or from a local
+  checkout:
+
+  ```ruby
+  pod 'UseSenseAddress', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.14.1'
+  # or
+  pod 'UseSenseAddress', :path => '../usesense-ios-sdk'
+  ```
+
+Register it once at launch, before the first Flow run:
+
+```swift
+import UseSenseAddress
+
+AddressCheck.register()
+```
+
+`AddressCheck.configure(...)` (the background check, below) registers it
+too. The module carries its own privacy manifest (precise and coarse
+location, fitness, photos and the physical address).
+
 ### Location steps
 
-A Flow can ask where the person is right now (a location step). The SDK then
+With `UseSenseAddress` registered, a Flow can ask where the person is right now (a location step). The SDK then
 shows a short form, takes one location burst while the person fills it in, and
 sends the best position it got with its real accuracy.
 
@@ -343,10 +379,10 @@ no `NSLocationTemporaryUsageDescriptionDictionary`, no extra dependency.
   location (capability `location_v1`) only when the key is present. Without it
   the server does not send a location step to this app, and the SDK never asks
   iOS for location.
-- **App Store review.** From this version the SDK links CoreLocation. A build
-  that references location APIs without the key may be flagged by App Store
+- **App Store review.** `UseSenseAddress` links CoreLocation. A build that
+  references location APIs without the key may be flagged by App Store
   Connect (ITMS-90683), whether or not your Flows use a location step. Adding
-  the key avoids that.
+  the key avoids that. The core `UseSenseSDK` does not link CoreLocation.
 - **When in use only.** The SDK calls `requestWhenInUseAuthorization` and
   nothing else. It never asks for Always or background location, and it does
   not ask for temporary full accuracy.
@@ -377,14 +413,15 @@ asks for it once. A second Continue goes on without it. The photo is taken
 with the rear camera (or picked from the library when there is no camera), so
 `NSCameraUsageDescription` applies.
 
-**Privacy.** The SDK's `PrivacyInfo.xcprivacy` declares precise and coarse
-location and photos, linked to the user, not used for tracking, for app
+**Privacy.** `UseSenseAddress`'s `PrivacyInfo.xcprivacy` declares precise and
+coarse location and photos, linked to the user, not used for tracking, for app
 functionality.
 
 ### Address, check-in and door photo steps
 
-Three more Flow steps for confirming an address. Each is announced to the
-server only when it can work in your app, so a Flow never sends this app a
+Three more Flow steps for confirming an address, from `UseSenseAddress`. Each
+is announced to the server only when the module is registered and the step can
+work in your app, so a Flow never sends this app a
 step it cannot show; the server sends its fallback instead.
 
 | Step | Capability | Announced when | What the person does |
@@ -403,9 +440,10 @@ the door instead of taking frontage photos. The scan ships as a separate
 product so the core SDK does not grow and never links ARKit:
 
 - Swift Package Manager (recommended): add the `UseSenseAR` product from this
-  package as well as `UseSenseSDK`.
+  package as well as `UseSenseSDK` and `UseSenseAddress`.
 - XCFramework: add `UseSenseAR.xcframework` from the same GitHub release as
-  `UseSenseSDK.xcframework`, embedded next to it.
+  `UseSenseSDK.xcframework` and `UseSenseAddress.xcframework`, embedded next
+  to them.
 - CocoaPods: `UseSenseAR` is not on CocoaPods Trunk (Trunk is read-only from
   2 December 2026). Take its podspec from this repository at the release tag,
   or from a local checkout:
@@ -416,15 +454,18 @@ product so the core SDK does not grow and never links ARKit:
   pod 'UseSenseAR', :path => '../usesense-ios-sdk'
   ```
 
-  It depends on `UseSenseSDK` of the same version; declare `UseSenseSDK` from
-  the same `:git`/`:tag` (or `:path`) if that version is not on Trunk.
+  It depends on `UseSenseSDK` and `UseSenseAddress` of the same version;
+  declare them from the same `:git`/`:tag` (or `:path`) if that version is not
+  on Trunk.
 
-Register it once at launch, next to `UseSenseAddress.configure`:
+Register it once at launch, next to `AddressCheck.configure` (it registers
+the address steps too):
 
 ```swift
+import UseSenseAddress
 import UseSenseAR
 
-UseSenseAddress.configure(launchOptions: launchOptions, deepLinkScheme: "acmebank")
+AddressCheck.configure(launchOptions: launchOptions, deepLinkScheme: "acmebank")
 UseSenseAR.register()
 ```
 
@@ -439,7 +480,7 @@ if the app is left. Three photos taken on the way (960 px, quality 80, no
 EXIF) and the path are sent; no video leaves the phone. `UseSenseAR` carries
 its own privacy manifest and reads no required-reason API.
 
-Out of a run, the progress screen (`UseSenseAddress.open(from:)`) offers
+Out of a run, the progress screen (`AddressCheck.open(from:)`) offers
 "Show us your door" when the door capture is the next action: the scan when
 `UseSenseAR` is registered and the server offers it, and frontage photos
 (one to three from the in-app camera) otherwise, or when the scan is
@@ -447,25 +488,25 @@ declined or fails. Photos need no extra module.
 
 ### Address module (first cut)
 
-`UseSenseAddress` keeps the address check's token in the Keychain, shows the
+`AddressCheck` (in `UseSenseAddress`) keeps the address check's token in the Keychain, shows the
 progress screen, schedules reminders on the device, and opens prompts. It does
 not collect location in the background in this release.
 
 ```swift
 // application(_:didFinishLaunchingWithOptions:)
-UseSenseAddress.configure(deepLinkScheme: "acmebank")   // your app's own scheme
+AddressCheck.configure(deepLinkScheme: "acmebank")   // your app's own scheme
 
 // When a URL opens your app:
-if UseSenseAddress.handle(url: url) { UseSenseAddress.open(from: rootViewController) }
+if AddressCheck.handle(url: url) { AddressCheck.open(from: rootViewController) }
 
 // UNUserNotificationCenterDelegate, userNotificationCenter(_:didReceive:withCompletionHandler:):
-if UseSenseAddress.handle(notificationResponse: response) { UseSenseAddress.open(from: rootViewController) }
+if AddressCheck.handle(notificationResponse: response) { AddressCheck.open(from: rootViewController) }
 
-UseSenseAddress.status()   // window id, claim id and expiry, from the Keychain
-UseSenseAddress.stop()     // the person stops the check; reminders are cancelled
+AddressCheck.status()   // window id, claim id and expiry, from the Keychain
+AddressCheck.stop()     // the person stops the check; reminders are cancelled
 
 // When the person signs out of your app:
-UseSenseAddress.clear()    // every token, the install's link binding, the SDK's reminders
+AddressCheck.clear()    // every token, the install's link binding, the SDK's reminders
 ```
 
 - Call `clear()` on sign-out, so the next person on this phone cannot open

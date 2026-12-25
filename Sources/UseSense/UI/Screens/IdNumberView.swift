@@ -61,6 +61,8 @@ public struct IdNumberView: View {
     public var body: some View {
         USScreenScaffold(branding: branding) {
             VStack(alignment: .leading, spacing: 0) {
+                UseSenseIllustrationSlot(name: .idNumber)
+                    .padding(.bottom, 16)
                 Text(FlowCopyResolver.text(\.idNumber?.title, default: "Select an option"))
                     .font(.usDisplay(24, .bold))
                     .foregroundColor(USColors.foreground)

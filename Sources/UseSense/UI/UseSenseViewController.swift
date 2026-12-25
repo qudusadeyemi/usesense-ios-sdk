@@ -15,7 +15,7 @@ public final class UseSenseViewController: UIViewController {
     /// issued while this controller is still dismissing is dropped by UIKit,
     /// leaving the subject on a blank runner. Off by default so integrators
     /// that dismiss from the callback keep today's order.
-    var dismissesBeforeCallback = false
+    @_spi(UseSenseAddress) public var dismissesBeforeCallback = false
 
     public init(
         session: UseSenseSession,

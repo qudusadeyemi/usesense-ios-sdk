@@ -5,8 +5,8 @@ Pod::Spec.new do |s|
   s.description      = <<-DESC
     The guided door scan for Human at Address: a short ARKit walk from the
     street or gate to the door, recorded as camera poses, sensor samples,
-    three keyframes and a depth summary. Optional: without it UseSenseSDK
-    takes frontage photos. This is the only UseSense pod that links ARKit.
+    three keyframes and a depth summary. Optional: without it
+    UseSenseAddress takes frontage photos. This is the only UseSense pod that links ARKit.
     Call UseSenseAR.register() once at launch.
   DESC
 
@@ -28,6 +28,7 @@ Pod::Spec.new do |s|
   s.weak_frameworks  = 'CryptoKit'
 
   s.dependency 'UseSenseSDK', "#{s.version}"
+  s.dependency 'UseSenseAddress', "#{s.version}"
 
   # UseSenseSDK is a static framework; this pod follows it.
   s.static_framework = true

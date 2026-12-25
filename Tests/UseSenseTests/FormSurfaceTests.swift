@@ -1,5 +1,5 @@
 import XCTest
-@testable import UseSenseSDK
+@_spi(UseSenseAddress) @testable import UseSenseSDK
 
 /// What a render does with the form or location surface already on screen.
 ///
@@ -8,6 +8,22 @@ import XCTest
 /// location steps, in a row) kept the first step's surface and then dismissed
 /// it, leaving a blank runner or the first step's fields and fix.
 final class FormSurfaceTests: XCTestCase {
+
+    /// An extension that shows `capture:location` on a held surface keyed by
+    /// its descriptor fields, as the address module does.
+    private final class LocationSteps: FlowStepExtension {
+        let actionKinds: Set<String> = ["capture:location"]
+        func capabilities() -> [String] { [] }
+        func surface(kind: String, action: Data) -> FlowStepSurface? {
+            let raw = (try? JSONSerialization.jsonObject(with: action)) as? [String: Any] ?? [:]
+            return FlowStepSurface(kind: "location", fieldKeys: (raw["descriptorFields"] as? [[String: Any]] ?? []).compactMap { $0["key"] as? String })
+        }
+        @MainActor func makeRunHandler(host: FlowStepHost) -> FlowStepRunHandler { fatalError("not rendered") }
+    }
+
+    private let steps = LocationSteps()
+    override func setUp() { super.setUp(); FlowStepExtensions.register(steps) }
+    override func tearDown() { FlowStepExtensions.unregister(steps); super.tearDown() }
 
     private func field(_ key: String) -> FormField {
         FormField.decode(["key": key, "type": "text", "label": key])
@@ -18,14 +34,15 @@ final class FormSurfaceTests: XCTestCase {
     }
 
     private func location(_ step: String?, _ keys: [String] = ["street_name"]) -> FormSurface.Key? {
-        FormSurface.key(for: .captureLocation(spec: LocationCaptureSpec(descriptorFields: keys.map(field))), stepId: step)
+        let raw: [String: Any] = ["kind": "capture", "capture": "location", "descriptorFields": keys.map { ["key": $0] }]
+        return FormSurface.key(for: try? PendingAction.decode(raw), stepId: step)
     }
 
     // MARK: - Keys
 
-    func test_onlyFormAndLocationActionsHaveAKey() {
-        XCTAssertEqual(form("s1")?.kind, .form)
-        XCTAssertEqual(location("s2")?.kind, .location)
+    func test_onlyFormAndExtensionSurfaceActionsHaveAKey() {
+        XCTAssertEqual(form("s1")?.kind, "form")
+        XCTAssertEqual(location("s2")?.kind, "location")
         XCTAssertEqual(location("s2")?.fieldKeys, ["street_name"])
         XCTAssertNil(FormSurface.key(for: .captureFace(toolId: nil), stepId: "s3"))
         XCTAssertNil(FormSurface.key(for: .captureIdNumber(idTypes: []), stepId: "s3"))

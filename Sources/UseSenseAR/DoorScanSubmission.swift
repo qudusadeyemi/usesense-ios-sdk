@@ -9,7 +9,13 @@
 
 import CryptoKit
 import Foundation
-import UseSenseSDK
+@_spi(UseSenseAddress) import UseSenseSDK
+
+/// A core that moves an upload item through its states as a keyframe sends
+/// (UPLOAD-v1). Cores without it upload as before.
+protocol DoorScanItemUploading {
+    @MainActor func uploadKeyframe(_ jpeg: Data, item: UploadItem) async throws -> String
+}
 
 /// The calls a scan makes through the core and the server. Behind a
 /// protocol so the flow can be tested without a phone or a network.
@@ -112,6 +118,9 @@ public final class DoorScanOutbox {
     private var jpegs: [Data?]
     private let build: Build
     private var uploading: Task<[String], Error>?
+    /// The three keyframes as upload items (the review screen's tray).
+    let group = UploadGroup()
+    private(set) var items: [UploadItem] = []
 
     /// `keyframes`: start, mid and door, each `(t, jpeg)`.
     public init(core: DoorScanCore, capability: String, scanId: String = UUID().uuidString.lowercased(),
@@ -124,6 +133,12 @@ public final class DoorScanOutbox {
         self.jpegs = keyframes.map(\.jpeg)
         self.documentIds = Array(repeating: nil, count: keyframes.count)
         self.build = build
+        self.items = keyframes.map { kf in
+            let item = UploadItem(kind: .doorKeyframe)
+            item.totalBytes = Int64(kf.jpeg.count)
+            return item
+        }
+        items.forEach(group.append)
     }
 
     /// Uploads the keyframes not yet up, in order; their ids. Calls made
@@ -141,8 +156,24 @@ public final class DoorScanOutbox {
     private func uploadMissing() async throws -> [String] {
         for i in documentIds.indices where documentIds[i] == nil {
             guard let jpeg = jpegs[i] else { continue }
-            documentIds[i] = try await core.uploadKeyframe(jpeg)
-            jpegs[i] = nil
+            let item = items[i]
+            if !item.state.isInFlight || item.state == .done { item.reset() }
+            do {
+                let id: String
+                if let core = core as? DoorScanItemUploading {
+                    id = try await core.uploadKeyframe(jpeg, item: item)
+                } else {
+                    id = try await core.uploadKeyframe(jpeg)
+                }
+                documentIds[i] = id
+                jpegs[i] = nil
+                item.markDone(resultId: id)
+            } catch {
+                if !(error is CancellationError) {
+                    item.set(UploadItem.failureState(for: error, noun: item.noun) { DoorScanAnswer.failureMessage($0) })
+                }
+                throw error
+            }
         }
         return documentIds.compactMap { $0 }
     }
@@ -250,12 +281,30 @@ public struct DoorScanAnswer: Equatable {
 
     /// Words for a send that failed. 409 scan_not_offered and any other
     /// failure end in photos (contract section 7).
+    /// What a failed send offers besides photos: another scan for a refused
+    /// keyframe, the same scan again for a network or vision outage.
+    public enum Retry: Equatable { case none, sameScan, newScan }
+
+    public static func retry(_ error: Error) -> Retry {
+        let e = error as? FlowError
+        switch e?.serverCode {
+        case let c? where c.hasPrefix("not_checked:frontage_") || c == "interior_image": return .newScan
+        case "vision_unavailable": return .sameScan
+        default: return e?.code == .networkUnavailable ? .sameScan : .none
+        }
+    }
+
     public static func failureMessage(_ error: Error) -> String {
         let e = error as? FlowError
         switch e?.serverCode {
         case "scan_not_offered": return "Scanning isn't available for this address check. Please take photos of your door instead."
         case "window_ended": return "This address check has ended."
         case "consent_required": return "We couldn't save your consent. Please try again."
+        // The address vision check refused a keyframe (422) or could not
+        // run (503, never a failure: try again shortly).
+        case let c? where c.hasPrefix("not_checked:frontage_"): return "We couldn't check the photos taken on the way. Please scan again, or take photos of your door instead."
+        case "interior_image": return "The photos taken on the way look like they were taken inside. Scan again from the street or gate, or take photos of your door instead."
+        case "vision_unavailable": return "We can't check photos right now. Please try again in a few minutes."
         default: break
         }
         if e?.code == .networkUnavailable { return "Your scan could not be sent. Check your connection. You can take photos of your door instead." }

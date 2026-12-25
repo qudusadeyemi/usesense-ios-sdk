@@ -1,7 +1,7 @@
 import XCTest
 import SwiftUI
 import UIKit
-@testable import UseSenseSDK
+@_spi(UseSenseAddress) @testable import UseSenseSDK
 
 /// `UseSenseViewController` embedded as a child of the host's own screen (React
 /// Native, Flutter, a container view), rather than presented by itself.
