@@ -16,7 +16,7 @@ and the review notes. Until your app has passed App Review with these, mark its 
 | `NSLocationAlwaysAndWhenInUseUsageDescription` | For example: "To confirm your address over a few nights, we check now and then, in the background, whether your phone is at home. This stops when the check ends." |
 | `NSMotionUsageDescription` | Optional. For example: "Whether your phone was still or moving helps confirm your address sooner." Without it, motion is never used. |
 | `BGTaskSchedulerPermittedIdentifiers` | Both `ai.usesense.address.refresh` and `ai.usesense.address.upload` (keep any of your own). |
-| `UIBackgroundModes` | `fetch` and `processing`. Do **not** add `location`: the SDK never uses it, so there is no blue status bar. |
+| `UIBackgroundModes` | `fetch`, `processing`, `remote-notification` and `location`. With `location`, the SDK keeps a low-power location session open (3 km accuracy, no GPS) while a check collects, so iOS keeps the app running overnight instead of ending it. With Always permission there is no blue status bar. Without `location` the check still works, but iOS may end the app in the background and nights can be missed. In App Store review, explain that the app checks the person's home address over a few nights. |
 
 Optional: the **Access Wi-Fi Information** entitlement (`com.apple.developer.networking.wifi-info`). With it, the
 SDK hashes the BSSID of the Wi-Fi network the phone is connected to (never its name) on the phone; tell the SDK

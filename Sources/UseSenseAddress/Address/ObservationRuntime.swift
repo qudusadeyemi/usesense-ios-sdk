@@ -77,6 +77,12 @@ final class ObservationRuntime: NSObject {
     // Dependencies (fakes in tests).
     var manager: ObservationLocationManaging
     var scheduler: ObservationTaskScheduling?
+    /// Holds the app running while a check collects (ObservationKeepAlive).
+    var keepAlive: ObservationKeepAliving
+    private var keepAliveTicker: Task<Void, Never>?
+    /// While the app is kept running, a periodic burst this often (only
+    /// inside the daily period, as for the wake push).
+    static let keepAliveBurstSeconds: TimeInterval = 1800
     var motion: ObservationMotion?
     var wifi: ObservationWifiReading
     var device: ObservationDevice
@@ -130,9 +136,11 @@ final class ObservationRuntime: NSObject {
         stateStore: ObservationStateStore? = nil,
         tokens: AddressTokenStore = AddressModule.defaultStore,
         makeQueue: (() -> ObservationQueue?)? = nil,
-        attestor: CheckInAttestor = .shared
+        attestor: CheckInAttestor = .shared,
+        keepAlive: ObservationKeepAliving? = nil
     ) {
         self.manager = manager ?? CLLocationManager()
+        self.keepAlive = keepAlive ?? SystemObservationKeepAlive()
         #if canImport(BackgroundTasks)
         self.scheduler = scheduler ?? SystemObservationTaskScheduler()
         #else
@@ -253,6 +261,47 @@ final class ObservationRuntime: NSObject {
                                                  visit: true, significantChange: true)
         stateStore.save(state)
         scheduleRefresh()
+        updateKeepAlive()
+    }
+
+    /// Opens the keep-alive session while any window collects with Always
+    /// permission and has not reached `collect_until`; closes it otherwise.
+    /// While open, a ticker takes a periodic burst every
+    /// `keepAliveBurstSeconds`, so the night has readings without waiting
+    /// for iOS to deliver a push.
+    func updateKeepAlive() {
+        let t = now()
+        let wanted = keepAlive.isAvailable && manager.authorization == .always
+            && collecting.contains { w in
+                if let from = w.collectFrom, t < from.addingTimeInterval(-12 * 3600) { return false }
+                if let until = w.collectUntil, t >= until { return false }
+                return true
+            }
+        if wanted {
+            keepAlive.start()
+            guard keepAliveTicker == nil else { return }
+            keepAliveTicker = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: UInt64(Self.keepAliveBurstSeconds * 1_000_000_000))
+                    guard !Task.isCancelled, let self else { return }
+                    await self.keepAliveTick()
+                }
+            }
+        } else {
+            keepAliveTicker?.cancel()
+            keepAliveTicker = nil
+            keepAlive.stop()
+        }
+    }
+
+    /// One tick: a periodic burst and a heartbeat when a window takes one
+    /// now, then the session is checked against `collect_until`.
+    func keepAliveTick() async {
+        let t = now()
+        if collecting.contains(where: { $0.allows(trigger: "periodic", at: t, calendar: placeCalendar($0)) }) {
+            _ = await pushWake()
+        }
+        updateKeepAlive()
     }
 
     func scheduleRefresh() {
@@ -367,6 +416,7 @@ final class ObservationRuntime: NSObject {
             state.monitoring = ObservationMonitoring()
             stateStore.save(state)
         }
+        updateKeepAlive()
         let center = self.center
         return Task { @MainActor in
             if reason != "route_check_in" {
@@ -1006,6 +1056,7 @@ extension ObservationRuntime: CLLocationManagerDelegate {
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         Task { @MainActor in
+            self.updateKeepAlive()
             // Always withdrawn in Settings: the next heartbeat says so and
             // the server moves the route (RE-22).
             if self.manager.authorization != .always && !self.collecting.isEmpty {

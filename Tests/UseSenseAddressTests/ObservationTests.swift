@@ -2075,3 +2075,114 @@ final class RunAppAttestKeyTests: XCTestCase {
         XCTAssertFalse(called)
     }
 }
+
+// MARK: - Keep-alive (Dec 2026 prod night: iOS ended the suspended app)
+
+final class FakeObsKeepAlive: ObservationKeepAliving {
+    var isAvailable = true
+    var isRunning = false
+    var starts = 0
+    var stops = 0
+    func start() { if !isRunning { starts += 1 }; isRunning = true }
+    func stop() { if isRunning { stops += 1 }; isRunning = false }
+}
+
+@MainActor
+final class ObservationKeepAliveTests: XCTestCase {
+    override class func setUp() {
+        super.setUp()
+        AddressCheck.register()
+    }
+
+    private var now = CheckInCapture.date("2026-12-02T22:30:00Z")!
+    private var manager = FakeObsLocationManager()
+    private var keepAlive = FakeObsKeepAlive()
+    private lazy var tokens = AddressTokenStore(storage: InMemoryAddressSecretStorage(), now: { [unowned self] in self.now })
+    private lazy var queue = ObsTestSupport.tempQueue(now: { [unowned self] in self.now })
+
+    private func runtime() -> ObservationRuntime {
+        let http = FakeObsHTTP()
+        http.fallback = (500, [:])
+        let r = ObservationRuntime(manager: manager, scheduler: FakeObsScheduler(), motion: FakeObsMotion(), wifi: FakeObsWifi(), device: FakeObsDevice(),
+                                   center: FakeObsCenter(), client: http.client, stateStore: ObservationStateStore(storage: InMemoryAddressSecretStorage()),
+                                   tokens: tokens, makeQueue: { [weak self] in self?.queue },
+                                   attestor: CheckInAttestor(service: nil, store: CheckInAttestationTests.memoryStore()),
+                                   keepAlive: keepAlive)
+        r.now = { [weak self] in self?.now ?? Date() }
+        r.calendar = { _ in
+            var c = Calendar(identifier: .gregorian)
+            c.timeZone = TimeZone(identifier: "UTC")!
+            return c
+        }
+        r.burstTimer = { _ in }
+        r.pause = { _ in }
+        r.registerKey = { _, _, _ in }
+        return r
+    }
+
+    private func answer(route: String = "passive") -> ObservationSetupAnswer {
+        let raw: [String: Any] = [
+            "window_id": "w1", "observation_token": "obs_abc", "route": route,
+            "collect_from": "2026-12-01T00:00:00Z", "collect_until": "2026-12-05T12:00:00Z", "ends_at": "2026-12-05T12:00:00Z",
+            "daily_period": ["start": "21:00", "end": "06:00"], "cadence": ["period_margin_minutes": 60],
+            "geofence": ["centre": ["lat": 6.6, "lng": 3.35], "radius_m": 150], "pepper": "p", "time_zone": "UTC",
+        ]
+        return ObservationSetupAnswer.decode(raw, fallbackWindowId: nil, profile: "home")!
+    }
+
+    private func settle() async {
+        for _ in 0..<30 { await Task.yield(); try? await Task.sleep(nanoseconds: 2_000_000) }
+    }
+
+    func test_passiveWindow_opensSession_stopClosesIt() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        XCTAssertTrue(keepAlive.isRunning)
+        r.stopCollection(windowId: "w1", reason: "user_stopped", upload: false)
+        XCTAssertFalse(keepAlive.isRunning)
+        await settle()
+    }
+
+    func test_noLocationMode_orNoAlways_noSession() async {
+        keepAlive.isAvailable = false
+        var r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        XCTAssertEqual(keepAlive.starts, 0)
+        keepAlive = FakeObsKeepAlive()
+        manager.authorization = .whenInUse
+        r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        XCTAssertEqual(keepAlive.starts, 0)
+        await settle()
+    }
+
+    func test_checkInRoute_noSession() async {
+        let r = runtime()
+        r.adopt(answer(route: "check_in"), apiBaseURL: URL(string: "https://api.test")!)
+        XCTAssertFalse(keepAlive.isRunning)
+        await settle()
+    }
+
+    func test_pastCollectUntil_tickClosesSession() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        now = CheckInCapture.date("2026-12-05T12:00:01Z")!
+        await r.keepAliveTick()
+        XCTAssertFalse(keepAlive.isRunning)
+    }
+
+    func test_tick_takesBurstOnlyInsideTheNight() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        now = CheckInCapture.date("2026-12-03T14:00:00Z")!
+        let before = manager.locationRequests
+        await r.keepAliveTick()
+        XCTAssertEqual(manager.locationRequests, before, "no burst at 14:00")
+        now = CheckInCapture.date("2026-12-04T01:30:00Z")!
+        await r.keepAliveTick()
+        XCTAssertGreaterThan(manager.locationRequests, before, "a burst at 01:30")
+        XCTAssertTrue(keepAlive.isRunning)
+    }
+}
