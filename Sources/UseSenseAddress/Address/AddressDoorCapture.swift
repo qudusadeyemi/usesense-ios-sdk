@@ -35,6 +35,13 @@ enum AddressDoorWords {
         }
     }
 
+    /// An upload's refusal words out of a run, nil for a transfer failure
+    /// (the tray says "Couldn't send this photo" with Try again).
+    static func uploadWords(_ error: Error) -> String? {
+        guard let e = error as? FlowError, e.code != .networkUnavailable, e.code != .providerUnavailable else { return nil }
+        return refusal(e)
+    }
+
     /// Refusals of the door answer or an upload out of a run.
     static func refusal(_ e: FlowError) -> String {
         if let words = DoorPhotoCapture.visionRefusal(e) { return words }
@@ -155,59 +162,89 @@ final class AddressDoorPhotos {
     }
 
     /// As in a run: 960 px, quality 80, no EXIF, its own burst from the
-    /// shutter (up to 10 s), uploaded with `captureMethod: camera`.
+    /// shutter (up to 10 s), uploaded with `captureMethod: camera`. The photo
+    /// goes in the thumbnail tray at once and uploads in the background
+    /// (UPLOAD-v1), so the next one can be taken while it sends.
     private func take(_ image: UIImage, shutterAt: Date, seen: [LocationReading]) {
-        let thumbnail = DoorPhotoCapture.thumbnail(image)
-        guard let jpeg = DoorPhotoCapture.encode(image) else {
-            return model.setStatus("That photo could not be used. Please take it again.", good: false)
+        let item = UploadItem(kind: .doorPhoto)
+        item.thumbnail = DoorPhotoCapture.thumbnail(image)
+        model.group.append(item)
+        item.onRetake = { [weak self, weak item] in
+            guard let self else { return }
+            if let item { self.model.removeItem(item) }
+            self.openCamera()
         }
-        model.uploading = true
-        model.setStatus("Adding your photo...", good: false)
+        guard let jpeg = DoorPhotoCapture.encode(image) else {
+            item.set(.needsRetake(reason: "unreadable", message: "That photo could not be used. Please take it again."))
+            return
+        }
+        item.totalBytes = Int64(jpeg.count)
         let burstId = CheckInCapture.newBurstId()
         let remainingMs = DoorPhotoCapture.remainingBurstMs(shutterAt: shutterAt, now: Date())
         let burst: LocationBurstCollector? = remainingMs > 0 ? LocationBurstCollector() : nil
         burst?.start(timeoutMs: remainingMs, accuracyTargetM: nil)
-        let (client, token, model, consent) = (client, token, model, consent)
-        Task { @MainActor in
-            var uploaded: (id: String, seen: String?)?
-            var failure = "That photo did not upload. Please take it again."
-            // The grant is answered before the first upload (Phase 1).
-            if await consent.ensure(AddressConsent.doorCapture) {
-                do {
-                    uploaded = try await client.frontageUpload(token: token, jpeg: jpeg, captureMethod: "camera")
-                } catch let e as FlowError {
-                    if e.serverCode == "consent_required" { consent.forget(AddressConsent.doorCapture) }
-                    failure = AddressDoorWords.refusal(e)
-                } catch {}
-            } else {
-                failure = AddressRunHandler.consentNotSaved
-            }
+        let readingsTask = Task { @MainActor () -> (readings: [LocationReading], endedAt: Date) in
             var endedAt = shutterAt.addingTimeInterval(DoorPhotoCapture.burstWindowS)
             if let burst {
                 _ = await burst.settle(timeoutNs: UInt64(remainingMs) * 1_000_000)
                 burst.cancel()
                 endedAt = min(endedAt, burst.endedAt ?? endedAt)
             }
-            let readings = DoorPhotoCapture.readings(seen + (burst?.log ?? []), shutterAt: shutterAt)
-            model.uploading = false
-            guard let uploaded else { return model.setStatus(failure, good: false) }
-            model.add(DoorPhotoModel.Taken(
-                thumbnail: thumbnail,
-                photo: DoorPhotoCapture.Photo(documentId: uploaded.id, capturedAt: shutterAt, burstId: burstId, readings: readings, burstEndedAt: endedAt),
-                seen: uploaded.seen
-            ))
+            return (DoorPhotoCapture.readings(seen + (burst?.log ?? []), shutterAt: shutterAt), endedAt)
         }
+        let (client, token, model, consent) = (client, token, model, consent)
+        let send: () -> Void = { [weak item] in
+            guard let item else { return }
+            item.task = Task { @MainActor in
+                var uploaded: (id: String, seen: String?)?
+                var failure: UploadState = .failed(message: UploadCopyText.failed(item.noun), retryable: true)
+                // The grant is answered before the first upload (Phase 1).
+                if await consent.ensure(AddressConsent.doorCapture) {
+                    do {
+                        uploaded = try await client.frontageUpload(token: token, jpeg: jpeg, captureMethod: "camera", item: item)
+                    } catch is CancellationError {
+                        return
+                    } catch let e as FlowError {
+                        if e.serverCode == "consent_required" { consent.forget(AddressConsent.doorCapture) }
+                        failure = UploadItem.failureState(for: e, noun: item.noun) { DoorPhotoCapture.visionRefusal($0) ?? AddressDoorWords.uploadWords($0) }
+                    } catch {
+                        failure = UploadItem.failureState(for: error, noun: item.noun)
+                    }
+                } else {
+                    failure = .failed(message: AddressRunHandler.consentNotSaved, retryable: true)
+                }
+                let burst = await readingsTask.value
+                guard model.group.items.contains(where: { $0 === item }) else { return }
+                guard let uploaded else { return item.set(failure) }
+                item.markDone(resultId: uploaded.id)
+                model.add(DoorPhotoModel.Taken(
+                    thumbnail: item.thumbnail ?? UIImage(),
+                    photo: DoorPhotoCapture.Photo(documentId: uploaded.id, capturedAt: shutterAt, burstId: burstId, readings: burst.readings, burstEndedAt: burst.endedAt),
+                    seen: uploaded.seen,
+                    itemId: item.id
+                ))
+            }
+        }
+        item.onRetry = { [weak item] in item?.reset(); send() }
+        send()
     }
 
     /// The Phase 1 photo answer to `door-captures`; the answer's words go
     /// back to the progress screen.
     private func submit() {
         guard model.canContinue else { return }
-        model.isBusy = true
         model.error = nil
-        let inputs = DoorPhotoCapture.buildInputs(model.photos, cameraError: model.photos.isEmpty ? model.cameraError : nil)
         let (client, token, model, consent) = (client, token, model, consent)
         Task { @MainActor in
+            // Only Continue waits for photos still sending, and says so.
+            if model.group.hasInFlight {
+                model.waitingForUploads = true
+                await model.group.waitUntilSettled()
+                model.waitingForUploads = false
+                guard model.canContinue else { return }
+            }
+            model.isBusy = true
+            let inputs = DoorPhotoCapture.buildInputs(model.photos, cameraError: model.photos.isEmpty ? model.cameraError : nil)
             if !model.photos.isEmpty, !(await consent.ensure(AddressConsent.doorCapture)) {
                 model.error = AddressRunHandler.consentNotSaved
                 model.isBusy = false

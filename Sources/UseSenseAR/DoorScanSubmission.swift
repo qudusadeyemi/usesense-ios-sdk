@@ -9,7 +9,13 @@
 
 import CryptoKit
 import Foundation
-import UseSenseSDK
+@_spi(UseSenseAddress) import UseSenseSDK
+
+/// A core that moves an upload item through its states as a keyframe sends
+/// (UPLOAD-v1). Cores without it upload as before.
+protocol DoorScanItemUploading {
+    @MainActor func uploadKeyframe(_ jpeg: Data, item: UploadItem) async throws -> String
+}
 
 /// The calls a scan makes through the core and the server. Behind a
 /// protocol so the flow can be tested without a phone or a network.
@@ -112,6 +118,9 @@ public final class DoorScanOutbox {
     private var jpegs: [Data?]
     private let build: Build
     private var uploading: Task<[String], Error>?
+    /// The three keyframes as upload items (the review screen's tray).
+    let group = UploadGroup()
+    private(set) var items: [UploadItem] = []
 
     /// `keyframes`: start, mid and door, each `(t, jpeg)`.
     public init(core: DoorScanCore, capability: String, scanId: String = UUID().uuidString.lowercased(),
@@ -124,6 +133,12 @@ public final class DoorScanOutbox {
         self.jpegs = keyframes.map(\.jpeg)
         self.documentIds = Array(repeating: nil, count: keyframes.count)
         self.build = build
+        self.items = keyframes.map { kf in
+            let item = UploadItem(kind: .doorKeyframe)
+            item.totalBytes = Int64(kf.jpeg.count)
+            return item
+        }
+        items.forEach(group.append)
     }
 
     /// Uploads the keyframes not yet up, in order; their ids. Calls made
@@ -141,8 +156,24 @@ public final class DoorScanOutbox {
     private func uploadMissing() async throws -> [String] {
         for i in documentIds.indices where documentIds[i] == nil {
             guard let jpeg = jpegs[i] else { continue }
-            documentIds[i] = try await core.uploadKeyframe(jpeg)
-            jpegs[i] = nil
+            let item = items[i]
+            if !item.state.isInFlight || item.state == .done { item.reset() }
+            do {
+                let id: String
+                if let core = core as? DoorScanItemUploading {
+                    id = try await core.uploadKeyframe(jpeg, item: item)
+                } else {
+                    id = try await core.uploadKeyframe(jpeg)
+                }
+                documentIds[i] = id
+                jpegs[i] = nil
+                item.markDone(resultId: id)
+            } catch {
+                if !(error is CancellationError) {
+                    item.set(UploadItem.failureState(for: error, noun: item.noun) { DoorScanAnswer.failureMessage($0) })
+                }
+                throw error
+            }
         }
         return documentIds.compactMap { $0 }
     }

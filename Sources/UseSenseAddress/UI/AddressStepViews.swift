@@ -1,4 +1,5 @@
 #if canImport(UIKit) && canImport(SwiftUI)
+import Combine
 import SwiftUI
 @_spi(UseSenseAddress) import UseSenseSDK
 import UIKit
@@ -83,6 +84,8 @@ final class DoorPhotoModel: ObservableObject {
         let photo: DoorPhotoCapture.Photo
         /// What the vision check saw (DR-16).
         var seen: String? = nil
+        /// The tray item it came from (UPLOAD-v1), when uploaded here.
+        var itemId: String? = nil
     }
 
     let spec: DoorPhotoCaptureSpec
@@ -101,14 +104,40 @@ final class DoorPhotoModel: ObservableObject {
 
     var announce: @MainActor (String) -> Void = { AccessibilityAnnouncer.announce($0) }
 
+    /// The photos on their way and sent (UPLOAD-v1 thumbnail tray). The
+    /// person keeps shooting while earlier photos send.
+    let group = UploadGroup()
+    /// Continue was tapped with photos still sending: it says so and goes on
+    /// once they settle.
+    @Published var waitingForUploads = false
+    private var groupChanges: AnyCancellable?
+
     init(spec: DoorPhotoCaptureSpec) {
         self.spec = spec
+        groupChanges = group.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
-    var canTakeMore: Bool { taken.count < spec.maxPhotos && !uploading && !isBusy }
+    /// Photos sent plus photos still sending (a retake or failed one does
+    /// not hold a place).
+    private var placesUsed: Int { taken.count + group.inFlight.count }
+
+    var canTakeMore: Bool { placesUsed < spec.maxPhotos && !uploading && !isBusy && !waitingForUploads }
     var canContinue: Bool {
-        guard !uploading && !isBusy else { return false }
-        return taken.count >= spec.minPhotos || (taken.isEmpty && cameraError != nil)
+        guard !uploading && !isBusy && !waitingForUploads else { return false }
+        return placesUsed >= spec.minPhotos || (taken.isEmpty && group.items.isEmpty && cameraError != nil)
+    }
+
+    /// What the vision check saw, by tray item.
+    var captions: [String: String] {
+        var out: [String: String] = [:]
+        for t in taken { if let id = t.itemId, let seen = t.seen { out[id] = seen } }
+        return out
+    }
+
+    /// Takes a tray item away (Remove, or before its retake).
+    func removeItem(_ item: UploadItem) {
+        group.remove(item)
+        taken.removeAll { $0.itemId == item.id }
     }
 
     /// The intro offers this when no photo can be taken.
@@ -116,11 +145,15 @@ final class DoorPhotoModel: ObservableObject {
 
     func add(_ taken: Taken) {
         self.taken.append(taken)
-        setStatus("Photo \(self.taken.count) added.", good: true)
+        // A tray item says "Photo n added" itself.
+        if taken.itemId == nil { setStatus("Photo \(self.taken.count) added.", good: true) }
     }
 
     /// The server set the photos aside (door outcome `retake`).
-    func clear() { taken = [] }
+    func clear() {
+        taken = []
+        group.removeAll()
+    }
 
     func remove(_ id: UUID) {
         taken.removeAll { $0.id == id }
@@ -184,7 +217,8 @@ struct DoorPhotoScreen: View {
                     if let error = model.error {
                         Text(error).font(.usBody(13.5)).foregroundColor(USColors.criticalText)
                     }
-                    ForEach(Array(model.taken.enumerated()), id: \.element.id) { index, item in
+                    UploadThumbnailTray(group: model.group, captions: model.captions, onRemove: model.isBusy ? nil : { model.removeItem($0) })
+                    ForEach(Array(model.taken.filter { $0.itemId == nil }.enumerated()), id: \.element.id) { index, item in
                         HStack(spacing: 12) {
                             Image(uiImage: item.thumbnail)
                                 .resizable()
@@ -220,7 +254,8 @@ struct DoorPhotoScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         } footer: {
-            USButton(FlowCopyResolver.text(\.buttons?.continue, default: "Continue"), variant: .primary, size: .large, isLoading: model.isBusy || model.uploading) {
+            USButton(model.waitingForUploads ? UploadCopyText.waiting : FlowCopyResolver.text(\.buttons?.continue, default: "Continue"),
+                     variant: .primary, size: .large, isLoading: model.isBusy || model.uploading || model.waitingForUploads) {
                 onContinue()
             }
             .disabled(!model.canContinue)

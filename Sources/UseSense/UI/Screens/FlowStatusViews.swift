@@ -41,7 +41,8 @@ public struct FlowLoadingView: View {
             }
             .frame(width: 64, height: 64)
         } else {
-            USBrandSpinner()
+            // appearance.loader.style: spinner, dots or bar.
+            USLoaderIndicator()
         }
     }
 }

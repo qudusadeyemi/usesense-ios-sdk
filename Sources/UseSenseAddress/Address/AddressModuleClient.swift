@@ -284,10 +284,14 @@ final class AddressModuleClient: @unchecked Sendable {
 
     let baseURL: URL
     private let fetcher: Fetcher
+    /// The upload transport (UPLOAD-v1): real byte progress by default, the
+    /// fetcher as it is in tests.
+    private let uploadHTTP: UploadHTTP
 
-    init(baseURL: URL, fetcher: @escaping Fetcher = { try await FlowsClient.defaultSession.data(for: $0) }) {
+    init(baseURL: URL, fetcher: Fetcher? = nil) {
         self.baseURL = baseURL
-        self.fetcher = fetcher
+        self.fetcher = fetcher ?? { try await FlowsClient.defaultSession.data(for: $0) }
+        self.uploadHTTP = fetcher.map { FetcherUploadHTTP($0) } ?? URLSessionUploadHTTP.shared
     }
 
     private func request(_ method: String, _ path: String, token: String?, body: [String: Any]? = nil, idempotencyKey: String? = nil) throws -> URLRequest {
@@ -315,6 +319,11 @@ final class AddressModuleClient: @unchecked Sendable {
             throw FlowError(code: .networkUnavailable, message: error.localizedDescription)
         }
         guard let http = response as? HTTPURLResponse else { throw FlowError(code: .unknown, message: "Non-HTTP response") }
+        return try Self.interpret(data: data, http: http)
+    }
+
+    /// A JSON answer (nil when empty), or the server's error as a FlowError.
+    static func interpret(data: Data, http: HTTPURLResponse) throws -> Any? {
         if (200..<300).contains(http.statusCode) {
             return data.isEmpty ? nil : try? JSONSerialization.jsonObject(with: data)
         }
@@ -511,8 +520,9 @@ final class AddressModuleClient: @unchecked Sendable {
 
     /// A frontage photo: multipart, the image in part `file` and the field
     /// `captureMethod` (`camera`). Answers `{document_id}`.
-    func frontageUpload(token: AddressToken, jpeg: Data, captureMethod: String) async throws -> (id: String, seen: String?) {
-        let answer = try await multipart(Self.windowPath(token.windowId ?? "", "/frontage-uploads"), token: token, jpeg: jpeg, fields: [("captureMethod", captureMethod)], name: "frontage") as? [String: Any]
+    func frontageUpload(token: AddressToken, jpeg: Data, captureMethod: String, item: UploadItem? = nil) async throws -> (id: String, seen: String?) {
+        let answer = try await multipart(Self.windowPath(token.windowId ?? "", "/frontage-uploads"), token: token, jpeg: jpeg, fields: [("captureMethod", captureMethod)],
+                                         name: "frontage", item: item, kind: .doorPhoto) as? [String: Any]
         guard let id = answer?["document_id"] as? String else {
             throw FlowError(code: .unknown, message: "Malformed upload response")
         }
@@ -521,26 +531,35 @@ final class AddressModuleClient: @unchecked Sendable {
 
     /// A JPEG in part `file` after `fields`, as multipart (the request's
     /// body sets Content-Length).
-    private func multipart(_ path: String, token: AddressToken, jpeg: Data, fields: [(String, String)], name: String = "document") async throws -> Any? {
+    private func multipart(_ path: String, token: AddressToken, jpeg: Data, fields: [(String, String)], name: String = "document",
+                           contentType: String = "image/jpeg", fileExtension: String = "jpg",
+                           item: UploadItem? = nil, kind: UploadKind) async throws -> Any? {
         let b = "usesense-" + UUID().uuidString
         var body = Data()
         for (name, value) in fields { body.append(Data("--\(b)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8)) }
-        body.append(Data("--\(b)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(name).jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8))
+        body.append(Data("--\(b)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(name).\(fileExtension)\"\r\nContent-Type: \(contentType)\r\n\r\n".utf8))
         body.append(jpeg)
         body.append(Data("\r\n--\(b)--\r\n".utf8))
         var r = try request("POST", path, token: token.token)
         r.setValue("multipart/form-data; boundary=\(b)", forHTTPHeaderField: "Content-Type")
         r.httpBody = body
-        return try await send(r)
+        r.timeoutInterval = UploadLimits.standard.totalTimeout
+        // The upload engine (UPLOAD-v1): queue, retries, timeouts, offline
+        // pause, byte progress, and the item's id as the Idempotency-Key
+        // (these routes honour it, so a retry is the same upload).
+        let (data, response, _) = try await FlowsClient.sendUpload(r, item: item, kind: kind, http: uploadHTTP)
+        return try Self.interpret(data: data, http: response)
     }
 
     /// Proof of address outside a run (`POST /v1/address/claims/{id}/documents`):
     /// the photo, how it was taken, and the `address.document` consent parts
     /// for the words shown before it. `{document_id, status, ...}` back.
-    func claimDocument(_ token: AddressToken, jpeg: Data, captureMethod: String) async throws -> [String: Any] {
+    func claimDocument(_ token: AddressToken, jpeg: Data, captureMethod: String, isPDF: Bool = false, item: UploadItem? = nil) async throws -> [String: Any] {
         let fields = [("captureMethod", captureMethod), ("consent_purpose", "address.document"), ("consent_text_version", AddressConsent.document.textVersion),
                       ("consent_locale", AddressConsent.locale), ("consent_screen_id", AddressConsent.document.screenId)]
-        return (try await multipart(Self.claimPath(token, "/documents"), token: token, jpeg: jpeg, fields: fields) as? [String: Any]) ?? [:]
+        return (try await multipart(Self.claimPath(token, "/documents"), token: token, jpeg: jpeg, fields: fields,
+                                    contentType: isPDF ? "application/pdf" : "image/jpeg", fileExtension: isPDF ? "pdf" : "jpg",
+                                    item: item, kind: .proofOfAddress) as? [String: Any]) ?? [:]
     }
 
     /// The claim's reference reads for the capture screen (recapture):
