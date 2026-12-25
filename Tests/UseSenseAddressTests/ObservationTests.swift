@@ -58,9 +58,11 @@ final class FakeObsMotion: ObservationMotion {
     var isAvailable = true
     var authorization: PermissionState = .granted
     var samplesToReturn: [ActivitySample] = []
-    var queries = 0
+    private let lock = NSLock()
+    private var _queries = 0
+    var queries: Int { lock.withLock { _queries } }
     func requestAccess() async {}
-    func samples(from: Date, to: Date) async -> [ActivitySample] { queries += 1; return samplesToReturn }
+    func samples(from: Date, to: Date) async -> [ActivitySample] { lock.withLock { _queries += 1 }; return samplesToReturn }
 }
 
 final class FakeObsWifi: ObservationWifiReading {
@@ -81,37 +83,84 @@ final class FakeObsDevice: ObservationDevice {
     func endBackgroundWork(_ id: UIBackgroundTaskIdentifier) { ended += 1 }
 }
 
+/// Its async methods run on the global executor while `removePending`
+/// runs on the main actor: `requests` is behind a lock (unguarded, the
+/// dictionary raced and crashed the runtime tests now and then).
 final class FakeObsCenter: AddressNotificationCenter {
+    private let lock = NSLock()
+    private var _requests: [String: UNNotificationRequest] = [:]
     var status: UNAuthorizationStatus = .authorized
-    var requests: [String: UNNotificationRequest] = [:]
+    var requests: [String: UNNotificationRequest] {
+        get { lock.withLock { _requests } }
+        set { lock.withLock { _requests = newValue } }
+    }
     func authorization() async -> UNAuthorizationStatus { status }
     func requestAuthorization() async -> Bool { true }
-    func pendingIdentifiers() async -> [String] { Array(requests.keys) }
-    func add(_ request: UNNotificationRequest) async throws { requests[request.identifier] = request }
-    func removePending(_ identifiers: [String]) { identifiers.forEach { requests[$0] = nil } }
+    func pendingIdentifiers() async -> [String] { lock.withLock { Array(_requests.keys) } }
+    func add(_ request: UNNotificationRequest) async throws { lock.withLock { _requests[request.identifier] = request } }
+    func removePending(_ identifiers: [String]) { lock.withLock { identifiers.forEach { _requests[$0] = nil } } }
 }
 
 final class FakeAttestService: AppAttestService {
+    private let lock = NSLock()
+    private var _assertionHashes: [Data] = []
+    private var _attestHashes: [Data] = []
     var isSupported = true
-    var assertionHashes: [Data] = []
-    var attestHashes: [Data] = []
+    var assertionHashes: [Data] {
+        get { lock.withLock { _assertionHashes } }
+        set { lock.withLock { _assertionHashes = newValue } }
+    }
+    var attestHashes: [Data] {
+        get { lock.withLock { _attestHashes } }
+        set { lock.withLock { _attestHashes = newValue } }
+    }
     func generateKey() async throws -> String { "a2V5LWlkLTAwMDE=" }
-    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data { attestHashes.append(clientDataHash); return Data("attestation".utf8) }
+    func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data {
+        lock.withLock { _attestHashes.append(clientDataHash) }
+        return Data("attestation".utf8)
+    }
     func generateAssertion(_ keyId: String, clientDataHash: Data) async throws -> Data {
-        assertionHashes.append(clientDataHash)
+        lock.withLock { _assertionHashes.append(clientDataHash) }
         return Data("assertion".utf8)
     }
 }
 
 /// URLSession in a box: records every request, answers from a script.
+/// The runtime's sends run on the global executor, several at once (the
+/// fetcher is not isolated), while the test reads and clears what was
+/// sent on the main actor. Every access goes through `lock`: unguarded,
+/// the arrays raced and corrupted memory, which crashed
+/// test_adopt_replacesTheOlderCheck_andTellsTheServer now and then
+/// ("freed pointer was not the last allocation").
 final class FakeObsHTTP: @unchecked Sendable {
-    var requests: [URLRequest] = []
-    var answers: [(Int, [String: Any])] = []
-    var fallback: (Int, [String: Any]) = (200, ["ack": NSNull(), "command": "continue", "health": "working", "route": "passive"])
+    private let lock = NSLock()
+    private var _requests: [URLRequest] = []
+    private var _answers: [(Int, [String: Any])] = []
+    private var _fallback: (Int, [String: Any]) = (200, ["ack": NSNull(), "command": "continue", "health": "working", "route": "passive"])
+
+    var requests: [URLRequest] {
+        get { lock.withLock { _requests } }
+        set { lock.withLock { _requests = newValue } }
+    }
+    var answers: [(Int, [String: Any])] {
+        get { lock.withLock { _answers } }
+        set { lock.withLock { _answers = newValue } }
+    }
+    var fallback: (Int, [String: Any]) {
+        get { lock.withLock { _fallback } }
+        set { lock.withLock { _fallback = newValue } }
+    }
+
+    /// Records the request and takes the next answer in one step.
+    private func take(_ request: URLRequest) -> (Int, [String: Any]) {
+        lock.withLock {
+            _requests.append(request)
+            return _answers.isEmpty ? _fallback : _answers.removeFirst()
+        }
+    }
 
     lazy var client = ObservationClient { request in
-        self.requests.append(request)
-        let (status, body) = self.answers.isEmpty ? self.fallback : self.answers.removeFirst()
+        let (status, body) = self.take(request)
         var answer = body
         if status == 200, request.url?.path.hasSuffix("/batches") == true, answer["ack"] == nil || answer["ack"] is NSNull,
            let batchId = request.value(forHTTPHeaderField: "Idempotency-Key") {
