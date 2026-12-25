@@ -7,9 +7,11 @@
 //  BGTaskScheduler, CMMotionActivityManager, the connected Wi-Fi network,
 //  and the device's power and notification state.
 //
-//  SDK-18: only monitoring APIs that relaunch the app (region, visit,
-//  significant change) and background tasks. The `location` background
-//  mode is never used, so there is no blue bar.
+//  SDK-18: monitoring APIs that relaunch the app (region, visit,
+//  significant change) and background tasks. When the host lists the
+//  `location` background mode, a low-power session also keeps the app
+//  running while a check collects (ObservationKeepAlive); with Always
+//  permission there is no blue bar.
 //
 
 #if canImport(CoreLocation) && canImport(UIKit)
