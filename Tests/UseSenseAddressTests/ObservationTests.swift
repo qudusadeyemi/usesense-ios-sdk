@@ -2266,4 +2266,29 @@ final class ObservationKeepAliveTests: XCTestCase {
         XCTAssertGreaterThan(manager.locationRequests, before, "a burst at 01:30")
         XCTAssertTrue(keepAlive.isRunning)
     }
+
+    /// Dec 2026 prod night: a burst every 30 minutes drained the battery.
+    /// A tick takes a burst only when the last reading is 2 hours old.
+    func test_tick_takesBurstOnlyWhenLastReadingIsTwoHoursOld() async {
+        let r = runtime()
+        // Each burst gets one fix before its timer ends it.
+        r.burstTimer = { [weak r, unowned self] _ in await r?.locationsDelivered([ObsTestSupport.fix(at: self.now)]) }
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        let night = CheckInCapture.date("2026-12-04T00:00:00Z")!
+        now = night
+        await r.keepAliveTick()
+        let afterFirst = manager.locationRequests
+        XCTAssertGreaterThan(afterFirst, 0, "first tick of the night takes a burst")
+        // 30 and 90 minutes later: the last reading is too recent.
+        for minutes in [30.0, 90.0] {
+            now = night.addingTimeInterval(minutes * 60)
+            await r.keepAliveTick()
+            XCTAssertEqual(manager.locationRequests, afterFirst, "no burst \(Int(minutes)) minutes after a reading")
+        }
+        // 2 hours after the reading: a burst again.
+        now = night.addingTimeInterval(ObservationRuntime.keepAliveBurstSeconds)
+        await r.keepAliveTick()
+        XCTAssertGreaterThan(manager.locationRequests, afterFirst, "a burst 2 hours later")
+    }
 }

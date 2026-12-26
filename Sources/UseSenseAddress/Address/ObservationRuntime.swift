@@ -80,9 +80,17 @@ final class ObservationRuntime: NSObject {
     /// Holds the app running while a check collects (ObservationKeepAlive).
     var keepAlive: ObservationKeepAliving
     private var keepAliveTicker: Task<Void, Never>?
-    /// While the app is kept running, a periodic burst this often (only
-    /// inside the daily period, as for the wake push).
-    static let keepAliveBurstSeconds: TimeInterval = 1800
+    /// While the app is kept running, it checks this often (a timer, no GPS)
+    /// whether a periodic burst is due.
+    static let keepAliveTickSeconds: TimeInterval = 1800
+    /// A periodic burst is due, inside the daily period, when the window's
+    /// last reading is at least this old. Any reading counts (a wake push, a
+    /// significant change, a visit), so none is taken twice. The server
+    /// credits the quiet time between two home readings in full (presence.ts
+    /// HS-4) and sends 3 wake pushes a night (passive/wake.ts); a burst every
+    /// 30 minutes took 35 readings in one Dec 2026 night and drained the
+    /// battery from 60% to 20%.
+    static let keepAliveBurstSeconds: TimeInterval = 7200
     /// A fix that arrives with no burst running starts a significant-change
     /// burst only this long after the last burst ended, or after a move of
     /// `strayWakeMoveMeters`. Dec 2026 prod night: the late replies to a
@@ -292,7 +300,7 @@ final class ObservationRuntime: NSObject {
             guard keepAliveTicker == nil else { return }
             keepAliveTicker = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: UInt64(Self.keepAliveBurstSeconds * 1_000_000_000))
+                    try? await Task.sleep(nanoseconds: UInt64(Self.keepAliveTickSeconds * 1_000_000_000))
                     guard !Task.isCancelled, let self else { return }
                     await self.keepAliveTick()
                 }
@@ -305,12 +313,16 @@ final class ObservationRuntime: NSObject {
     }
 
     /// One tick: a periodic burst and a heartbeat when a window takes one
-    /// now, then the session is checked against `collect_until`.
+    /// now and its last reading is `keepAliveBurstSeconds` old, then the
+    /// session is checked against `collect_until`.
     func keepAliveTick() async {
         let t = now()
-        if collecting.contains(where: { $0.allows(trigger: "periodic", at: t, calendar: placeCalendar($0)) }) {
-            _ = await pushWake()
+        let due = collecting.contains { w in
+            guard w.allows(trigger: "periodic", at: t, calendar: placeCalendar(w)) else { return false }
+            guard let last = w.lastFixAt else { return true }
+            return t.timeIntervalSince(last) >= Self.keepAliveBurstSeconds
         }
+        if due { _ = await pushWake() }
         updateKeepAlive()
     }
 
