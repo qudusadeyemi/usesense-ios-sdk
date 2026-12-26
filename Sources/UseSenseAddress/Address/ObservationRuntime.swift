@@ -83,6 +83,13 @@ final class ObservationRuntime: NSObject {
     /// While the app is kept running, a periodic burst this often (only
     /// inside the daily period, as for the wake push).
     static let keepAliveBurstSeconds: TimeInterval = 1800
+    /// A fix that arrives with no burst running starts a significant-change
+    /// burst only this long after the last burst ended, or after a move of
+    /// `strayWakeMoveMeters`. Dec 2026 prod night: the late replies to a
+    /// burst's own location requests each started another 20 second burst,
+    /// every 10 seconds, after every periodic burst, with the phone still.
+    static let strayWakeQuietSeconds: TimeInterval = 600
+    static let strayWakeMoveMeters: Double = 500
     var motion: ObservationMotion?
     var wifi: ObservationWifiReading
     var device: ObservationDevice
@@ -122,6 +129,9 @@ final class ObservationRuntime: NSObject {
         var generation: Int
     }
     private var burst: ActiveBurst?
+    /// When the last burst ended and its last valid fix (stray-fix guard).
+    private var lastBurstEndedAt: Date?
+    private var lastBurstFix: ObservationFix?
     private var burstGeneration = 0
     private var burstWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -536,8 +546,24 @@ final class ObservationRuntime: NSObject {
                 requestFix()
             }
         } else {
+            if isTailOfLastBurst(fixes) { return }
             await wake(trigger: "significant_change", seed: fixes)
         }
+    }
+
+    /// A fix soon after a burst, from about where that burst was, is a late
+    /// reply to the burst's own requests, not a move: no burst of its own.
+    func isTailOfLastBurst(_ fixes: [ObservationFix]) -> Bool {
+        guard let ended = lastBurstEndedAt, now().timeIntervalSince(ended) < Self.strayWakeQuietSeconds else { return false }
+        guard let last = lastBurstFix, let f = fixes.last(where: { $0.accuracyM >= 0 }) else { return true }
+        return Self.metersBetween(last, f) < Self.strayWakeMoveMeters
+    }
+
+    static func metersBetween(_ a: ObservationFix, _ b: ObservationFix) -> Double {
+        let r = 6_371_000.0, rad = Double.pi / 180
+        let dLat = (b.lat - a.lat) * rad, dLng = (b.lng - a.lng) * rad
+        let h = sin(dLat / 2) * sin(dLat / 2) + cos(a.lat * rad) * cos(b.lat * rad) * sin(dLng / 2) * sin(dLng / 2)
+        return 2 * r * asin(min(1, sqrt(h)))
     }
 
     func locationFailed() async {
@@ -548,6 +574,8 @@ final class ObservationRuntime: NSObject {
     func finishBurst() async {
         guard let b = burst else { return }
         burst = nil
+        lastBurstEndedAt = now()
+        if let f = b.fixes.last(where: { $0.accuracyM >= 0 }) { lastBurstFix = f }
         await finish(trigger: b.trigger, windowId: b.windowId, fixes: b.fixes, visit: b.visit)
         device.endBackgroundWork(b.work)
         let waiters = burstWaiters
