@@ -1224,6 +1224,38 @@ final class ObservationRuntimeTests: XCTestCase {
         XCTAssertEqual(device.begun, device.ended, "background time handed back")
     }
 
+    /// Dec 2026 prod night: late replies to a burst's own location requests
+    /// started a new significant-change burst every 10 seconds. A fix soon
+    /// after a burst, from the same spot, starts none; a real move or a fix
+    /// after the quiet time does.
+    func test_strayFixAfterBurst_startsNoBurst_unlessMovedOrQuietTimePassed() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        http.fallback = (500, [:])
+        let task = Task { await r.wake(trigger: "periodic") }
+        await settle()
+        await r.locationsDelivered([ObsTestSupport.fix(at: now)])
+        await r.finishBurst()
+        await task.value
+        manager.locationRequests = 0
+        // 10 seconds later, same spot: the burst's own late reply.
+        now = now.addingTimeInterval(10)
+        await r.locationsDelivered([ObsTestSupport.fix(at: now)])
+        XCTAssertEqual(manager.locationRequests, 0, "no burst for the tail of the last one")
+        XCTAssertTrue(r.isTailOfLastBurst([ObsTestSupport.fix(at: now)]))
+        // 2 km away within the quiet time: a real move.
+        XCTAssertFalse(r.isTailOfLastBurst([ObsTestSupport.fix(6.62, 3.351511, at: now)]))
+        // Same spot after the quiet time: a burst again.
+        now = now.addingTimeInterval(ObservationRuntime.strayWakeQuietSeconds + 1)
+        XCTAssertFalse(r.isTailOfLastBurst([ObsTestSupport.fix(at: now)]))
+    }
+
+    func test_metersBetween() {
+        let a = ObsTestSupport.fix(6.601234, 3.351511, at: Date())
+        let b = ObsTestSupport.fix(6.610234, 3.351511, at: Date())
+        XCTAssertEqual(ObservationRuntime.metersBetween(a, b), 1000, accuracy: 15)
+    }
+
     /// SDK-19 in the runtime: outside the daily period a significant change
     /// takes nothing; past collect_until the window stops on the next wake.
     func test_collectionGating_inRuntime() async {
@@ -2233,5 +2265,30 @@ final class ObservationKeepAliveTests: XCTestCase {
         await r.keepAliveTick()
         XCTAssertGreaterThan(manager.locationRequests, before, "a burst at 01:30")
         XCTAssertTrue(keepAlive.isRunning)
+    }
+
+    /// Dec 2026 prod night: a burst every 30 minutes drained the battery.
+    /// A tick takes a burst only when the last reading is 2 hours old.
+    func test_tick_takesBurstOnlyWhenLastReadingIsTwoHoursOld() async {
+        let r = runtime()
+        // Each burst gets one fix before its timer ends it.
+        r.burstTimer = { [weak r, unowned self] _ in await r?.locationsDelivered([ObsTestSupport.fix(at: self.now)]) }
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        let night = CheckInCapture.date("2026-12-04T00:00:00Z")!
+        now = night
+        await r.keepAliveTick()
+        let afterFirst = manager.locationRequests
+        XCTAssertGreaterThan(afterFirst, 0, "first tick of the night takes a burst")
+        // 30 and 90 minutes later: the last reading is too recent.
+        for minutes in [30.0, 90.0] {
+            now = night.addingTimeInterval(minutes * 60)
+            await r.keepAliveTick()
+            XCTAssertEqual(manager.locationRequests, afterFirst, "no burst \(Int(minutes)) minutes after a reading")
+        }
+        // 2 hours after the reading: a burst again.
+        now = night.addingTimeInterval(ObservationRuntime.keepAliveBurstSeconds)
+        await r.keepAliveTick()
+        XCTAssertGreaterThan(manager.locationRequests, afterFirst, "a burst 2 hours later")
     }
 }
