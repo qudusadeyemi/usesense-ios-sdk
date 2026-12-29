@@ -222,10 +222,16 @@ final class ObservationRuntime: NSObject {
         registerTasks()
         launchHeartbeatDue = true
         stopFinishedWindows()
-        // Dec 2026 phone test: a session left open by an earlier process
-        // kept the location indicator on for days after the check ended.
+        // Dec 2026 phone test: the location indicator stayed on for days
+        // after the check ended. iOS keeps a background session and the
+        // visit, significant-change and region monitors across relaunches;
+        // a launch with nothing to collect ends whatever an earlier process
+        // left behind.
         if !keepAliveWanted { keepAlive.releaseInherited() }
-        guard !collecting.isEmpty else { return }
+        guard !collecting.isEmpty else {
+            releaseMonitors()
+            return
+        }
         reregister()
         Task { @MainActor in
             notificationsState = await device.notifications()
@@ -490,6 +496,18 @@ final class ObservationRuntime: NSObject {
         // collecting until collect_until.
         for w in state.windows where w.isCollecting && tokenLostForGood(w) {
             stopCollection(windowId: w.windowId, reason: "token_lost", upload: false)
+        }
+    }
+
+    /// Ends the visit and significant-change monitors and this module's
+    /// regions (a host's own regions stay).
+    private func releaseMonitors() {
+        manager.stopMonitoringVisits()
+        manager.stopMonitoringSignificantLocationChanges()
+        for id in manager.regionIdentifiers where id.hasPrefix(Self.regionPrefix) { manager.stopMonitoringRegion(id: id) }
+        if state.monitoring.visit || state.monitoring.significantChange || state.monitoring.region {
+            state.monitoring = ObservationMonitoring()
+            stateStore.save(state)
         }
     }
 

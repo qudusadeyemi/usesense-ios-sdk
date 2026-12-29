@@ -2280,6 +2280,19 @@ final class ObservationKeepAliveTests: XCTestCase {
         await settle()
     }
 
+    func test_launch_withNothingToCollect_endsLeftoverMonitors() async {
+        manager.visits = true
+        manager.significantChange = true
+        manager.startMonitoringRegion(id: ObservationRuntime.regionPrefix + "old", lat: 6.6, lng: 3.35, radiusM: 150)
+        manager.startMonitoringRegion(id: "host.region", lat: 6.6, lng: 3.35, radiusM: 150)
+        let r = runtime()
+        r.configure(launchedForLocation: true)
+        XCTAssertFalse(manager.visits)
+        XCTAssertFalse(manager.significantChange)
+        XCTAssertEqual(manager.regionIdentifiers, ["host.region"])
+        await settle()
+    }
+
     func test_launch_afterTheServerEndedTheWindow_releasesInheritedSession() async {
         var r = runtime()
         r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
