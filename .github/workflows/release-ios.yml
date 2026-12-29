@@ -66,9 +66,14 @@ jobs:
         with:
           name: usesense-ios-release
           path: build/
-      - name: Create Release
+      # A DRAFT: the wrappers pin these exact zips by sha256 and the release
+      # candidate is device tested from them (RELEASING.md). Publishing the
+      # draft after the test makes the same bytes public, so what was tested is
+      # what ships. Nothing is rebuilt after the test.
+      - name: Create draft release
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
           generate_release_notes: true
           files: |
             build/UseSenseSDK.xcframework.zip
