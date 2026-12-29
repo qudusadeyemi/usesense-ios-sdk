@@ -2164,8 +2164,10 @@ final class FakeObsKeepAlive: ObservationKeepAliving {
     var isRunning = false
     var starts = 0
     var stops = 0
+    var releases = 0
     func start() { if !isRunning { starts += 1 }; isRunning = true }
     func stop() { if isRunning { stops += 1 }; isRunning = false }
+    func releaseInherited() { if !isRunning { releases += 1 } }
 }
 
 @MainActor
@@ -2265,6 +2267,54 @@ final class ObservationKeepAliveTests: XCTestCase {
         await r.keepAliveTick()
         XCTAssertGreaterThan(manager.locationRequests, before, "a burst at 01:30")
         XCTAssertTrue(keepAlive.isRunning)
+    }
+
+    /// Dec 2026 phone test: a session an earlier process left open kept the
+    /// location indicator on for days after the check ended. A launch with
+    /// nothing to collect closes it.
+    func test_launch_withNothingToCollect_releasesInheritedSession() async {
+        let r = runtime()
+        r.configure(launchedForLocation: true)
+        XCTAssertEqual(keepAlive.releases, 1)
+        XCTAssertFalse(keepAlive.isRunning)
+        await settle()
+    }
+
+    func test_launch_afterTheServerEndedTheWindow_releasesInheritedSession() async {
+        var r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        r.stopCollection(windowId: "w1", reason: "window_ended", upload: false)
+        await settle()
+        keepAlive = FakeObsKeepAlive()
+        r = runtime()
+        r.configure(launchedForLocation: true)
+        XCTAssertEqual(keepAlive.releases, 1)
+        XCTAssertEqual(keepAlive.starts, 0)
+        await settle()
+    }
+
+    func test_launch_whileCollecting_keepsTheSession() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        r.configure(launchedForLocation: true)
+        XCTAssertEqual(keepAlive.releases, 0)
+        XCTAssertTrue(keepAlive.isRunning)
+        await settle()
+    }
+
+    /// A window whose token is gone never sends, so it never hears the 410
+    /// that ends it. It stops, and the session closes.
+    func test_tokenGone_stopsTheWindowAndClosesTheSession() async {
+        let r = runtime()
+        r.adopt(answer(), apiBaseURL: URL(string: "https://api.test")!)
+        await settle()
+        XCTAssertTrue(keepAlive.isRunning)
+        tokens.clear()
+        await r.keepAliveTick()
+        XCTAssertFalse(keepAlive.isRunning)
+        XCTAssertEqual(r.window("w1")?.stopped, true)
+        XCTAssertEqual(r.window("w1")?.stopReason, "token_lost")
     }
 
     /// Dec 2026 prod night: a burst every 30 minutes drained the battery.

@@ -222,6 +222,9 @@ final class ObservationRuntime: NSObject {
         registerTasks()
         launchHeartbeatDue = true
         stopFinishedWindows()
+        // Dec 2026 phone test: a session left open by an earlier process
+        // kept the location indicator on for days after the check ended.
+        if !keepAliveWanted { keepAlive.releaseInherited() }
         guard !collecting.isEmpty else { return }
         reregister()
         Task { @MainActor in
@@ -288,14 +291,7 @@ final class ObservationRuntime: NSObject {
     /// `keepAliveBurstSeconds`, so the night has readings without waiting
     /// for iOS to deliver a push.
     func updateKeepAlive() {
-        let t = now()
-        let wanted = keepAlive.isAvailable && manager.authorization == .always
-            && collecting.contains { w in
-                if let from = w.collectFrom, t < from.addingTimeInterval(-12 * 3600) { return false }
-                if let until = w.collectUntil, t >= until { return false }
-                return true
-            }
-        if wanted {
+        if keepAliveWanted {
             keepAlive.start()
             guard keepAliveTicker == nil else { return }
             keepAliveTicker = Task { @MainActor [weak self] in
@@ -312,6 +308,19 @@ final class ObservationRuntime: NSObject {
         }
     }
 
+    /// A window collects with Always permission inside its collection
+    /// dates and can still reach the server (a window that cannot would
+    /// never hear that it ended).
+    private var keepAliveWanted: Bool {
+        let t = now()
+        return keepAlive.isAvailable && manager.authorization == .always
+            && collecting.contains { w in
+                if let from = w.collectFrom, t < from.addingTimeInterval(-12 * 3600) { return false }
+                if let until = w.collectUntil, t >= until { return false }
+                return !tokenLostForGood(w)
+            }
+    }
+
     /// One tick: a periodic burst and a heartbeat when a window takes one
     /// now and its last reading is `keepAliveBurstSeconds` old, then the
     /// session is checked against `collect_until`.
@@ -323,6 +332,7 @@ final class ObservationRuntime: NSObject {
             return t.timeIntervalSince(last) >= Self.keepAliveBurstSeconds
         }
         if due { _ = await pushWake() }
+        stopFinishedWindows()
         updateKeepAlive()
     }
 
@@ -475,6 +485,18 @@ final class ObservationRuntime: NSObject {
         for w in state.windows where w.isCollecting && w.isPastCollection(now()) {
             stopCollection(windowId: w.windowId, reason: "window_ended", upload: true)
         }
+        // A window whose token is gone or has expired never sends again, so
+        // it never hears the 410 that ends it and would keep the phone
+        // collecting until collect_until.
+        for w in state.windows where w.isCollecting && tokenLostForGood(w) {
+            stopCollection(windowId: w.windowId, reason: "token_lost", upload: false)
+        }
+    }
+
+    /// The window can never send again: its token is gone or has expired
+    /// (the store returns neither).
+    private func tokenLostForGood(_ w: ObservationWindow) -> Bool {
+        tokens.load(windowId: w.windowId) == nil
     }
 
     // MARK: Wakes and bursts (8.5, SDK-19)

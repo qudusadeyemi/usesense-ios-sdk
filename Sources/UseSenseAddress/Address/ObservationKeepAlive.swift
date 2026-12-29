@@ -10,11 +10,17 @@
 //
 //  So while a check collects, the module holds a low-power session open:
 //  a second location manager at 3 km accuracy with the largest distance
-//  filter (cell and Wi-Fi only, no GPS; its fixes are dropped). With Always
-//  permission iOS shows no blue bar for it. It needs the host to list
-//  `location` under `UIBackgroundModes`; without that nothing changes and
-//  the relaunch monitors (region, visit, significant change) still carry
-//  the night.
+//  filter (cell and Wi-Fi only, no GPS; its fixes are dropped). It needs
+//  the host to list `location` under `UIBackgroundModes`; without that
+//  nothing changes and the relaunch monitors (region, visit, significant
+//  change) still carry the night.
+//
+//  Dec 2026 phone test: the session outlived the process that opened it.
+//  iOS keeps a background activity session (and its location indicator)
+//  across the app being ended, and only the app can close it. A relaunch
+//  with nothing left to collect never opened one of its own, so `stop()`
+//  had nothing to close and the indicator stayed on for days after the
+//  check ended. `releaseInherited()` closes such a session on launch.
 //
 
 #if canImport(CoreLocation) && canImport(UIKit)
@@ -26,6 +32,9 @@ protocol ObservationKeepAliving: AnyObject {
     var isRunning: Bool { get }
     func start()
     func stop()
+    /// Closes a session an earlier process of this app left open: iOS keeps
+    /// it across the app being ended, and this process holds no handle to it.
+    func releaseInherited()
 }
 
 final class SystemObservationKeepAlive: NSObject, ObservationKeepAliving, CLLocationManagerDelegate {
@@ -63,6 +72,18 @@ final class SystemObservationKeepAlive: NSObject, ObservationKeepAliving, CLLoca
         if #available(iOS 17.0, *) { (session as? CLBackgroundActivitySession)?.invalidate() }
         session = nil
         isRunning = false
+    }
+
+    func releaseInherited() {
+        guard isAvailable, !isRunning else { return }
+        // A new manager turning background updates off, and a new session
+        // invalidated at once: the documented way to end a session that a
+        // relaunched app does not want to resume.
+        let m = manager ?? CLLocationManager()
+        manager = m
+        m.stopUpdatingLocation()
+        m.allowsBackgroundLocationUpdates = false
+        if #available(iOS 17.0, *) { CLBackgroundActivitySession().invalidate() }
     }
 
     // Its fixes are not evidence: the bursts take their own, precise ones.
