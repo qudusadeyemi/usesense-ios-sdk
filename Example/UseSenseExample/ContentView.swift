@@ -1,10 +1,14 @@
 import SwiftUI
 import UIKit
 import UseSenseSDK
+import UseSenseAddress
 
 // Public API base for creating flow runs and for the SDK Flow runner. Sandbox
 // vs production is selected by the API key plus the x-environment header.
-private let kApiBase = "https://api.usesense.ai"
+// The Staging toggle points both at Sense's staging API.
+let kProductionApiBase = "https://api.usesense.ai"
+let kStagingApiBase = "https://staging.api.usesense.ai"
+var kApiBase: String { UserDefaults.standard.bool(forKey: "useStaging") ? kStagingApiBase : kProductionApiBase }
 
 /// Wrapper that lets us drive .fullScreenCover(item:) with a UseSenseSession.
 /// Two separate @State vars (activeSession + showVerification) had a
@@ -20,6 +24,7 @@ struct SessionWrapper: Identifiable {
 struct ContentView: View {
     // TODO: Replace with your sandbox API key from https://watchtower.usesense.ai
     @AppStorage("apiKey") private var apiKey = ""
+    @AppStorage("useStaging") private var useStaging = false
     @State private var identityId = ""
     @State private var useProduction = false
     @State private var activeSession: SessionWrapper?
@@ -27,7 +32,9 @@ struct ContentView: View {
     @State private var result: RedactedDecisionObject?
     @State private var error: UseSenseError?
     @State private var events: [EventEntry] = []
-    @State private var flowId = ""
+    @AppStorage("flowId") private var flowId = ""
+    /// Optional run inputs as a JSON object, for Flows that declare inputs (e.g. {"account_tier":"tier_3"}).
+    @AppStorage("flowInputs") private var flowInputs = ""
     @State private var flowMessage: String?
     @State private var isRunningFlow = false
 
@@ -100,6 +107,7 @@ struct ContentView: View {
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
             Toggle("Production", isOn: $useProduction)
+            Toggle("Staging API (restart the app after changing)", isOn: $useStaging)
             if apiKey.isEmpty {
                 Label(
                     "Enter your API key from watchtower.usesense.ai",
@@ -144,6 +152,10 @@ struct ContentView: View {
             TextField("Flow ID (flw_...)", text: $flowId)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
+            TextField("Run inputs, optional JSON: {\"account_tier\":\"tier_3\"}", text: $flowInputs)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .font(.system(.footnote, design: .monospaced))
             Button {
                 startFlow()
             } label: {
@@ -155,6 +167,15 @@ struct ContentView: View {
                 Text(flowMessage)
                     .font(.caption)
                     .foregroundColor(.secondary)
+            }
+            // Human at Address: the progress screen, check-ins and
+            // "What's collected and how to stop" for the address check this
+            // phone holds (reminders open the same screen).
+            Button {
+                if let presenter = Self.topViewController() { AddressCheck.open(from: presenter) }
+            } label: {
+                Label("Open address check", systemImage: "house")
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         } header: {
             Text("Flows")
@@ -247,12 +268,27 @@ struct ContentView: View {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue(useProduction ? "production" : "sandbox", forHTTPHeaderField: "x-environment")
-        let payload: [String: Any] = [
+        let runRef = ExamplePush.newRunRef()
+        var payload: [String: Any] = [
             "flowId": flowId,
-            "subject": ["externalRef": "ios-demo-user"],
+            "subject": ["externalRef": runRef],
             "mint_sdk_token": true,
             "sdk_version": "ios-demo",
         ]
+        let trimmedInputs = flowInputs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedInputs.isEmpty {
+            // Smart quotes from the iOS keyboard break JSON; straighten them first.
+            let straight = trimmedInputs
+                .replacingOccurrences(of: "\u{201C}", with: "\"").replacingOccurrences(of: "\u{201D}", with: "\"")
+                .replacingOccurrences(of: "\u{2018}", with: "'").replacingOccurrences(of: "\u{2019}", with: "'")
+            guard let data = straight.data(using: .utf8),
+                  let inputs = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                flowMessage = "Run inputs must be a JSON object, like {\"account_tier\":\"tier_3\"}."
+                isRunningFlow = false
+                return
+            }
+            payload["inputs"] = inputs
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         URLSession.shared.dataTask(with: request) { data, response, err in
@@ -273,6 +309,7 @@ struct ContentView: View {
                     isRunningFlow = false
                     return
                 }
+                ExamplePush.registerWithRelay(ref: runRef, environment: useProduction ? "production" : "sandbox")
                 launchFlow(flowRunId: runId, sdkToken: sdkToken)
             }
         }.resume()
@@ -308,10 +345,21 @@ struct ContentView: View {
 
     // Walk to the top-most presented view controller to present the (UIKit)
     // Flow runner from a SwiftUI app.
-    private static func topViewController() -> UIViewController? {
+    /// Active scenes first; a scene still becoming active (a notification
+    /// tap) is the next best.
+    private static func rank(_ s: UIScene.ActivationState) -> Int {
+        switch s {
+        case .foregroundActive: return 0
+        case .foregroundInactive: return 1
+        default: return 2
+        }
+    }
+
+    static func topViewController() -> UIViewController? {
         let scene = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
+            .sorted { rank($0.activationState) < rank($1.activationState) }
+            .first { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
         let keyWindow = scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
         var top = keyWindow?.rootViewController
         while let presented = top?.presentedViewController {

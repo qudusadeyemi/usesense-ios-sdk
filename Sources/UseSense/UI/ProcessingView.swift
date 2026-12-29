@@ -19,18 +19,22 @@ struct ProcessingView: View {
             Spacer()
 
             VStack(spacing: 20) {
-                // Spinner
-                ZStack {
-                    Circle()
-                        .stroke(Color.white.opacity(0.2), lineWidth: 4)
-                        .frame(width: 56, height: 56)
+                // Spinner, or the appearance's loader style (UPLOAD-v1).
+                if FlowAppearanceResolver.loaderStyle == .spinner {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.white.opacity(0.2), lineWidth: 4)
+                            .frame(width: 56, height: 56)
 
-                    Circle()
-                        .trim(from: 0, to: 0.3)
-                        .stroke(Color.UseSense.primary, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                        .frame(width: 56, height: 56)
-                        .rotationEffect(.degrees(isAnimating ? 360 : 0))
-                        .animation(.linear(duration: 1).repeatForever(autoreverses: false), value: isAnimating)
+                        Circle()
+                            .trim(from: 0, to: 0.3)
+                            .stroke(Color.UseSense.primary, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                            .frame(width: 56, height: 56)
+                            .rotationEffect(.degrees(isAnimating ? 360 : 0))
+                            .animation(.linear(duration: 1).repeatForever(autoreverses: false), value: isAnimating)
+                    }
+                } else {
+                    USLoaderIndicator(size: 56)
                 }
 
                 Text(title)

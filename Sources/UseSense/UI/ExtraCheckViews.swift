@@ -109,7 +109,8 @@ struct GuidedChallengeView<Camera: View>: View {
     let onBack: () -> Void
 
     @State private var showHelp = false
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     private var ringColor: Color {
         if done { return theme.camera.success.color }
@@ -344,17 +345,24 @@ enum CaptureIconTone {
 struct GuidedSheet: View {
     var icon: String?
     var iconTone: CaptureIconTone = .challenge
+    /// Art in place of the icon, on the sheet's surface.
+    var art: UseSenseArt?
     let title: String
     var message: String?
     var primary: String?
     var busy = false
     var onPrimary: () -> Void = {}
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let icon {
+            if let art, let height = UseSenseIllustrationLayout.limit(cap: Self.artHeight, category: UseSenseIllustrationLayout.category) {
+                UseSenseIllustrationView(set: .core, name: art.rawValue, palette: UseSenseIllustrationPalette(theme: theme, paper: theme.surface))
+                    .frame(height: height)
+                    .frame(maxWidth: .infinity)
+            } else if let icon {
                 let ink = iconTone.ink(theme)
                 Image(systemName: icon)
                     .font(.system(size: 22, weight: .semibold))
@@ -392,6 +400,11 @@ struct GuidedSheet: View {
     }
 }
 
+extension GuidedSheet {
+    /// The sheet sits over the scan, so its art stays small.
+    static let artHeight: CGFloat = 110
+}
+
 /// Blurred scan + a sheet, with the back button on top.
 struct GuidedSheetScreen<Sheet: View>: View {
     let backdrop: UIImage?
@@ -421,7 +434,8 @@ struct PrimaryCaptureButton: View {
     var busy = false
     let action: () -> Void
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         let ink = theme.buttonOutlined ? theme.primaryColor : theme.onPrimary
@@ -450,7 +464,8 @@ struct SecondaryCaptureButton: View {
     var busy = false
     let action: () -> Void
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         Button(action: action) {
@@ -472,7 +487,8 @@ struct SecondaryCaptureButton: View {
 
 /// The page background: colour, then the brand image (cover) when set.
 struct CapturePageBackground: View {
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         ZStack {
@@ -493,7 +509,8 @@ struct CapturePageBackground: View {
 /// The brand lockup on page-surface screens: the logo, or the display name
 /// as text when there is no logo. Placement `none` hides it.
 struct CaptureLogoHeader: View {
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         if theme.logoPlacement != .none, theme.logoURL != nil || theme.displayName != nil {
@@ -529,7 +546,8 @@ struct CaptureLogoHeader: View {
 /// the fixed 50% white; on a page it takes the page's muted colour so it reads.
 struct CapturePoweredBy: View {
     var onCamera: Bool
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         Text("Powered by Sense")
@@ -552,7 +570,8 @@ struct GuidedPageView: View {
     var onClose: (() -> Void)?
     var busySecondary = false
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -610,7 +629,8 @@ struct GuidedPageView: View {
         }
     }
 
-    /// The brand's result illustration when set, else the icon tile.
+    /// The brand's result illustration when set, else our art (scaled to
+    /// the room the words and buttons leave), else the icon tile.
     @ViewBuilder private var illustration: some View {
         if let slot = content.iconSlot, let url = theme.icon(slot) {
             AsyncImage(url: url) { image in
@@ -620,6 +640,8 @@ struct GuidedPageView: View {
             }
             .frame(width: 96, height: 96, alignment: .leading)
             .accessibilityHidden(true)
+        } else if let art = content.art, UseSenseIllustrationLayout.showsArt {
+            UseSenseIllustrationSlot(name: art, palette: UseSenseIllustrationPalette(theme: theme))
         } else {
             tile
         }
@@ -640,7 +662,8 @@ struct GuidedPageView: View {
 
 /// The loader: spinner (primary), dots or bar, or the brand's own image.
 struct CaptureLoader: View {
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
     @State private var phase = false
 
     var body: some View {
@@ -696,7 +719,8 @@ struct CaptureLoader: View {
 /// "Getting ready": the page while the session starts.
 struct CaptureLoadingView: View {
     var title: String = CaptureScreenCopy.gettingReady
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         ZStack {
@@ -704,6 +728,9 @@ struct CaptureLoadingView: View {
             VStack(spacing: 0) {
                 CaptureLogoHeader().padding(.horizontal, 28).padding(.top, 72)
                 Spacer()
+                UseSenseIllustrationSlot(name: .gettingReady, palette: UseSenseIllustrationPalette(theme: theme))
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 24)
                 CaptureLoader()
                 Text(title)
                     .font(.usDisplay(20, .bold))
@@ -725,7 +752,8 @@ struct CaptureDialog<Buttons: View>: View {
     let title: String
     let message: String
     @ViewBuilder let buttons: () -> Buttons
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         ZStack {
@@ -764,7 +792,8 @@ struct CaptureDialogButton: View {
     let title: String
     var primary: Bool
     let action: () -> Void
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: min(theme.buttonRadius, 22), style: .continuous)

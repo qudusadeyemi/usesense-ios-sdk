@@ -1,5 +1,5 @@
 import XCTest
-@testable import UseSenseSDK
+@_spi(UseSenseAddress) @testable import UseSenseSDK
 
 /// Tests the SDK-Runner HTTP client. Two things are load-bearing:
 ///
@@ -170,12 +170,17 @@ final class FlowsDeviceTrustTests: XCTestCase {
 
     private func client(status: Int = 200, body: [String: Any]? = nil, capture: LockedBox<URLRequest>) -> FlowsClient {
         let payload = body ?? view()
-        return FlowsClient(flowRunId: "fr_1", sdkToken: "t", apiBaseURL: baseURL) { request in
+        let client = FlowsClient(flowRunId: "fr_1", sdkToken: "t", apiBaseURL: baseURL) { request in
             capture.set(request)
             let data = try JSONSerialization.data(withJSONObject: payload)
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
             return (data, response)
         }
+        // Pinned: the default also depends on which extensions are
+        // registered (the address module adds its own; see
+        // FlowStepExtensionTests).
+        client.capabilities = ["device_signals_v1"]
+        return client
     }
 
     func test_get_declaresDeviceSignalsCapability() async throws {
@@ -185,6 +190,13 @@ final class FlowsDeviceTrustTests: XCTestCase {
         XCTAssertEqual(url.path, "/v1/sdk/flow-runs/fr_1")
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         XCTAssertEqual(items?.first(where: { $0.name == "caps" })?.value, "device_signals_v1")
+        // A body-less run view carries the phone as a header.
+        XCTAssertEqual(captured.value?.value(forHTTPHeaderField: "X-UseSense-Device"), "Apple/" + ClientDevice.model)
+    }
+
+    func test_deviceHeaderIsPrintableASCIITrimmed() {
+        XCTAssertEqual(ClientDevice.header(model: " iPhone15,2\u{7}\u{e9}\n"), "Apple/iPhone15,2")
+        XCTAssertEqual(ClientDevice.header, ClientDevice.header(model: ClientDevice.model))
     }
 
     func test_advance_declaresDeviceSignalsCapability() async throws {
@@ -194,6 +206,23 @@ final class FlowsDeviceTrustTests: XCTestCase {
         let clientInfo = parsed?["client"] as? [String: Any]
         XCTAssertEqual(clientInfo?["capabilities"] as? [String], ["device_signals_v1"])
         XCTAssertNotNil(parsed?["inputs"] as? [String: Any])
+    }
+
+    /// The phone rides with the capabilities, for the server's per-model
+    /// door scan switch (Phase 2b contract, DR-7).
+    func test_advanceAndDeviceSignals_sendClientDevice() async throws {
+        let captured = LockedBox<URLRequest>()
+        let c = client(capture: captured)
+        _ = try await c.advance(inputs: [:])
+        let advance = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: Any]
+        let device = (advance?["client"] as? [String: Any])?["device"] as? [String: String]
+        XCTAssertEqual(device?["manufacturer"], "Apple")
+        XCTAssertEqual(device?["model"], ClientDevice.model)
+        XCTAssertFalse(ClientDevice.model.isEmpty)
+        XCTAssertEqual(Set(device?.keys ?? [:].keys), ["manufacturer", "model"])
+        _ = try await c.submitDeviceSignals(nonce: "dn_1", channelIntegrity: [:])
+        let signals = try JSONSerialization.jsonObject(with: captured.value!.httpBody!) as? [String: Any]
+        XCTAssertEqual((signals?["client"] as? [String: Any])?["device"] as? [String: String], device)
     }
 
     func test_submitDeviceSignals_postsNonceAndChannelIntegrity() async throws {

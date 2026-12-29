@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'UseSenseSDK'
-  s.version          = '4.14.1'
+  s.version          = '4.15.0'
   s.summary          = 'Human presence verification SDK for iOS.'
   s.description      = <<-DESC
     Native iOS SDK for human presence verification. Verify real humans,
@@ -32,6 +32,8 @@ Pod::Spec.new do |s|
     ]
   }
 
+  # No CoreLocation or MapKit: Human at Address is the optional
+  # UseSenseAddress pod.
   s.frameworks       = 'AVFoundation', 'CoreMotion', 'UIKit', 'Accelerate'
   s.weak_frameworks  = 'LocalAuthentication', 'DeviceCheck', 'CryptoKit'
 

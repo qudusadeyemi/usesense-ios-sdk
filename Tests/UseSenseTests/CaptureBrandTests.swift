@@ -404,3 +404,43 @@ enum DebugFixtures {
         return try! JSONDecoder().decode(ChallengeSpecWrapper.self, from: Data(json.utf8))
     }
 }
+
+/// The first frame under `CaptureThemeRoot` already has the system's
+/// scheme: the store is brought in line before any capture view reads it.
+@MainActor
+final class CaptureThemeFirstFrameTests: XCTestCase {
+    private struct Probe: View {
+        @ObservedObject var brand = CaptureBrandStore.shared
+        @SwiftUI.Environment(\.colorScheme) var scheme
+        let seen: (Bool, ColorScheme) -> Void
+        var body: some View {
+            seen(brand.theme.isDark, scheme)
+            return Color.clear
+        }
+    }
+
+    override func tearDown() {
+        FlowAppearanceResolver.reset()
+        CaptureBrandStore.shared.bump()
+        super.tearDown()
+    }
+
+    func testFirstFrameFollowsThePresentingTraits() {
+        FlowAppearanceResolver.set(FlowAppearance(mode: .auto))
+        for (stale, style) in [(true, UIUserInterfaceStyle.light), (false, .dark)] {
+            CaptureBrandStore.shared.setSystemDark(stale)
+            CaptureBrandStore.shared.bump()
+            var first: (Bool, ColorScheme)?
+            let host = UIHostingController(rootView: CaptureThemeRoot { Probe { dark, scheme in if first == nil { first = (dark, scheme) } } })
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+            window.overrideUserInterfaceStyle = style
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.layoutIfNeeded()
+            let wantDark = style == .dark
+            XCTAssertEqual(first?.0, wantDark, "theme on the first frame")
+            XCTAssertEqual(first?.1, wantDark ? .dark : .light, "colour scheme on the first frame")
+            window.isHidden = true
+        }
+    }
+}

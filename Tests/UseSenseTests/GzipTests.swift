@@ -10,7 +10,7 @@
 //
 
 import XCTest
-@testable import UseSenseSDK
+@_spi(UseSenseAddress) @testable import UseSenseSDK
 
 final class GzipTests: XCTestCase {
 

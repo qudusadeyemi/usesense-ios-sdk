@@ -63,7 +63,8 @@ struct GuidedCaptureView<Camera: View>: View {
 
     @State private var scanStartedAt: Date
     @State private var showHelp = false
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
     @State private var cameraBlurred = false
     private let fixedDate: Date?
 
@@ -290,7 +291,8 @@ struct CaptureTopBar: View {
     let onBack: () -> Void
     var onHelp: (() -> Void)?
     var onPage = false
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
 
     var body: some View {
         HStack {
@@ -522,10 +524,11 @@ struct ContourScanView: View {
 
 // MARK: - Upload
 
-/// The upload bar's motion. It never sits still while waiting: each stage
-/// eases toward a cap it never reaches, so a slow server check (6-7 s seen on
-/// device) reads as working, not stuck. Display only: the real progress is
-/// just "sending" then "checking" then "done".
+/// The upload bar's motion (UPLOAD-v1 capture sheet). While sending, real
+/// bytes drive it from 0 to 0.85; then the checking stage eases toward 0.97
+/// by time until the answer, so a slow server check (6-7 s seen on device)
+/// reads as working, not stuck. Before any byte count arrives the sending
+/// stage eases by time as it always did.
 struct UploadBar: Equatable {
     enum Stage: Equatable { case sending, checking, done }
 
@@ -535,9 +538,11 @@ struct UploadBar: Equatable {
     var since: Date
     /// Hold one value (debug rig screenshots).
     var fixed: Double?
+    /// The bar position real bytes give (0 to 0.85), once known.
+    var bytesValue: Double?
 
     static let sendingCap = 0.6, sendingTau: TimeInterval = 1.5
-    static let checkingCap = 0.95, checkingTau: TimeInterval = 5
+    static let checkingCap = UploadProgressMapping.checkingEnd, checkingTau: TimeInterval = 5
     static let floor = 0.04
 
     static func start(at date: Date = Date()) -> UploadBar {
@@ -552,10 +557,20 @@ struct UploadBar: Equatable {
             return cap - (cap - from) * exp(-t / tau)
         }
         switch stage {
-        case .sending: return ease(Self.sendingCap, Self.sendingTau)
+        case .sending:
+            if let bytesValue { return max(bytesValue, min(startValue, UploadProgressMapping.sendingEnd)) }
+            return ease(Self.sendingCap, Self.sendingTau)
         case .checking: return ease(Self.checkingCap, Self.checkingTau)
         case .done: return 1
         }
+    }
+
+    /// Bytes sent so far. Only moves the bar forward.
+    func withBytes(sent: Int64, total: Int64, at date: Date = Date()) -> UploadBar {
+        guard fixed == nil, stage == .sending, total > 0 else { return self }
+        var next = self
+        next.bytesValue = max(bytesValue ?? 0, UploadProgressMapping.sending(sent: sent, total: total))
+        return next
     }
 
     /// Move to a later stage from where the bar is now; earlier or equal
@@ -575,7 +590,8 @@ struct GuidedUploadView: View {
     var field: ContourDepthField?
     let onBack: () -> Void
 
-    @SwiftUI.Environment(\.captureTheme) private var theme
+    @ObservedObject private var brand = CaptureBrandStore.shared
+    private var theme: CaptureTheme { brand.theme }
     private var colors: CaptureColors { theme.camera }
 
     var body: some View {

@@ -32,6 +32,8 @@ target 'UseSenseExample' do
   # locally built podspec so face mesh works with no per-app pod or pre_install
   # patch hook.
   pod 'UseSenseSDK', :path => '../'
+  # Human at Address (optional): the address steps and the background check.
+  pod 'UseSenseAddress', :path => '../'
   pod 'UseSenseMediaPipe', :podspec => local_spec
 end
 

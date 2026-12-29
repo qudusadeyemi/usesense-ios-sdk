@@ -10,57 +10,26 @@ Native iOS SDK for human presence verification. Verify real humans, detect deepf
 - Device with front-facing camera (required)
 - Device with motion sensors (recommended, improves DeepSense accuracy)
 
+### Info.plist keys
+
+| Key | When it is needed |
+|---|---|
+| `NSCameraUsageDescription` | Always. Face and document capture, the optional photo of the building on a location step, check-ins and door photos. |
+| `NSLocationWhenInUseUsageDescription` | With the optional `UseSenseAddress` module: location steps and check-ins in a Flow. See below before you leave it out. |
+| A URL type with your app's own scheme (for example `acmebank`) | With `UseSenseAddress`: to open address check prompts from a message. The same scheme you pass to `AddressCheck.configure(deepLinkScheme:)`. |
+| `NSMotionUsageDescription` | With the optional `UseSenseAR` door scan: the barometer reading taken while the person walks to the door. Without it the scan still runs and sends no pressure. |
+
+See [Location steps](#location-steps) for what the location key does and what
+to write in it.
+
 ## Installation
 
-### CocoaPods
+CocoaPods Trunk became read-only on 2 December 2026, so new versions are no
+longer published there. Use Swift Package Manager (recommended), CocoaPods from
+this repository, or the prebuilt XCFrameworks. All three give you on-device
+face mesh with no extra setup.
 
-Add to your Podfile:
-
-```ruby
-pod 'UseSenseSDK', '~> 4.14'
-```
-
-Then run:
-
-```bash
-pod install
-```
-
-Open the `.xcworkspace` file (not `.xcodeproj`).
-
-### On-Device Face Mesh (required for face capture)
-
-Face capture buffers a camera frame only when the on-device face mesh detects a
-face in it, so the face-mesh runtime (Google's MediaPipe) must be linked or the
-liveness step fails with **"No frames captured."** As of **4.4.1 this works out
-of the box**, with no extra setup:
-
-```ruby
-target 'YourApp' do
-  use_frameworks!
-
-  pod 'UseSenseSDK', '~> 4.14'
-end
-```
-
-`UseSenseSDK` depends on `UseSenseMediaPipe`, a companion pod that vendors the
-MediaPipe `Tasks{Vision,Common}` frameworks with Google's broken xcframework
-`Info.plist` already patched (`LibraryPath: <NAME>.a` -> `.framework`). You no
-longer add `MediaPipeTasksVision` or a `pre_install` hook. `UseSenseSDK` is a
-`static_framework`, so it carries MediaPipe's static binaries under a normal
-`use_frameworks!`; no `:linkage => :static` needed.
-
-> Provenance: the patched binaries are produced by `scripts/vendor-mediapipe.sh`
-> at release time and attached to the GitHub Release that `UseSenseMediaPipe.podspec`
-> downloads from. MediaPipe is redistributed under Apache-2.0 (LICENSE bundled);
-> the only change is the `Info.plist` LibraryPath fix.
-
-The SDK still gates the face-mesh code behind `#if canImport(MediaPipeTasksVision)`,
-so SwiftPM/source builds without the binary degrade cleanly (`FaceMeshManager`
-returns `isReady=false`), but note that face capture is non-functional in that
-degraded state, so CocoaPods integrators should keep the dependency.
-
-### Swift Package Manager
+### Swift Package Manager (recommended)
 
 In Xcode: **File > Add Package Dependencies**, enter:
 
@@ -68,19 +37,60 @@ In Xcode: **File > Add Package Dependencies**, enter:
 https://github.com/qudusadeyemi/usesense-ios-sdk.git
 ```
 
-Select version "Up to Next Major" from `4.14.1`.
+Select "Up to Next Major Version" from `4.15.0`, then add the `UseSenseSDK`
+product (and `UseSenseAddress` or `UseSenseAR` only if you use them).
 
-Or add to your `Package.swift`:
+Or in your `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/qudusadeyemi/usesense-ios-sdk.git", from: "4.14.1")
+.package(url: "https://github.com/qudusadeyemi/usesense-ios-sdk.git", from: "4.15.0")
 ```
 
-### Manual Installation
+The package builds the SDK from source and links Google's MediaPipe (face
+mesh) as a prebuilt binary target, patched so its bundled glog, protobuf,
+absl, OpenCV and TensorFlow Lite can never clash with your app's. You add
+nothing for face mesh.
 
-1. Download `UseSenseSDK.xcframework` from the [latest GitHub Release](https://github.com/qudusadeyemi/usesense-ios-sdk/releases/latest)
-2. Drag it into your Xcode project
-3. In your target's **General** tab, ensure it appears under "Frameworks, Libraries, and Embedded Content" set to **Embed & Sign**
+### CocoaPods
+
+Point CocoaPods at this repository's tag (the pods are no longer on Trunk):
+
+```ruby
+target 'YourApp' do
+  use_frameworks!
+
+  pod 'UseSenseSDK', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.15.0'
+  pod 'UseSenseMediaPipe', :podspec => 'https://raw.githubusercontent.com/qudusadeyemi/usesense-ios-sdk/v4.15.0/UseSenseMediaPipe.podspec'
+end
+```
+
+`UseSenseMediaPipe` is the face-mesh runtime (MediaPipe, Apache-2.0, LICENSE
+bundled) with Google's broken xcframework `Info.plist` patched; `UseSenseSDK`
+is a `static_framework`, so it carries it under a normal `use_frameworks!`.
+Both lines must name the same version. Add `UseSenseAddress` or `UseSenseAR`
+the same way as `UseSenseSDK` if you use them.
+
+### Prebuilt XCFrameworks
+
+Each [GitHub Release](https://github.com/qudusadeyemi/usesense-ios-sdk/releases/latest)
+carries `UseSenseSDK.xcframework.zip` (MediaPipe linked in, every resource
+included), `UseSenseAddress.xcframework.zip` and `UseSenseAR.xcframework.zip`,
+with their sha256 in `checksums.txt`. Drag the ones you use into your target
+and set them to **Embed & Sign**. `UseSenseAddress` needs `UseSenseSDK`;
+`UseSenseAR` needs both.
+
+### Flutter and React Native
+
+`usesense_flutter` and `react-native-usesense` ship these XCFrameworks inside
+their packages, pinned by version and sha256, so their iOS installs need
+nothing from CocoaPods Trunk either.
+
+### Face mesh
+
+Face capture buffers a camera frame only when the on-device face mesh detects
+a face in it. Every channel above links it. A build without it (a source build
+with no MediaPipe) compiles, but `FaceMeshManager` reports `isReady=false` and
+the liveness step fails with **"No frames captured."**
 
 ## Quick Start
 
@@ -309,6 +319,238 @@ The client result is for your UI only. Decide on your server, from the `flow_run
 | `.captureTimeout`, `.uploadTimeout`, `.runTimeout` | The capture, its upload, or the run did not finish in time; retry. |
 | `.unsupportedAction` | The Flow uses a step this SDK version cannot show; upgrade the SDK. |
 | `.cancelled`, `.invalidInput`, `.unknown` | `.invalidInput` is shown inline by the runner; treat the rest as a failed attempt. |
+
+### Human at Address (optional `UseSenseAddress`)
+
+The address steps below (location, address, check-in, door photos, agent
+visits and the background check over a few nights) ship as a separate
+product, `UseSenseAddress`, so an app that does not verify addresses never
+adds or links them (CoreLocation, MapKit, BackgroundTasks,
+UserNotifications). Without it the SDK announces none of these steps, and the
+server sends its fallback instead: a plain form for an address, so a typed
+address still works.
+
+- Swift Package Manager: add the `UseSenseAddress` product from this package
+  as well as `UseSenseSDK`.
+- XCFramework: add `UseSenseAddress.xcframework` from the same GitHub release
+  as `UseSenseSDK.xcframework`, embedded next to it.
+- CocoaPods: like `UseSenseAR`, `UseSenseAddress` is not on CocoaPods Trunk.
+  Take its podspec from this repository at the release tag, or from a local
+  checkout:
+
+  ```ruby
+  pod 'UseSenseAddress', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.15.0'
+  # or
+  pod 'UseSenseAddress', :path => '../usesense-ios-sdk'
+  ```
+
+Register it once at launch, before the first Flow run:
+
+```swift
+import UseSenseAddress
+
+AddressCheck.register()
+```
+
+`AddressCheck.configure(...)` (the background check, below) registers it
+too. The module carries its own privacy manifest (precise and coarse
+location, fitness, photos and the physical address).
+
+### Location steps
+
+With `UseSenseAddress` registered, a Flow can ask where the person is right now (a location step). The SDK then
+shows a short form, takes one location burst while the person fills it in, and
+sends the best position it got with its real accuracy.
+
+**What your app must add.** One Info.plist key:
+
+```xml
+<key>NSLocationWhenInUseUsageDescription</key>
+<string>Confirms you are at the address you gave, so we can verify it.</string>
+```
+
+Write it for the person reading it, and name address verification. Nothing
+else is needed: no background mode, no `NSLocationAlwaysAndWhenInUseUsageDescription`,
+no `NSLocationTemporaryUsageDescriptionDictionary`, no extra dependency.
+
+- **The key switches the feature on.** The SDK tells the server it can take a
+  location (capability `location_v1`) only when the key is present. Without it
+  the server does not send a location step to this app, and the SDK never asks
+  iOS for location.
+- **App Store review.** `UseSenseAddress` links CoreLocation. A build that
+  references location APIs without the key may be flagged by App Store
+  Connect (ITMS-90683), whether or not your Flows use a location step. Adding
+  the key avoids that. The core `UseSenseSDK` does not link CoreLocation.
+- **When in use only.** The SDK calls `requestWhenInUseAuthorization` and
+  nothing else. It never asks for Always or background location, and it does
+  not ask for temporary full accuracy.
+- **The prompt appears on the location step**, the first time only. If you
+  want your own explanation screen first, request when-in-use permission
+  yourself before you start the Flow; the SDK does not prompt again.
+
+**A location step never fails the Flow.** Whatever happens, the form is
+submitted and the run moves on:
+
+| Situation | What the SDK does |
+|---|---|
+| Permission granted | Samples for the time the server allows (20 seconds by default, held to 1 to 60), stops early once the accuracy the step asked for is reached, and sends the most accurate reading. |
+| The permission prompt is not answered | Says it is waiting. The form can still be submitted, without a position. |
+| Approximate location only | Sends the approximate position with its real (wide) accuracy. |
+| Denied, or restricted by parental controls or a device policy | Does not ask again. Sends the typed details only. |
+| Location Services off, no reading in time, or only unusable readings | Sends the typed details only. |
+| iOS reports a simulated location | Does not send the position. Sends the typed details only and tells the person the location could not be confirmed. |
+
+A position is always sent as not attested. Readings older than 15 seconds are
+ignored, so a stale cached position is not sent as "here now" (20 minutes
+under an approximate grant, where iOS refreshes the position only a few times
+an hour).
+
+**Photo of the building.** A step can ask for a photo of the building front.
+The form then shows a photo button, and the first Continue without a photo
+asks for it once. A second Continue goes on without it. The photo is taken
+with the rear camera (or picked from the library when there is no camera), so
+`NSCameraUsageDescription` applies.
+
+**Privacy.** `UseSenseAddress`'s `PrivacyInfo.xcprivacy` declares precise and
+coarse location and photos, linked to the user, not used for tracking, for app
+functionality.
+
+### Address, check-in and door photo steps
+
+Three more Flow steps for confirming an address, from `UseSenseAddress`. Each
+is announced to the server only when the module is registered and the step can
+work in your app, so a Flow never sends this app a
+step it cannot show; the server sends its fallback instead.
+
+| Step | Capability | Announced when | What the person does |
+|---|---|---|---|
+| Address | `address_capture_v1` | Always | Picks the country, the kind of place, then each region from a list (for Nigeria, State then LGA), and types the address. Gentle hints under a field point out text that looks wrong; they never block. A shop adds its opening hours. "Are you at this address now?" (default no) hands over to a location step when the answer is yes. Map search is not available yet. |
+| Check-in | `check_in_v1` | `NSLocationWhenInUseUsageDescription`, `NSCameraUsageDescription` and a front camera | Our explanation, a short location reading, then the usual selfie. The server decides the result. |
+| Door photo | `door_photo_v1` | `NSCameraUsageDescription` and a rear camera | One to three photos of the building front, taken with the in-app camera (no gallery), with framing guidance and the location accuracy on screen. Photos are sent at 960 px with no EXIF; nothing is written to disk. |
+
+Before any system prompt these steps can raise, the SDK shows its own
+explanation screen and records the person's consent for that purpose.
+
+### Door scan (optional `UseSenseAR`)
+
+Phones with ARKit world tracking can scan the way from the street or gate to
+the door instead of taking frontage photos. The scan ships as a separate
+product so the core SDK does not grow and never links ARKit:
+
+- Swift Package Manager (recommended): add the `UseSenseAR` product from this
+  package as well as `UseSenseSDK` and `UseSenseAddress`.
+- XCFramework: add `UseSenseAR.xcframework` from the same GitHub release as
+  `UseSenseSDK.xcframework` and `UseSenseAddress.xcframework`, embedded next
+  to them.
+- CocoaPods: `UseSenseAR` is not on CocoaPods Trunk (Trunk is read-only from
+  2 December 2026). Take its podspec from this repository at the release tag,
+  or from a local checkout:
+
+  ```ruby
+  pod 'UseSenseAR', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.15.0'
+  # or
+  pod 'UseSenseAR', :path => '../usesense-ios-sdk'
+  ```
+
+  It depends on `UseSenseSDK` and `UseSenseAddress` of the same version;
+  declare them from the same `:git`/`:tag` (or `:path`) if that version is not
+  on Trunk.
+
+Register it once at launch, next to `AddressCheck.configure` (it registers
+the address steps too):
+
+```swift
+import UseSenseAddress
+import UseSenseAR
+
+AddressCheck.configure(launchOptions: launchOptions, deepLinkScheme: "acmebank")
+UseSenseAR.register()
+```
+
+Without `register()`, or on a phone without world tracking, the SDK reports
+`photo` and takes frontage photos exactly as before. With it, the SDK
+announces `door_scan_v1` and offers the scan when the server sends a `scan`
+block with retries left; any failure, a refusal, or the person's choice falls
+back to photos. The scan uses `NSCameraUsageDescription`,
+`NSLocationWhenInUseUsageDescription` (GPS while walking) and, if present,
+`NSMotionUsageDescription` (pressure). It runs only in the foreground and stops
+if the app is left. Three photos taken on the way (960 px, quality 80, no
+EXIF) and the path are sent; no video leaves the phone. `UseSenseAR` carries
+its own privacy manifest and reads no required-reason API.
+
+Out of a run, the progress screen (`AddressCheck.open(from:)`) offers
+"Show us your door" when the door capture is the next action: the scan when
+`UseSenseAR` is registered and the server offers it, and frontage photos
+(one to three from the in-app camera) otherwise, or when the scan is
+declined or fails. Photos need no extra module.
+
+### Address module (first cut)
+
+`AddressCheck` (in `UseSenseAddress`) keeps the address check's token in the Keychain, shows the
+progress screen, schedules reminders on the device, and opens prompts. It does
+not collect location in the background in this release.
+
+```swift
+// application(_:didFinishLaunchingWithOptions:)
+AddressCheck.configure(deepLinkScheme: "acmebank")   // your app's own scheme
+
+// When a URL opens your app:
+if AddressCheck.handle(url: url) { AddressCheck.open(from: rootViewController) }
+
+// UNUserNotificationCenterDelegate, userNotificationCenter(_:didReceive:withCompletionHandler:):
+if AddressCheck.handle(notificationResponse: response) { AddressCheck.open(from: rootViewController) }
+
+AddressCheck.status()   // window id, claim id and expiry, from the Keychain
+AddressCheck.stop()     // the person stops the check; reminders are cancelled
+
+// When the person signs out of your app:
+AddressCheck.clear()    // every token, the install's link binding, the SDK's reminders
+```
+
+- Call `clear()` on sign-out, so the next person on this phone cannot open
+  the last one's address check. It only forgets what this device holds; call
+  `stop()` first if the check itself should end.
+- Each address check (window) keeps its own token. A link for a different
+  check than the one on screen is kept beside it, and the progress screen
+  asks before switching, naming both checks by area, region and the
+  business that asked when the server says them.
+
+- Your app's own scheme, not a shared one. Choose a scheme for your app (3 to
+  64 characters, lowercase, starting with a letter; not `http`, `https`, a
+  scheme the platforms reserve, or anything starting `usesense`). Set it as
+  your organisation's deep link scheme in the Sense dashboard, register it
+  in your Info.plist under `CFBundleURLTypes` > `CFBundleURLSchemes`, and
+  pass the same value to `configure(deepLinkScheme:)`. Prompt links then
+  arrive as `acmebank://prompt?...`, and `handle(url:)` accepts only those.
+  There is no `usesense-address` scheme any more: a scheme every app shared
+  let another app on the phone take your users' links.
+- A link may carry a one-time code; the SDK swaps it for a token (sending the
+  scheme the link came on, which the code is bound to) and never puts the
+  token in a URL or a log.
+- When a check-in is open, the progress screen offers it: our explanation, a
+  short location reading and a selfie, then the server's answer.
+- Every check-in, in a Flow or from the progress screen, carries an App Attest
+  assertion over that check-in's location reading and selfie, so Sense can
+  tell it came from your app on a real device. The SDK makes and registers
+  its own App Attest key once; nothing for you to call. Give your app the App
+  Attest capability (production environment for App Store and TestFlight
+  builds). Where App Attest is not available (the simulator, older devices)
+  the check-in is still sent, without it, and a person reviews it.
+- Reminders are asked for on the progress screen, after our own explanation.
+  The SDK schedules at most two a day and nothing between 9 pm and 7 am, and
+  only ever replaces or cancels its own pending notifications.
+- Set your app's `UNUserNotificationCenter` delegate as usual and pass the
+  response to `handle(notificationResponse:)`; it returns false for anything
+  that is not the SDK's.
+
+**Privacy.** The manifest also declares the physical address the address step
+collects (linked, not tracking, app functionality).
+If your Flows use a location step, add location to your app's App Store
+privacy answers.
+
+**Wording.** The location screen reads `FlowCopy.location` (`title`,
+`subtitle`, `frontageLabel`, `frontageHint`, `frontageDone`,
+`frontageFailed`), the same keys as the web SDK.
 
 ## White-labeling (Appearance & Copy)
 
@@ -662,10 +904,14 @@ UseSenseView(
 
 <key>NSMotionUsageDescription</key>
 <string>Sense uses motion data to improve verification accuracy.</string>
+
+<key>NSLocationWhenInUseUsageDescription</key>
+<string>Confirms you are at the address you gave, so we can verify it.</string>
 ```
 
 **Notes:**
 - `NSCameraUsageDescription` is always required.
+- `NSLocationWhenInUseUsageDescription` is needed for Flows with a location step. See [Location steps](#location-steps).
 - `NSMicrophoneUsageDescription` is only required if `audioEnabled` is set to `.always` or `.riskBased` (default). If you set `audioEnabled: .never`, you can omit it.
 - `NSMotionUsageDescription` is optional but recommended. Motion data improves DeepSense channel integrity scoring. The SDK functions without it.
 

@@ -1,5 +1,40 @@
 import Foundation
 
+/// The phone, sent with the capabilities (`client.device` in run bodies,
+/// `X-UseSense-Device` on the window's progress GET) so the server can apply
+/// its per-model door scan switch (Phase 2b contract, DR-7).
+@_spi(UseSenseAddress) public enum ClientDevice {
+    /// The utsname machine identifier, for example `iPhone15,2`.
+    public static let model: String = {
+        var info = utsname()
+        uname(&info)
+        return withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }()
+
+    public static var json: [String: String] { ["manufacturer": "Apple", "model": model] }
+    public static var header: String { header(model: model) }
+
+    /// `X-UseSense-Device`: `Apple/<model>`, printable ASCII only, trimmed.
+    public static func header(model: String) -> String {
+        let printable = String(String.UnicodeScalarView(model.unicodeScalars.filter { (0x20...0x7E).contains($0.value) }))
+        return "Apple/" + printable.trimmingCharacters(in: .whitespaces)
+    }
+}
+
+/// Everything the Flows runner declares to the SDK Runner endpoints, in
+/// `?caps=` and in `client.capabilities`. The server decides what to send from
+/// these strings, never from a version table. The core declares Device Trust;
+/// a registered `FlowStepExtension` adds its own (the address module's
+/// `location_v1`, `address_capture_v1` and the rest), and without one none
+/// of them is announced.
+@_spi(UseSenseAddress) public enum FlowRunnerCapability {
+    /// The capabilities of this install.
+    public static var current: [String] {
+        let core = DeviceSignalsCapability.all
+        return core + FlowStepExtensions.capabilities.filter { !core.contains($0) }
+    }
+}
+
 /// Camera-free Device Trust.
 ///
 /// The Flows runner declares `device_signals_v1` on every load and advance, so
@@ -9,11 +44,12 @@ import Foundation
 /// the capability the server settles the step from the network alone, which is
 /// what older SDKs get. Server contract: docs/sdk/device-trust-protocol.md in
 /// usesense-watchtower.
-enum DeviceSignalsCapability {
+@_spi(UseSenseAddress) public enum DeviceSignalsCapability {
     static let deviceSignalsV1 = "device_signals_v1"
 
-    /// Capabilities the Flows runner declares to the SDK Runner endpoints.
-    static let all: [String] = [deviceSignalsV1]
+    /// The Device Trust capabilities. The full list the Flows runner declares
+    /// to the SDK Runner endpoints is `FlowRunnerCapability.current`.
+    public static let all: [String] = [deviceSignalsV1]
 
     /// Server codes after which the run should be re-read instead of failing:
     /// the nonce moved on, or the step was already settled (a retry).

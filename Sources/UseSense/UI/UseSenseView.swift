@@ -150,6 +150,7 @@ public struct UseSenseView: View {
             case .extraCheckIntro(let spec):
                 GuidedSheetScreen(backdrop: viewModel.uploadBackdropImage, onBack: viewModel.askToLeave) {
                     GuidedSheet(icon: ExtraCheckIcons.symbol(spec.challengeType),
+                                art: UseSenseArt.challenge(spec.challengeType),
                                 title: ExtraCheckCopy.sheetTitle,
                                 message: ExtraCheckCopy.sheetBody(for: spec),
                                 primary: ExtraCheckCopy.continueButton,
@@ -202,12 +203,15 @@ public struct UseSenseView: View {
                                  field: viewModel.contourField, onBack: close)
 
             case .uploading:
-                // Spec: dark bg (95% opacity), spinner, specific text
+                // UPLOAD-v1: the words from FlowCopy, the bar from real bytes.
                 ZStack {
                     Color.black.opacity(0.95).ignoresSafeArea()
                     ProcessingView(
-                        title: "Verifying your presence",
-                        subtitle: "Please wait while we securely process your session..."
+                        title: CaptureCopyText.uploadTitle,
+                        subtitle: viewModel.uploadBytesSent == nil
+                            ? CaptureCopyText.uploadCaption
+                            : UploadCopyText.sending(UploadCopyText.noun(.scan)),
+                        progress: viewModel.uploadBytesSent
                     )
                 }
 
@@ -215,8 +219,8 @@ public struct UseSenseView: View {
                 ZStack {
                     Color.black.opacity(0.95).ignoresSafeArea()
                     ProcessingView(
-                        title: "Almost done",
-                        subtitle: "Finishing up - this will only take a moment."
+                        title: CaptureCopyText.uploadTitle,
+                        subtitle: UploadCopyText.checking(.faceScan)
                     )
                 }
 
@@ -297,7 +301,7 @@ public struct UseSenseView: View {
         switch screen {
         case .uploadFailed:
             GuidedSheetScreen(backdrop: viewModel.uploadBackdropImage, onBack: close) {
-                GuidedSheet(icon: "arrow.up", iconTone: .tone(.warning),
+                GuidedSheet(icon: "arrow.up", iconTone: .tone(.warning), art: screen.art,
                             title: screen.content().title, message: screen.content().body,
                             primary: screen.content().primary, onPrimary: { viewModel.resumeFinalization() })
                 .accessibilityIdentifier("usesense.upload.failed")
@@ -691,6 +695,8 @@ final class UseSenseViewModel: ObservableObject, ColourTintHost {
     }
     /// Starts when the upload does (nil before).
     private var uploadBarState: UploadBar?
+    /// The share of the face scan's bytes sent (nil before the first count).
+    @Published private(set) var uploadBytesSent: Double?
 
     var previewLayer: AVCaptureVideoPreviewLayer? {
         session.previewLayer
@@ -762,6 +768,9 @@ final class UseSenseViewModel: ObservableObject, ColourTintHost {
         session.onScanUpdate = { [weak self] progress in
             DispatchQueue.main.async { self?.apply(scan: progress) }
         }
+        session.onUploadBytes = { [weak self] sent, total in
+            DispatchQueue.main.async { self?.apply(uploadSent: sent, total: total) }
+        }
         session.onChallengeUpdate = { [weak self] display in
             DispatchQueue.main.async { self?.apply(challenge: display) }
         }
@@ -782,6 +791,14 @@ final class UseSenseViewModel: ObservableObject, ColourTintHost {
 
     // MARK: Guided capture
 
+    /// Real bytes drive the capture sheet bar while sending (UPLOAD-v1).
+    private func apply(uploadSent sent: Int64, total: Int64) {
+        guard total > 0 else { return }
+        objectWillChange.send()
+        uploadBarState = (uploadBarState ?? .start()).withBytes(sent: sent, total: total)
+        uploadBytesSent = min(1, Double(sent) / Double(total))
+    }
+
     private func apply(state newState: SessionState) {
         let previous = state
         state = newState
@@ -789,6 +806,7 @@ final class UseSenseViewModel: ObservableObject, ColourTintHost {
         case .faceGuide:
             uploadBackdrop = nil
             uploadBarState = nil
+            uploadBytesSent = nil
             #if DEBUG
             if DebugCaptureRig.forcedState != nil { break }
             #endif
@@ -809,6 +827,7 @@ final class UseSenseViewModel: ObservableObject, ColourTintHost {
         case .extraCheckIntro:
             // Round 2 gets its own upload bar and backdrop.
             uploadBarState = nil
+            uploadBytesSent = nil
             fillLight.restore()
         case .extraCheckDone:
             uploadBackdrop = nil

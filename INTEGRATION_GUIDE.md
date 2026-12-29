@@ -218,6 +218,11 @@ results. See "Silent device check (Your KYC)" in the README (SDK 4.13.0+).
   - **Correction**: Users can request re-enrollment if their template is outdated.
 - The SDK includes a privacy manifest (`PrivacyInfo.xcprivacy`) declaring all data collection for App Store compliance.
 
+## Address checks over a few nights
+
+Human at Address can confirm an address in the background over a few nights. It needs Info.plist keys, a launch
+call and App Store privacy answers in your app: see [docs/address-observation](docs/address-observation/README.md).
+
 ## Going to Production
 
 ### Pre-Launch Checklist
@@ -230,7 +235,7 @@ results. See "Silent device check (Your KYC)" in the README (SDK 4.13.0+).
 6. **Handle all decision types**: Ensure your backend handles `approved`, `rejected`, and `manual_review`.
 7. **Set up billing alerts**: Configure the `billing.credits_low` webhook event to get notified when credits are running low.
 8. **Privacy manifest**: Ensure `PrivacyInfo.xcprivacy` is included in your app bundle for App Store submission.
-9. **Info.plist entries**: Confirm `NSCameraUsageDescription` (and `NSMicrophoneUsageDescription` if using audio) are present with user-facing strings.
+9. **Info.plist entries**: Confirm `NSCameraUsageDescription` (and `NSMicrophoneUsageDescription` if using audio) are present with user-facing strings. Add `NSLocationWhenInUseUsageDescription` if your Flows use a location step (see "Location steps" in the README).
 
 ### Environment Comparison
 
