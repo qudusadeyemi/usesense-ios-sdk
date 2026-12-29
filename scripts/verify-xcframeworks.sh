@@ -52,8 +52,10 @@ done
 # with "Unable to find module dependency: 'MediaPipeTasksVision'".
 for slice in ios-arm64 ios-arm64_x86_64-simulator; do
   for m in UseSenseSDK UseSenseAddress UseSenseAR; do
-    if grep -l "MediaPipe" "$DIR/$m.xcframework/$slice/$m.framework/Modules/$m.swiftmodule/"*.swiftinterface >/dev/null 2>&1; then
-      err "$m ($slice) names MediaPipe in its public interface"
+    # Import lines only: the swift-module-flags line lists a module alias for
+    # every module the compiler saw, MediaPipe included, which is harmless.
+    if grep -E '^(@_exported )?import .*MediaPipe' "$DIR/$m.xcframework/$slice/$m.framework/Modules/$m.swiftmodule/"*.swiftinterface >/dev/null 2>&1; then
+      err "$m ($slice) imports MediaPipe in its public interface"
     fi
   done
 done
