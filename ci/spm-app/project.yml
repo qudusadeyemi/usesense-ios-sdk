@@ -1,0 +1,31 @@
+# A customer-shaped app that installs UseSenseSDK through SwiftPM. CI builds it
+# for a device: `xcodebuild test` on the package never embeds the MediaPipe
+# binary targets in an app, so it cannot catch a framework Xcode refuses to
+# embed (mediapipe-0.10.21-1 had no per-slice Info.plist and broke every
+# SwiftPM app build for iPhone).
+name: SPMApp
+options:
+  deploymentTarget:
+    iOS: "15.0"
+packages:
+  UseSense:
+    path: ../..
+targets:
+  SPMApp:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies:
+      - package: UseSense
+        product: UseSenseSDK
+      - package: UseSense
+        product: UseSenseAddress
+      - package: UseSense
+        product: UseSenseAR
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.usesense.ci.spmapp
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: "CI build only"
+        SWIFT_VERSION: "5.0"

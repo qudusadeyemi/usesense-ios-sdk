@@ -7,7 +7,7 @@ import PackageDescription
 // global symbols are the MPP* API (scripts/isolate-mediapipe-symbols.sh), so
 // it cannot clash with an app's own glog, protobuf or TensorFlow Lite.
 // A new MediaPipe build gets a new mediapipe-* release; never re-upload one.
-let mediaPipeRelease = "https://github.com/qudusadeyemi/usesense-ios-sdk/releases/download/mediapipe-0.10.21-1"
+let mediaPipeRelease = "https://github.com/qudusadeyemi/usesense-ios-sdk/releases/download/mediapipe-0.10.21-2"
 
 let package = Package(
     name: "UseSenseSDK",
@@ -38,12 +38,12 @@ let package = Package(
         .binaryTarget(
             name: "MediaPipeTasksVision",
             url: "\(mediaPipeRelease)/MediaPipeTasksVision.xcframework.zip",
-            checksum: "46d7d42fd3356065766152ec126f4e81ff609c9ea79b4b514b97b57038de3ff1"
+            checksum: "e10729ee36589fc3f807ceaa07ccc4977aaca5e381f55d9557142f19deaf650c"
         ),
         .binaryTarget(
             name: "MediaPipeTasksCommon",
             url: "\(mediaPipeRelease)/MediaPipeTasksCommon.xcframework.zip",
-            checksum: "d9b84abbd1a8fbb2769dce512b7bf17928a89fbcb8b68340dad38b9b1726a077"
+            checksum: "1692b1f93f485a63e34d5c9188591f00e5384f527f0e57da46a5c59754eb3560"
         ),
         .target(
             name: "UseSenseSDK",

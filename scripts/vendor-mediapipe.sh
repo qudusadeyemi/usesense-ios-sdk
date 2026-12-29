@@ -149,6 +149,33 @@ echo "==> Isolating MediaPipe symbols (only MPP* stays global)"
 isolate_slice ios-arm64 "$graph_dir/libMediaPipeTasksCommon_device_graph.a" ios iphoneos arm64
 isolate_slice ios-arm64_x86_64-simulator "$graph_dir/libMediaPipeTasksCommon_simulator_graph.a" ios-simulator iphonesimulator arm64 x86_64
 
+# Google's frameworks have no Info.plist of their own. CocoaPods never embeds a
+# static framework, so it did not matter there, but a SwiftPM binary target is
+# embedded (as a stub) and Xcode refuses an app build whose embedded framework
+# has no Info.plist. Write one into every slice.
+while IFS= read -r slice_fw; do
+  name="$(basename "$slice_fw" .framework)"
+  [ -f "$slice_fw/Info.plist" ] && continue
+  cat > "$slice_fw/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyLists-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>${name}</string>
+  <key>CFBundleIdentifier</key><string>com.google.mediapipe.${name}</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>${name}</string>
+  <key>CFBundlePackageType</key><string>FMWK</string>
+  <key>CFBundleShortVersionString</key><string>${MEDIAPIPE_VERSION}</string>
+  <key>CFBundleVersion</key><string>${MEDIAPIPE_VERSION}</string>
+  <key>MinimumOSVersion</key><string>${IOS_DEPLOYMENT_TARGET:-15.0}</string>
+</dict>
+</plist>
+EOF
+  echo "    wrote Info.plist in ${name} ($(basename "$(dirname "$slice_fw")"))"
+done < <(find "$STAGE" -path '*.xcframework/*' -type d -name '*.framework' -maxdepth 3)
+
 # Apache-2.0 requires the upstream LICENSE to travel with the binaries.
 license="$(find "$WORK" -name 'LICENSE' | head -1)"
 if [ -n "$license" ]; then cp "$license" "$STAGE/LICENSE"; fi
@@ -159,10 +186,11 @@ These xcframeworks are Google's MediaPipe Tasks (MediaPipeTasksVision,
 MediaPipeTasksCommon), version ${MEDIAPIPE_VERSION}, redistributed under the
 Apache License 2.0. Modifications: each xcframework's top-level Info.plist
 LibraryPath is corrected ("<NAME>.a" -> "<NAME>.framework") so CocoaPods links
-them as frameworks; and each slice's Vision, Common and graph archives are merged
+them as frameworks; each slice's Vision, Common and graph archives are merged
 into one object (inside MediaPipeTasksVision) whose only global symbols are the
 MPP* API, so MediaPipe's bundled glog, protobuf, absl, OpenCV and TensorFlow Lite
-cannot clash with the host app's. Source: https://github.com/google-ai-edge/mediapipe
+cannot clash with the host app's; and each framework slice gets the Info.plist
+Xcode needs to embed it. Source: https://github.com/google-ai-edge/mediapipe
 EOF
 
 ZIP="$OUT_DIR/UseSenseMediaPipe.xcframeworks.zip"
