@@ -24,55 +24,12 @@ to write in it.
 
 ## Installation
 
-### CocoaPods
+CocoaPods Trunk became read-only on 2 December 2026, so new versions are no
+longer published there. Use Swift Package Manager (recommended), CocoaPods from
+this repository, or the prebuilt XCFrameworks. All three give you on-device
+face mesh with no extra setup.
 
-Add to your Podfile:
-
-```ruby
-pod 'UseSenseSDK', '~> 4.14'
-```
-
-Then run:
-
-```bash
-pod install
-```
-
-Open the `.xcworkspace` file (not `.xcodeproj`).
-
-### On-Device Face Mesh (required for face capture)
-
-Face capture buffers a camera frame only when the on-device face mesh detects a
-face in it, so the face-mesh runtime (Google's MediaPipe) must be linked or the
-liveness step fails with **"No frames captured."** As of **4.4.1 this works out
-of the box**, with no extra setup:
-
-```ruby
-target 'YourApp' do
-  use_frameworks!
-
-  pod 'UseSenseSDK', '~> 4.14'
-end
-```
-
-`UseSenseSDK` depends on `UseSenseMediaPipe`, a companion pod that vendors the
-MediaPipe `Tasks{Vision,Common}` frameworks with Google's broken xcframework
-`Info.plist` already patched (`LibraryPath: <NAME>.a` -> `.framework`). You no
-longer add `MediaPipeTasksVision` or a `pre_install` hook. `UseSenseSDK` is a
-`static_framework`, so it carries MediaPipe's static binaries under a normal
-`use_frameworks!`; no `:linkage => :static` needed.
-
-> Provenance: the patched binaries are produced by `scripts/vendor-mediapipe.sh`
-> at release time and attached to the GitHub Release that `UseSenseMediaPipe.podspec`
-> downloads from. MediaPipe is redistributed under Apache-2.0 (LICENSE bundled);
-> the only change is the `Info.plist` LibraryPath fix.
-
-The SDK still gates the face-mesh code behind `#if canImport(MediaPipeTasksVision)`,
-so SwiftPM/source builds without the binary degrade cleanly (`FaceMeshManager`
-returns `isReady=false`), but note that face capture is non-functional in that
-degraded state, so CocoaPods integrators should keep the dependency.
-
-### Swift Package Manager
+### Swift Package Manager (recommended)
 
 In Xcode: **File > Add Package Dependencies**, enter:
 
@@ -80,19 +37,60 @@ In Xcode: **File > Add Package Dependencies**, enter:
 https://github.com/qudusadeyemi/usesense-ios-sdk.git
 ```
 
-Select version "Up to Next Major" from `4.14.1`.
+Select "Up to Next Major Version" from `4.15.0`, then add the `UseSenseSDK`
+product (and `UseSenseAddress` or `UseSenseAR` only if you use them).
 
-Or add to your `Package.swift`:
+Or in your `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/qudusadeyemi/usesense-ios-sdk.git", from: "4.14.1")
+.package(url: "https://github.com/qudusadeyemi/usesense-ios-sdk.git", from: "4.15.0")
 ```
 
-### Manual Installation
+The package builds the SDK from source and links Google's MediaPipe (face
+mesh) as a prebuilt binary target, patched so its bundled glog, protobuf,
+absl, OpenCV and TensorFlow Lite can never clash with your app's. You add
+nothing for face mesh.
 
-1. Download `UseSenseSDK.xcframework` from the [latest GitHub Release](https://github.com/qudusadeyemi/usesense-ios-sdk/releases/latest)
-2. Drag it into your Xcode project
-3. In your target's **General** tab, ensure it appears under "Frameworks, Libraries, and Embedded Content" set to **Embed & Sign**
+### CocoaPods
+
+Point CocoaPods at this repository's tag (the pods are no longer on Trunk):
+
+```ruby
+target 'YourApp' do
+  use_frameworks!
+
+  pod 'UseSenseSDK', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.15.0'
+  pod 'UseSenseMediaPipe', :podspec => 'https://raw.githubusercontent.com/qudusadeyemi/usesense-ios-sdk/v4.15.0/UseSenseMediaPipe.podspec'
+end
+```
+
+`UseSenseMediaPipe` is the face-mesh runtime (MediaPipe, Apache-2.0, LICENSE
+bundled) with Google's broken xcframework `Info.plist` patched; `UseSenseSDK`
+is a `static_framework`, so it carries it under a normal `use_frameworks!`.
+Both lines must name the same version. Add `UseSenseAddress` or `UseSenseAR`
+the same way as `UseSenseSDK` if you use them.
+
+### Prebuilt XCFrameworks
+
+Each [GitHub Release](https://github.com/qudusadeyemi/usesense-ios-sdk/releases/latest)
+carries `UseSenseSDK.xcframework.zip` (MediaPipe linked in, every resource
+included), `UseSenseAddress.xcframework.zip` and `UseSenseAR.xcframework.zip`,
+with their sha256 in `checksums.txt`. Drag the ones you use into your target
+and set them to **Embed & Sign**. `UseSenseAddress` needs `UseSenseSDK`;
+`UseSenseAR` needs both.
+
+### Flutter and React Native
+
+`usesense_flutter` and `react-native-usesense` ship these XCFrameworks inside
+their packages, pinned by version and sha256, so their iOS installs need
+nothing from CocoaPods Trunk either.
+
+### Face mesh
+
+Face capture buffers a camera frame only when the on-device face mesh detects
+a face in it. Every channel above links it. A build without it (a source build
+with no MediaPipe) compiles, but `FaceMeshManager` reports `isReady=false` and
+the liveness step fails with **"No frames captured."**
 
 ## Quick Start
 
@@ -341,7 +339,7 @@ address still works.
   checkout:
 
   ```ruby
-  pod 'UseSenseAddress', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.14.1'
+  pod 'UseSenseAddress', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.15.0'
   # or
   pod 'UseSenseAddress', :path => '../usesense-ios-sdk'
   ```
@@ -449,7 +447,7 @@ product so the core SDK does not grow and never links ARKit:
   or from a local checkout:
 
   ```ruby
-  pod 'UseSenseAR', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.14.1'
+  pod 'UseSenseAR', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.15.0'
   # or
   pod 'UseSenseAR', :path => '../usesense-ios-sdk'
   ```

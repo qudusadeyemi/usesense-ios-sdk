@@ -4,7 +4,20 @@ All notable changes to the UseSense iOS SDK will be documented in this file.
 
 This project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [4.15.0] - 2026-12-29
+
+### Distribution
+- **No CocoaPods Trunk.** Trunk stopped taking new versions on 2 December
+  2026. Install with Swift Package Manager (recommended), CocoaPods from this
+  repository (`:git`/`:tag`, with `UseSenseMediaPipe` by `:podspec`), the
+  prebuilt XCFrameworks on the GitHub release, or the Flutter and React Native
+  packages, which now carry those XCFrameworks.
+- **SwiftPM links MediaPipe.** Before this, SwiftPM builds had no on-device
+  face mesh, so face capture recorded no frames. MediaPipe now comes as binary
+  targets from the fixed `mediapipe-0.10.21-1` release.
+- **`UseSenseSDK.xcframework` is complete.** It now carries MediaPipe (linked
+  in, only the MPP* symbols global), the fonts and the segmentation model, and
+  every XCFramework carries the release version. A script verifies each one.
 
 ### Changed
 - **Human at Address is an optional module, `UseSenseAddress`.** Every

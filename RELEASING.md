@@ -13,18 +13,39 @@ grep the repository for the old version string:
 | `UseSenseMediaPipe.podspec` | `s.version` (UseSenseSDK depends on the same version) |
 | `UseSenseAddress.podspec` | `s.version` (depends on `UseSenseSDK` of the same version) |
 | `UseSenseAR.podspec` | `s.version` (depends on `UseSenseSDK` and `UseSenseAddress` of the same version) |
-| `XCFrameworkBuild/project.yml`, target `UseSenseSDK` | `CFBundleShortVersionString` and `MARKETING_VERSION` |
-| `XCFrameworkBuild/project.yml`, target `UseSenseAddress` | `CFBundleShortVersionString` and `MARKETING_VERSION` |
-| `XCFrameworkBuild/project.yml`, target `UseSenseAR` | `CFBundleShortVersionString` and `MARKETING_VERSION` |
 | `README.md` | the SwiftPM `from:` version and the `UseSenseAddress` and `UseSenseAR` `:tag` examples |
 | `CHANGELOG.md` | the release heading |
 
-UseSenseAddress and UseSenseAR always carry the core's version: the release
-builds every XCFramework from one tag, and SwiftPM serves every product from
-it. Neither is pushed to CocoaPods Trunk (read-only from 2026-12-02); they
-ship as `UseSenseAddress.xcframework.zip` and `UseSenseAR.xcframework.zip` on
-the GitHub release and as SwiftPM products, and their podspecs are used from
-the repository (`:git`/`:tag` or `:path`).
+The XCFrameworks take their version from `UseSense.version`
+(`scripts/build-xcframeworks.sh` passes it to `XCFrameworkBuild/project.yml`)
+and the build fails when a podspec disagrees with it. UseSenseAddress and
+UseSenseAR always carry the core's version.
+
+## Publishing (no CocoaPods Trunk)
+
+CocoaPods Trunk is read-only from 2026-12-02. Nothing is pushed there.
+
+1. Merge the version bump to `main`.
+2. `gh workflow run release-ios.yml --ref main`. It builds every binary with
+   `scripts/build-xcframeworks.sh` (the same script PR CI runs, which verifies
+   each framework) and creates a **draft** release `v<version>` with the zips
+   and `checksums.txt`. A draft names its tag without creating it, so nobody
+   can install the version yet.
+3. Pin the wrappers to the draft: download its `checksums.txt` and run
+   `python3 scripts/native_pins.py bump --ios <version> --ios-checksums checksums.txt`
+   in `flutter-usesense` and `react-native-usesense`.
+4. Device test (below) with the draft's zips:
+   `gh release download v<version> -D /tmp/rc` then
+   `USESENSE_IOS_FRAMEWORKS=/tmp/rc pod install`. The wrappers check every
+   zip against the pinned sha256, so the test runs the exact bytes that ship.
+5. Publish the draft. That creates the tag (SwiftPM and CocoaPods `:git`/`:tag`
+   resolve it from then on) and makes the zips public.
+6. Release the wrappers; their release jobs bundle the published zips.
+
+Channels: SwiftPM (`Package.swift`, MediaPipe as a binary target from the
+fixed `mediapipe-*` release), CocoaPods from this repository (`:git`/`:tag`,
+`UseSenseMediaPipe` by `:podspec`), the XCFramework zips, and the Flutter and
+React Native packages, which carry the zips.
 
 ## Device test before publishing (required)
 

@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'UseSenseAddress'
-  s.version          = '4.14.1'
+  s.version          = '4.15.0'
   s.summary          = 'Optional Human at Address module for UseSenseSDK.'
   s.description      = <<-DESC
     Human at Address for UseSenseSDK: address capture with region pickers

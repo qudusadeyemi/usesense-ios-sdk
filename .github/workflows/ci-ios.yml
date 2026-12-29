@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [main, master]
+    branches: [main, master, 'feature/**']
   push:
     branches: [main, master]
 
@@ -105,3 +105,24 @@ jobs:
             -scheme UseSenseExample \
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO
+
+  # The binaries the Flutter and React Native wrappers and manual integrators
+  # ship (CocoaPods Trunk is read-only from 2026-12-02). Built by the same
+  # script as the release, then verified (resources, MediaPipe linked in,
+  # versions, module interfaces).
+  xcframeworks:
+    name: Build XCFrameworks
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build and verify
+        run: bash scripts/build-xcframeworks.sh "$PWD/build/release"
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: usesense-ios-xcframeworks
+          path: build/release/
+          retention-days: 14
