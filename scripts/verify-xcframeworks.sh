@@ -27,7 +27,10 @@ for slice in ios-arm64 ios-arm64_x86_64-simulator; do
   defined="$(nm -m "$sdk/UseSenseSDK" 2>/dev/null | grep -v undefined | grep -cF 'OBJC_CLASS_$_MPP' || true)"
   undefined="$(nm -u "$sdk/UseSenseSDK" 2>/dev/null | grep -cF 'OBJC_CLASS_$_MPP' || true)"
   echo "    UseSenseSDK ($slice): $defined MediaPipe classes defined, $undefined undefined"
-  if ! nm -m "$sdk/UseSenseSDK" 2>/dev/null | grep -v undefined | grep -qF 'OBJC_CLASS_$_MPPFaceLandmarker'; then
+  # Counted, not grep -q: with pipefail, grep -q closing the pipe early makes
+  # nm die of SIGPIPE and the check fail on a good framework.
+  landmarker="$(nm -m "$sdk/UseSenseSDK" 2>/dev/null | grep -v undefined | grep -cF 'OBJC_CLASS_$_MPPFaceLandmarker' || true)"
+  if [ "$landmarker" = "0" ]; then
     err "UseSenseSDK ($slice) does not contain MediaPipe (MPPFaceLandmarker)"
   fi
   if [ "$undefined" != "0" ]; then
