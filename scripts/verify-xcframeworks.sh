@@ -46,5 +46,28 @@ for slice in ios-arm64 ios-arm64_x86_64-simulator; do
   done
 done
 
+# An app must be able to import every module with only these frameworks on its
+# search path. A public `import MediaPipeTasksVision` in the SDK put MediaPipe in
+# UseSenseSDK's interface, and every Flutter and React Native app then failed
+# with "Unable to find module dependency: 'MediaPipeTasksVision'".
+for slice in ios-arm64 ios-arm64_x86_64-simulator; do
+  for m in UseSenseSDK UseSenseAddress UseSenseAR; do
+    if grep -l "MediaPipe" "$DIR/$m.xcframework/$slice/$m.framework/Modules/$m.swiftmodule/"*.swiftinterface >/dev/null 2>&1; then
+      err "$m ($slice) names MediaPipe in its public interface"
+    fi
+  done
+done
+probe="$(mktemp -d)"
+printf 'import UseSenseSDK\nimport UseSenseAddress\nimport UseSenseAR\nlet v = UseSense.version\n' > "$probe/probe.swift"
+search=()
+for m in UseSenseSDK UseSenseAddress UseSenseAR; do search+=(-F "$DIR/$m.xcframework/ios-arm64"); done
+if xcrun -sdk iphoneos swiftc -typecheck -target arm64-apple-ios15.0 "${search[@]}" "$probe/probe.swift" 2>"$probe/err.txt"; then
+  echo "    an app can import UseSenseSDK, UseSenseAddress and UseSenseAR from the frameworks alone"
+else
+  cat "$probe/err.txt" >&2
+  err "an app cannot import the frameworks on their own"
+fi
+rm -rf "$probe"
+
 [ "$fail" -eq 0 ] || exit 1
 echo "==> xcframeworks verified ($VERSION)"
