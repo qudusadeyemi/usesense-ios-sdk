@@ -120,6 +120,7 @@ jobs:
       - name: Build and verify
         run: bash scripts/build-xcframeworks.sh "$PWD/build/release"
       - name: Upload
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: usesense-ios-xcframeworks

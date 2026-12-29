@@ -23,10 +23,14 @@ for slice in ios-arm64 ios-arm64_x86_64-simulator; do
     [ -f "$sdk/$f" ] || err "UseSenseSDK ($slice) has no $f"
   done
   # MediaPipe must be defined inside UseSenseSDK, not left for the app to link.
-  if ! nm -m "$sdk/UseSenseSDK" 2>/dev/null | grep -v undefined | grep -q 'OBJC_CLASS_$_MPPFaceLandmarker'; then
+  # -F: in a basic regex BSD grep reads the `$` of OBJC_CLASS_$_ as an anchor.
+  defined="$(nm -m "$sdk/UseSenseSDK" 2>/dev/null | grep -v undefined | grep -cF 'OBJC_CLASS_$_MPP' || true)"
+  undefined="$(nm -u "$sdk/UseSenseSDK" 2>/dev/null | grep -cF 'OBJC_CLASS_$_MPP' || true)"
+  echo "    UseSenseSDK ($slice): $defined MediaPipe classes defined, $undefined undefined"
+  if ! nm -m "$sdk/UseSenseSDK" 2>/dev/null | grep -v undefined | grep -qF 'OBJC_CLASS_$_MPPFaceLandmarker'; then
     err "UseSenseSDK ($slice) does not contain MediaPipe (MPPFaceLandmarker)"
   fi
-  if nm -u "$sdk/UseSenseSDK" 2>/dev/null | grep -q '_OBJC_CLASS_$_MPP'; then
+  if [ "$undefined" != "0" ]; then
     err "UseSenseSDK ($slice) leaves MediaPipe symbols undefined"
   fi
   for m in UseSenseSDK UseSenseAddress UseSenseAR; do

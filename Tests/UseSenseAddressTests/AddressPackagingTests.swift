@@ -41,7 +41,7 @@ final class AddressPackagingTests: XCTestCase {
 
     func testReleaseShipsUseSenseAddressAtTheCoreVersion() throws {
         let workflow = try read(".github/workflows/release-ios.yml")
-        XCTAssertTrue(workflow.contains("-scheme UseSenseAddress"))
+        XCTAssertTrue(try read("scripts/build-xcframeworks.sh").contains("UseSenseSDK UseSenseAddress UseSenseAR"))
         XCTAssertTrue(workflow.contains("build/UseSenseAddress.xcframework.zip"))
         XCTAssertFalse(workflow.contains("pod trunk push UseSenseAddress"))
 
@@ -56,8 +56,12 @@ final class AddressPackagingTests: XCTestCase {
         XCTAssertEqual(version(try read("UseSenseAddress.podspec"), after: "s.version"), core)
         let project = try read("XCFrameworkBuild/project.yml")
         let target = String(project[try XCTUnwrap(project.range(of: "\n  UseSenseAddress:")).lowerBound...])
-        XCTAssertEqual(version(target, after: "CFBundleShortVersionString:"), core)
-        XCTAssertEqual(version(target, after: "MARKETING_VERSION:"), core)
+        // The framework takes the core's version at build time
+        // (scripts/build-xcframeworks.sh exports USESENSE_VERSION from
+        // UseSense.version, and fails when a podspec disagrees).
+        XCTAssertEqual(version(target, after: "CFBundleShortVersionString:"), "${USESENSE_VERSION}")
+        XCTAssertEqual(version(target, after: "MARKETING_VERSION:"), "${USESENSE_VERSION}")
+        XCTAssertTrue(try read("scripts/build-xcframeworks.sh").contains("export USESENSE_VERSION=\"$VERSION\""))
         XCTAssertTrue(try read("RELEASING.md").contains("UseSenseAddress.podspec"))
     }
 
