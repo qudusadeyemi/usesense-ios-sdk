@@ -70,16 +70,31 @@ enum V4UploadClient {
         req.setValue(config.sessionToken, forHTTPHeaderField: "x-session-token")
         req.setValue(config.nonce, forHTTPHeaderField: "x-nonce")
         req.setValue(config.environment, forHTTPHeaderField: "x-environment")
-        req.setValue(UUID().uuidString, forHTTPHeaderField: "x-idempotency-key")
+        // One upload item (UPLOAD-v1): real byte progress, the upload events
+        // (kind `video`), quiet retries and timeouts, and the same
+        // idempotency key on every attempt.
+        let item = await UploadItem(kind: .video)
+        req.setValue(item.id, forHTTPHeaderField: "x-idempotency-key")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        // The engine gives a video max(300 s, bytes at 16 KB/s) in all and
+        // 60 s of no bytes moving (UploadLimits.forItem).
+        req.timeoutInterval = UploadLimits.standard.videoIdleTimeout + 30
         req.httpBody = body
 
-        let (uploadResp, uploadRespObj) = try await URLSession.shared.data(for: req)
-        guard let http = uploadRespObj as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let bodyText = String(data: uploadResp, encoding: .utf8) ?? ""
-            let status = (uploadRespObj as? HTTPURLResponse)?.statusCode ?? -1
-            throw V4UploadError.uploadFailed(status: status, body: bodyText)
+        let uploadResp: Data
+        let http: HTTPURLResponse
+        do {
+            (uploadResp, http, _) = try await FlowsClient.sendUpload(req, item: item, kind: .video, http: URLSessionUploadHTTP.video)
+        } catch {
+            await MainActor.run { item.set(.failed(message: UploadCopyText.failed(item.noun), retryable: true)) }
+            throw V4UploadError.uploadFailed(status: -1, body: (error as? FlowError)?.message ?? error.localizedDescription)
         }
+        guard (200..<300).contains(http.statusCode) else {
+            let bodyText = String(data: uploadResp, encoding: .utf8) ?? ""
+            await MainActor.run { item.set(.failed(message: UploadCopyText.failed(item.noun), retryable: http.statusCode >= 500)) }
+            throw V4UploadError.uploadFailed(status: http.statusCode, body: bodyText)
+        }
+        await MainActor.run { item.markDone() }
 
         // POST /v1/sessions/:id/result
         let resultUrl = URL(string:

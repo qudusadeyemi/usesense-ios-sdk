@@ -4,6 +4,257 @@ All notable changes to the UseSense iOS SDK will be documented in this file.
 
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.15.0] - 2026-12-29
+
+### Distribution
+- **No CocoaPods Trunk.** Trunk stopped taking new versions on 2 December
+  2026. Install with Swift Package Manager (recommended), CocoaPods from this
+  repository (`:git`/`:tag`, with `UseSenseMediaPipe` by `:podspec`), the
+  prebuilt XCFrameworks on the GitHub release, or the Flutter and React Native
+  packages, which now carry those XCFrameworks.
+- **SwiftPM links MediaPipe.** Before this, SwiftPM builds had no on-device
+  face mesh, so face capture recorded no frames. MediaPipe now comes as binary
+  targets from the fixed `mediapipe-0.10.21-1` release.
+- **`UseSenseSDK.xcframework` is complete.** It now carries MediaPipe (linked
+  in, only the MPP* symbols global), the fonts and the segmentation model, and
+  every XCFramework carries the release version. A script verifies each one.
+
+### Changed
+- **Human at Address is an optional module, `UseSenseAddress`.** Every
+  address step (location, address, check-in, door photos, observation
+  setup, agent visit), the progress screen, reminders and background
+  observation moved out of `UseSenseSDK` into the `UseSenseAddress` product
+  (SwiftPM), pod (from this repository) and `UseSenseAddress.xcframework`.
+  The core no longer links CoreLocation or MapKit and announces none of
+  these capabilities unless the module is registered: the server then sends
+  its fallbacks (a plain form for an address). The entry point is
+  `AddressCheck` (`register()`, `configure`, `open`, `status`, `stop`,
+  `clear`, `handle`); `configure` registers the module. The module carries
+  its own privacy manifest (location, fitness, photos, physical address);
+  the core's keeps the face, audio and document photo types. `UseSenseAR`
+  now depends on `UseSenseAddress`, and its `register()` registers the
+  address steps too.
+- **Capture screens read their theme from one observed store** instead of a
+  SwiftUI `@Environment` property in each view. Same theme and the same
+  re-theming on branding or appearance changes; the framework is about 85 KB
+  smaller, because SwiftUI's inlined environment getter put a log string on a
+  16 KB page of its own.
+
+### Added
+- **Agent visit screens, capture kind `visit` (`visit_v1`, Human at Address
+  Phase 3, AV-21).** One screen on the form: the days the person is usually
+  there (several may be ticked), the time of day, a phone number when the
+  run holds none, optional directions, what to expect (ID, never money, a
+  PIN or a code, the description the agent will use) and what booking
+  shares. Booking records `address.agent_visit` through the run's consents
+  route before the answer; "Another way" sends `visit_choice: other` alone.
+  The rebooking screen (`rebooking: true`) has its own words. The screens
+  are announced as `agent_visit_v1` on every host; `visit_v1` keeps its
+  Phase 2 meaning (visit monitoring, with observation only).
+  The phone number goes only to the server and is never logged.
+- **"This is wrong" (Phase 4, 15.5).** On the run's result screen when an
+  address step resolved review or reject, and from a claim's result link:
+  the five explanations and an optional note (500 characters), sent to
+  `POST /v1/sdk/flow-runs/{id}/address/disputes` or, from a link,
+  `POST /v1/address/claims/{id}/disputes`, with the contract's words for
+  201, `dispute_open` and `dispute_limit_reached`.
+- **A claim's links outside a window (Phases 4 and 5).** The progress screen
+  now acts on a claim's address token: NT-REFRESH opens the refresh window
+  (`POST /v1/address/claims/{id}/windows`) and an evidence request a
+  check-in window (`.../check-ins`), each then run as an ordinary check-in
+  window; NT-MOVE-CHECK asks "Still at ...?" and posts the answer to
+  `.../answers`. The exchange's `requested` routes an evidence or dispute
+  link: `check_in` to the claim's check-ins, `which_is_right` to the three
+  answers on `.../answers`, a request no longer open to "Nothing more is
+  needed."; `agent_visit` books from the link (below). The exchange's
+  `subject_address` and `operator_name` are
+  kept with the token so these screens say whose address it is. A claim's
+  link is shown even while a window's token is held; the window stays the
+  one shown next time.
+- **Re-entering the address (API-11).** `re_enter_address`, and "I've
+  moved" on a claim's token, open the address capture screens with the
+  claim's own `profiles` and `regions` reads, then
+  `POST /v1/address/claims/{id}/recapture` with the `address.claim` consent
+  block for the intro just read. The new claim's token is held; its window,
+  when the Flow asks for one, is shown next. Field errors land on their
+  screens.
+- **Proof of address outside a run.** `document` takes a photo (the camera,
+  or photos without one) and sends it, encoded as the run's document
+  upload, to `POST /v1/address/claims/{id}/documents` as multipart with the
+  `address.document` consent parts. Unreadable or incomplete can be tried
+  again.
+- **Change or cancel an agent visit in a run (AV-21 Booked screen).** While
+  a visit is open (`signals.address.visit`), the waiting and result screens
+  offer "Change or cancel the visit": new days and a band on the visit form
+  (`.../address/visits/{id}/availability`) or cancel (`.../cancel`), with
+  words for `visit_already_booked`. Cancelling may still be charged, so it
+  takes one inline confirmation on the same screen.
+- **Agent visit from a link.** An open `agent_visit` request shows the
+  booking form (days from tomorrow, band, phone if new, directions, what to
+  expect and what booking shares) and sends `POST /v1/address/claims/{id}/visits`
+  with the `address.agent_visit` consent block and one Idempotency-Key per
+  answer. A link with `requested.visit_id` or `v=` opens the booked state
+  from `GET .../visits/current` with "Change or cancel" on the claim's
+  routes (new times only while `can_change`). `visit_not_requested`, no
+  current visit, or a request no longer open: "Nothing more is needed."
+- **Copy keys.** Every new string can be overridden through `FlowCopy.help`
+  with the contract's keys (`address.dispute.*`, `address.visit.*`,
+  `address.move.*`, `address.refresh.title`, `address.evidence.check_in`).
+- **Door scan, optional `UseSenseAR` product and pod (Human at Address
+  Phase 2b).** A guided ARKit walk from the street or gate to the door: camera
+  pose at 10 Hz with tracking state and feature count, planes, GPS at 1 Hz
+  (a mocked fix carries no position), heading and pressure, three keyframes
+  (start, path midpoint, door) and a depth summary (LiDAR scene depth when
+  present). Payload, `scan_attestation` with the shared App Attest key through
+  the same serial gate as check-ins and batches, in-run advance and the
+  window's `door-captures` and `frontage-uploads` routes from the progress
+  screen. Answers `accepted`, `rescan`, `replay_suspected` and `photos_only`,
+  with wording for every server message key. Call `UseSenseAR.register()` at
+  launch. Only `UseSenseAR` links ARKit.
+- **Door capture out of a run.** The progress screen offers "Show us your
+  door" when the door is next: frontage photos on the Phase 1 door screens
+  (consent first, multipart `frontage-uploads` with `captureMethod: camera`,
+  the answer to `door-captures`, the server's message key wording), with or
+  without `UseSenseAR`; with it, the scan first when offered and photos after
+  a declined or failed scan. The progress read announces the install's
+  capabilities (`?caps=`), so `door_scan_v1` reaches the server out of a run.
+- **Release:** `UseSenseAR.xcframework` is built and attached next to
+  `UseSenseSDK.xcframework`. `UseSenseAR` is not pushed to CocoaPods Trunk
+  (read-only from 2 December 2026): add it with SwiftPM, the XCFramework, or
+  its podspec from the repository (`:git`/`:tag` or `:path`).
+- **Core: door scan hook.** `door_scan_v1` is announced only with
+  `UseSenseAR` registered on a phone that can scan; the door step offers the
+  scan when the action's `scan` block has retries left and falls back to the
+  Phase 1 photos otherwise. Without `UseSenseAR` nothing changes.
+- **Flows: address steps (`address_capture_v1`).** Country, kind of place, a
+  region picker per level of the country profile (read under the run), typed
+  fields with live hints from the profile's sanity rules (never a block), shop
+  opening hours, and "Are you at this address now?" (default no), whose yes is
+  answered by the existing location step. Typed entry only: map search is not
+  built yet. Always announced.
+- **Flows: check-ins (`check_in_v1`).** Our explanation, a location burst, then
+  the existing selfie; the server decides the result. Announced only with the
+  location and camera purpose strings and a front camera.
+- **Flows: door photos (`door_photo_v1`).** One to three photos from the
+  in-app camera only, with framing guidance and the location accuracy, each
+  tied to readings within 10 seconds of the shutter; 960 px, quality 80, no
+  EXIF, nothing written to disk. Announced only with the camera purpose string
+  and a rear camera. Each photo has its own burst from the shutter (up to 10
+  s). When the camera is refused or unavailable, the step offers to continue
+  without photos and sends `camera_error`.
+- **Consent screens** before any system prompt on these steps, recording
+  `address.claim`, `address.check_in` and `address.door_capture`.
+- **`AddressCheck` (UseSenseAddress), first cut**: `configure`, `status`, `handle(url:)`,
+  `handle(notificationResponse:)`, `open(from:)`, `stop`, and
+  `ObservationStatus`. The token is kept in the Keychain only; the progress
+  screen, "What's collected and how to stop", device-scheduled reminders
+  (first evening, check-in slot; never 21:00 to 07:00) and the
+  `<your scheme>://prompt` link with its one-time code (ignored when the
+  window's token is already held). A check-in can be taken from the progress
+  screen when one is open. No background location.
+- **Your app's own deep-link scheme (source-breaking within this release's
+  address module).** `AddressCheck.configure(apiBaseURL:)` is now
+  `configure(deepLinkScheme:apiBaseURL:)`: pass the scheme your organisation
+  set in Sense and your app registers in its Info.plist. `handle(url:)`
+  accepts only links on that scheme, and the token exchange sends it.
+  The shared `usesense-address` scheme is gone. Fix: add
+  `deepLinkScheme: "<your scheme>"` to the `configure` call and replace the
+  `usesense-address` URL type with your own.
+- **Attested check-ins (D1).** Every check-in carries an App Attest
+  assertion over `"<nonce>|<burst_id>|<session_id>"` with the server's
+  single-use nonce (`checkInConfig.attestation_nonce` in a run, from the
+  check-in init-session out of one; an expired run nonce is replaced by
+  reading the run again). The SDK's own App Attest key is registered once
+  per organisation. When no assertion can be made the check-in is sent
+  without one; it never waits more than 10 seconds for it.
+- **`AddressCheck.clear(completion:)`**: forgets every token, the
+  install's exchange binding and the module's reminders, for sign-out.
+  Nothing is sent to the server.
+- **One token per address check.** A link for another window is kept beside
+  the one shown and the progress screen asks before switching, naming both
+  by area, region and operator (`subject_address`, `operator_name` on the
+  progress response, shown when present). Reminders are cancelled with their
+  token when it is refused, expires or is cleared, and none is planned for
+  after the token expires.
+- New public types: `AddressCaptureSpec`, `CheckInCaptureSpec`,
+  `CheckInCapture` (its `maxBurstMs`), `DoorPhotoCaptureSpec`.
+- **Flows: location steps (the `location` capture kind).** When a Flow asks
+  where the person is now, the runner shows the step's form and takes one
+  location burst alongside it. It samples until the accuracy the step asked
+  for is reached or the server's wait budget (held to 1 to 60 seconds) runs
+  out, keeps its best readings, and sends the most accurate one with its real
+  accuracy. The wire shape is the frozen location capture contract,
+  unchanged. When in use only; no background location. The step never fails
+  the Flow: denied, restricted, Location Services off, an unanswered prompt,
+  approximate-only and no reading in time all submit and move on.
+- **A simulated position is never sent.** If iOS marks any reading as
+  simulated, the step goes up with the typed details only. A position is
+  always sent as not attested, and typed details can never carry a position
+  key.
+- **Photo of the building** on a location step that asks for one
+  (`requireFrontagePhoto`): asked for once on Continue, never a trap.
+- **Capability `location_v1`**, sent in `?caps=` and `client.capabilities`
+  beside `device_signals_v1`, only when the host app has
+  `NSLocationWhenInUseUsageDescription`.
+- **`FlowCopy.location`** (`title`, `subtitle`, `retry`, `frontageLabel`,
+  `frontageHint`, `frontageDone`, `frontageFailed`), the same keys as the web
+  SDK. `retry` is decoded and not used on iOS.
+- New public types for the step: `LocationCaptureSpec`, `LocationFix`,
+  `LocationCapture`, `LocationCaptureState`, `CaptureRung`, and
+  `PendingAction.captureLocation`. `FormModel` gains `title`, `subtitle`,
+  `statusLine`, `statusIsGood`, `secondaryAction` and `secondaryStatus`.
+
+### Changed
+- **Source-breaking for exhaustive switches: `PendingAction.captureAddress`,
+  `.captureCheckIn` and `.captureDoorPhoto`.** Fix: add the three cases (or a
+  `default:`) to any switch over `PendingAction`.
+- **Privacy manifest** also declares `NSPrivacyCollectedDataTypePhysicalAddress`
+  (linked, not tracking, app functionality) for the address step.
+- **Source-breaking for exhaustive switches: `PendingAction.captureLocation`.**
+  `PendingAction` is a public enum with a new case. Code that switches over it
+  without a `default` stops compiling. Fix: add `case .captureLocation:` (or a
+  `default:`) to the switch. Apps that only call `UseSenseFlows.run` are not
+  affected.
+- **Host apps: add `NSLocationWhenInUseUsageDescription`** to use location
+  steps. The SDK now links CoreLocation, and a build that references location
+  APIs without that key may be flagged by App Store Connect. See "Location
+  steps" in the README.
+- **Privacy manifest**: `PrivacyInfo.xcprivacy` now declares precise and
+  coarse location and photos (linked, not tracking, app functionality).
+
+### Fixed
+- **Privacy manifest: face data is declared under a value Apple recognises.**
+  It was declared as `NSPrivacyCollectedDataTypeFaceOrLikenessData`, which is
+  not one of Apple's data types, so a host app's privacy report left the face
+  capture undeclared. It is now `NSPrivacyCollectedDataTypeSensitiveInfo`,
+  Apple's type for biometric data, linked to the user, not used for tracking,
+  for app functionality. Apps that copy the SDK's entries into their App
+  Store privacy answers should list Sensitive Info.
+- **Flows: a form followed by another form, or by any other screen, could
+  leave a blank runner.** The runner kept the first form up, treated it as the
+  next step's, and then dismissed it. The second form's fields never appeared.
+  A form or location screen is now taken down before the next step is shown,
+  and kept only when the same step is shown again after a rejected input.
+- **No time since boot leaves the device.** Apple's required-reason rules for
+  the System Boot Time API (35F9.1) allow it only for measuring time between
+  events on the device; neither the value nor anything derived from it may be
+  sent off the device. The SDK no longer sends `uptime_ms`, and every frame
+  time it uploads (challenge `frame_timestamps`, face mesh `timestamp_ms`,
+  verification package `timestamp`, frames manifest `capture_timestamp_ms`)
+  is now milliseconds since the camera's first frame instead of the camera's
+  boot-relative presentation time. The LiveSense V4 video is written on a
+  timeline that starts at 0. The server already treats these as durations
+  and treats a missing uptime as optional.
+- **No disk space leaves the device.** `storage_available_mb` (free space
+  from a Disk Space required-reason API) is no longer sent: none of that
+  API's allowed reasons permit sending the value off the device, and the SDK
+  has no on-device use for it, so nothing is declared. The server treats it
+  as optional.
+- **Privacy manifest declares the System Boot Time API**
+  (`NSPrivacyAccessedAPICategorySystemBootTime`, reason 35F9.1). The SDK
+  reads the boot clock on device to time capture events and did not declare
+  it.
+
 ## [4.14.1] - 2026-11-21
 
 ### Fixed

@@ -58,7 +58,7 @@ public struct FormField: Sendable, Equatable {
         public let label: String
     }
 
-    static func decode(_ any: Any) -> FormField {
+    @_spi(UseSenseAddress) public static func decode(_ any: Any) -> FormField {
         if let s = any as? String {
             return FormField(key: s, type: .text, label: nil, hint: nil, placeholder: nil,
                              required: true, initial: nil, validators: nil, options: nil, allowedCountries: nil)
@@ -175,6 +175,24 @@ public struct IdTypeSpec: Sendable, Equatable {
     }
 }
 
+/// A document capture asked again (server proof of address, rule 13): what
+/// happened, why and what to do, shown before the camera opens.
+/// `retriesLeft` counts the tries after this one.
+public struct DocumentRetake: Sendable, Equatable {
+    public let reason: String
+    public let title: String
+    public let message: String
+    public let retriesLeft: Int
+
+    static func decode(_ raw: Any?) -> DocumentRetake? {
+        guard let r = raw as? [String: Any],
+              let title = (r["title"] as? String)?.trimmingCharacters(in: .whitespaces), !title.isEmpty,
+              let message = (r["message"] as? String)?.trimmingCharacters(in: .whitespaces), !message.isEmpty
+        else { return nil }
+        return DocumentRetake(reason: (r["reason"] as? String) ?? "unreadable", title: title, message: message, retriesLeft: (r["retriesLeft"] as? Int) ?? 0)
+    }
+}
+
 /// The action the server parked at. The runner reads it and renders the
 /// matching native surface. A kind this SDK version does not know decodes as
 /// `.unsupported` (the rest of the view still decodes) and the runner shows a
@@ -182,9 +200,14 @@ public struct IdTypeSpec: Sendable, Equatable {
 /// See guides/flows/action-contract.mdx.
 public enum PendingAction: Sendable, Equatable {
     case captureFace(toolId: String?)
-    case captureDocument(category: String, documentTypes: [String], issuingCountries: [String], camera: String?, captureMethods: [String])
+    case captureDocument(category: String, documentTypes: [String], issuingCountries: [String], camera: String?, captureMethods: [String], retake: DocumentRetake? = nil)
     case captureForm(fields: [FormField])
     case captureIdNumber(idTypes: [IdTypeSpec])
+    /// A step an optional module renders (`FlowStepExtension`): `kind` is
+    /// `capture:<variant>` or a top-level kind, `action` the raw action as
+    /// JSON. Decoded only when a registered extension claims the kind;
+    /// otherwise the action is `.unsupported`, as for any unknown kind.
+    case extended(kind: String, action: Data)
     /// Device Trust with no camera: post the device's signals with `nonce`.
     case captureDevice(toolId: String?, nonce: String?)
     case info(InfoAction)
@@ -229,12 +252,17 @@ public enum PendingAction: Sendable, Equatable {
                 return .captureFace(toolId: raw["toolId"] as? String)
             case "document":
                 let category = (raw["documentCategory"] as? String) ?? "identity"
-                let types = (raw["documentTypes"] as? [String]) ?? []
+                // `documentType`: the one document already chosen (server
+                // proof of address), read as a one-type list, so it titles the
+                // primer and never shows a picker.
+                let listed = (raw["documentTypes"] as? [String]) ?? []
+                let single = (raw["documentType"] as? String).map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+                let types = listed.isEmpty && !single.isEmpty ? [single] : listed
                 let countries = (raw["issuingCountries"] as? [String]) ?? []
                 let camera = raw["camera"] as? String
                 let methodsRaw = (raw["captureMethods"] as? [String]) ?? []
                 let methods = methodsRaw.isEmpty ? ["camera", "upload"] : methodsRaw
-                return .captureDocument(category: category, documentTypes: types, issuingCountries: countries, camera: camera, captureMethods: methods)
+                return .captureDocument(category: category, documentTypes: types, issuingCountries: countries, camera: camera, captureMethods: methods, retake: DocumentRetake.decode(raw["retake"]))
             case "form":
                 let rawFields = raw["fields"] as? [Any] ?? []
                 return .captureForm(fields: rawFields.map(FormField.decode))
@@ -244,6 +272,7 @@ public enum PendingAction: Sendable, Equatable {
             case "device":
                 return .captureDevice(toolId: raw["toolId"] as? String, nonce: raw["nonce"] as? String)
             default:
+                if let extended = extended("capture:\(capture)", raw) { return extended }
                 throw FlowError(code: .unsupportedAction, message: "Unknown capture variant: \(capture)")
             }
         case "info":
@@ -256,8 +285,16 @@ public enum PendingAction: Sendable, Equatable {
         case "await_review":
             return .awaitReview(stepId: raw["stepId"] as? String, instructions: raw["instructions"] as? String)
         default:
+            if let extended = extended(kind, raw) { return extended }
             throw FlowError(code: .unsupportedAction, message: "Unknown pendingAction.kind: \(kind)")
         }
+    }
+
+    /// `.extended` when a registered `FlowStepExtension` renders `kind`.
+    private static func extended(_ kind: String, _ raw: [String: Any]) -> PendingAction? {
+        guard FlowStepExtensions.renders(kind),
+              let data = try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys]) else { return nil }
+        return .extended(kind: kind, action: data)
     }
 }
 
@@ -308,6 +345,9 @@ public struct FlowRunView {
     public let environment: String
     public let pendingAction: PendingAction?
     public let branding: Branding?
+    /// The whole response, for an optional module's own top-level fields
+    /// (`FlowStepExtension`).
+    @_spi(UseSenseAddress) public internal(set) var json: [String: Any] = [:]
 
     /// The dashboard branding layer for the run. Every field is optional: a
     /// value the operator never configured is nil, never a built-in default
@@ -352,7 +392,9 @@ public struct FlowRunView {
                 copy: b.copy
             )
         }
-        return FlowRunView(id: id, state: state, outcome: outcome, cursorStepId: cursor, environment: environment, pendingAction: action, branding: branding)
+        var view = FlowRunView(id: id, state: state, outcome: outcome, cursorStepId: cursor, environment: environment, pendingAction: action, branding: branding)
+        view.json = root
+        return view
     }
 }
 
@@ -402,6 +444,19 @@ public struct FlowRunResult: Sendable, Equatable {
     public let flowRunId: String
     public let state: FlowRunState
     public let outcome: FlowOutcome?
+    /// True when the run handed back after background observation setup
+    /// (HaA SDK-39): state `pending`, the server's outcome
+    /// `awaiting_observation`. The check goes on over the next few nights;
+    /// `AddressCheck.status()` and `open(from:)` (UseSenseAddress) show its
+    /// progress.
+    public var awaitingObservation: Bool = false
+
+    @_spi(UseSenseAddress) public init(flowRunId: String, state: FlowRunState, outcome: FlowOutcome?, awaitingObservation: Bool = false) {
+        self.flowRunId = flowRunId
+        self.state = state
+        self.outcome = outcome
+        self.awaitingObservation = awaitingObservation
+    }
 }
 
 /// Options for `UseSenseFlows.run(...)`. flowRunId + sdkToken come from the

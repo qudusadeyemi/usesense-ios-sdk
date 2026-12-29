@@ -33,6 +33,11 @@ public final class VideoEncoder {
     private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var tempURL: URL?
     private var sessionStarted = false
+    /// The first frame's source time. Camera presentation times are on the
+    /// host clock (seconds since boot); the MP4 is written on a timeline that
+    /// starts at 0 so the uploaded file carries no boot-relative time
+    /// (System Boot Time rules, 35F9.1).
+    private var timeOrigin: CMTime?
 
     public init(
         width: Int = 1280,
@@ -94,18 +99,30 @@ public final class VideoEncoder {
         }
     }
 
-    /// Append a pixel buffer. Caller provides the monotonic presentation time.
+    /// Append a pixel buffer. Caller provides the monotonic presentation time;
+    /// it is written relative to the first frame's (the file starts at 0).
     public func appendPixelBuffer(_ buffer: CVPixelBuffer, at time: CMTime) throws {
         guard let writer = writer, let adaptor = adaptor, let input = videoInput else {
             throw VideoEncoderError.notStarted
         }
+        let origin = timeOrigin ?? time
+        timeOrigin = origin
+        let relative = Self.relativeTime(time, origin: origin)
         if !sessionStarted {
-            writer.startSession(atSourceTime: time)
+            writer.startSession(atSourceTime: relative)
             sessionStarted = true
         }
         if input.isReadyForMoreMediaData {
-            adaptor.append(buffer, withPresentationTime: time)
+            adaptor.append(buffer, withPresentationTime: relative)
         }
+    }
+
+    /// `time` measured from `origin` (never negative): a duration, safe to
+    /// write into an uploaded file.
+    static func relativeTime(_ time: CMTime, origin: CMTime) -> CMTime {
+        guard time.isValid, origin.isValid else { return .zero }
+        let d = CMTimeSubtract(time, origin)
+        return CMTimeCompare(d, .zero) < 0 ? .zero : d
     }
 
     /// Finish the writer and return the MP4 bytes. Cleans up the temp file.
