@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'UseSenseAR'
-  s.version          = '4.14.1'
+  s.version          = '4.15.0'
   s.summary          = 'Optional AR door scan for UseSenseSDK (Human at Address).'
   s.description      = <<-DESC
     The guided door scan for Human at Address: a short ARKit walk from the
