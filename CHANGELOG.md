@@ -14,7 +14,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
   packages, which now carry those XCFrameworks.
 - **SwiftPM links MediaPipe.** Before this, SwiftPM builds had no on-device
   face mesh, so face capture recorded no frames. MediaPipe now comes as binary
-  targets from the fixed `mediapipe-0.10.21-1` release.
+  targets from the fixed `mediapipe-0.10.21-2` release.
 - **`UseSenseSDK.xcframework` is complete.** It now carries MediaPipe (linked
   in, only the MPP* symbols global), the fonts and the segmentation model, and
   every XCFramework carries the release version. A script verifies each one.

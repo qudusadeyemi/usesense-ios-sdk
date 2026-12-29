@@ -4,7 +4,14 @@ import UIKit
 import Foundation
 
 #if canImport(MediaPipeTasksVision)
-import MediaPipeTasksVision
+// Not part of the public interface: the prebuilt UseSenseSDK.xcframework links
+// MediaPipe in but does not ship its module, so a public import would make
+// every app that imports UseSenseSDK look for MediaPipeTasksVision and fail.
+#if compiler(>=6.0)
+internal import MediaPipeTasksVision
+#else
+@_implementationOnly import MediaPipeTasksVision
+#endif
 #endif
 
 /// Per-frame face mesh data extracted from MediaPipe FaceLandmarker.
