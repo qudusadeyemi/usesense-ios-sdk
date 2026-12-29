@@ -1,12 +1,13 @@
 name: Release
 
-# Triggered automatically by pushing a `v*` tag (e.g. `v4.4.0`).
-# Also runnable manually via `gh workflow run release-ios.yml --ref <tag>`.
+# Run from main once the version bump is merged:
+#   gh workflow run release-ios.yml --ref main
+# It builds every binary and creates a DRAFT release v<UseSense.version>. The
+# draft does not create the tag. Device test the candidate from the draft's
+# zips (RELEASING.md), then publish the draft: that creates the tag (SwiftPM,
+# CocoaPods :git/:tag) and makes the tested zips public. Pushing a v* tag
+# still runs it, for a tag made by hand.
 #
-# Publish order matters: UseSenseSDK now depends on UseSenseMediaPipe (the
-# vendored, Info.plist-patched MediaPipe frameworks), and UseSenseMediaPipe's
-# podspec downloads its binaries from THIS tag's GitHub Release. So the pipeline
-# is strictly sequenced:
 #   build (scripts/build-xcframeworks.sh, which verifies every framework)
 #     ->  create-release (attaches every zip and checksums.txt)
 #
@@ -38,15 +39,19 @@ jobs:
   build:
     name: Build XCFrameworks
     runs-on: macos-15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Check the tag matches the SDK version
+        id: version
         run: |
           VER=$(sed -nE 's/.*public static let version = "([^"]+)".*/\1/p' Sources/UseSense/UseSense.swift)
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "v$VER" != "$TAG" ]; then
             echo "::error::tag $TAG does not match UseSense.version $VER"; exit 1
           fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build and verify
@@ -74,6 +79,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: true
+          # Run from main by workflow_dispatch: a draft names its tag but does
+          # not create it, so SwiftPM cannot resolve v<version> until the draft
+          # is published after the device test.
+          tag_name: v${{ needs.build.outputs.version }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |
             build/UseSenseSDK.xcframework.zip
