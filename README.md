@@ -15,8 +15,8 @@ Native iOS SDK for human presence verification. Verify real humans, detect deepf
 | Key | When it is needed |
 |---|---|
 | `NSCameraUsageDescription` | Always. Face and document capture, the optional photo of the building on a location step, check-ins and door photos. |
-| `NSLocationWhenInUseUsageDescription` | To use location steps and check-ins in a Flow. See below before you leave it out. |
-| A URL type with your app's own scheme (for example `acmebank`) | To open address check prompts from a message (the address module). The same scheme you pass to `UseSenseAddress.configure(deepLinkScheme:)`. |
+| `NSLocationWhenInUseUsageDescription` | With the optional `UseSenseAddress` module: location steps and check-ins in a Flow. See below before you leave it out. |
+| A URL type with your app's own scheme (for example `acmebank`) | With `UseSenseAddress`: to open address check prompts from a message. The same scheme you pass to `AddressCheck.configure(deepLinkScheme:)`. |
 | `NSMotionUsageDescription` | With the optional `UseSenseAR` door scan: the barometer reading taken while the person walks to the door. Without it the scan still runs and sends no pressure. |
 
 See [Location steps](#location-steps) for what the location key does and what
@@ -24,55 +24,12 @@ to write in it.
 
 ## Installation
 
-### CocoaPods
+CocoaPods Trunk became read-only on 2 December 2026, so new versions are no
+longer published there. Use Swift Package Manager (recommended), CocoaPods from
+this repository, or the prebuilt XCFrameworks. All three give you on-device
+face mesh with no extra setup.
 
-Add to your Podfile:
-
-```ruby
-pod 'UseSenseSDK', '~> 4.14'
-```
-
-Then run:
-
-```bash
-pod install
-```
-
-Open the `.xcworkspace` file (not `.xcodeproj`).
-
-### On-Device Face Mesh (required for face capture)
-
-Face capture buffers a camera frame only when the on-device face mesh detects a
-face in it, so the face-mesh runtime (Google's MediaPipe) must be linked or the
-liveness step fails with **"No frames captured."** As of **4.4.1 this works out
-of the box**, with no extra setup:
-
-```ruby
-target 'YourApp' do
-  use_frameworks!
-
-  pod 'UseSenseSDK', '~> 4.14'
-end
-```
-
-`UseSenseSDK` depends on `UseSenseMediaPipe`, a companion pod that vendors the
-MediaPipe `Tasks{Vision,Common}` frameworks with Google's broken xcframework
-`Info.plist` already patched (`LibraryPath: <NAME>.a` -> `.framework`). You no
-longer add `MediaPipeTasksVision` or a `pre_install` hook. `UseSenseSDK` is a
-`static_framework`, so it carries MediaPipe's static binaries under a normal
-`use_frameworks!`; no `:linkage => :static` needed.
-
-> Provenance: the patched binaries are produced by `scripts/vendor-mediapipe.sh`
-> at release time and attached to the GitHub Release that `UseSenseMediaPipe.podspec`
-> downloads from. MediaPipe is redistributed under Apache-2.0 (LICENSE bundled);
-> the only change is the `Info.plist` LibraryPath fix.
-
-The SDK still gates the face-mesh code behind `#if canImport(MediaPipeTasksVision)`,
-so SwiftPM/source builds without the binary degrade cleanly (`FaceMeshManager`
-returns `isReady=false`), but note that face capture is non-functional in that
-degraded state, so CocoaPods integrators should keep the dependency.
-
-### Swift Package Manager
+### Swift Package Manager (recommended)
 
 In Xcode: **File > Add Package Dependencies**, enter:
 
@@ -80,19 +37,60 @@ In Xcode: **File > Add Package Dependencies**, enter:
 https://github.com/qudusadeyemi/usesense-ios-sdk.git
 ```
 
-Select version "Up to Next Major" from `4.14.1`.
+Select "Up to Next Major Version" from `4.15.0`, then add the `UseSenseSDK`
+product (and `UseSenseAddress` or `UseSenseAR` only if you use them).
 
-Or add to your `Package.swift`:
+Or in your `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/qudusadeyemi/usesense-ios-sdk.git", from: "4.14.1")
+.package(url: "https://github.com/qudusadeyemi/usesense-ios-sdk.git", from: "4.15.0")
 ```
 
-### Manual Installation
+The package builds the SDK from source and links Google's MediaPipe (face
+mesh) as a prebuilt binary target, patched so its bundled glog, protobuf,
+absl, OpenCV and TensorFlow Lite can never clash with your app's. You add
+nothing for face mesh.
 
-1. Download `UseSenseSDK.xcframework` from the [latest GitHub Release](https://github.com/qudusadeyemi/usesense-ios-sdk/releases/latest)
-2. Drag it into your Xcode project
-3. In your target's **General** tab, ensure it appears under "Frameworks, Libraries, and Embedded Content" set to **Embed & Sign**
+### CocoaPods
+
+Point CocoaPods at this repository's tag (the pods are no longer on Trunk):
+
+```ruby
+target 'YourApp' do
+  use_frameworks!
+
+  pod 'UseSenseSDK', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.15.0'
+  pod 'UseSenseMediaPipe', :podspec => 'https://raw.githubusercontent.com/qudusadeyemi/usesense-ios-sdk/v4.15.0/UseSenseMediaPipe.podspec'
+end
+```
+
+`UseSenseMediaPipe` is the face-mesh runtime (MediaPipe, Apache-2.0, LICENSE
+bundled) with Google's broken xcframework `Info.plist` patched; `UseSenseSDK`
+is a `static_framework`, so it carries it under a normal `use_frameworks!`.
+Both lines must name the same version. Add `UseSenseAddress` or `UseSenseAR`
+the same way as `UseSenseSDK` if you use them.
+
+### Prebuilt XCFrameworks
+
+Each [GitHub Release](https://github.com/qudusadeyemi/usesense-ios-sdk/releases/latest)
+carries `UseSenseSDK.xcframework.zip` (MediaPipe linked in, every resource
+included), `UseSenseAddress.xcframework.zip` and `UseSenseAR.xcframework.zip`,
+with their sha256 in `checksums.txt`. Drag the ones you use into your target
+and set them to **Embed & Sign**. `UseSenseAddress` needs `UseSenseSDK`;
+`UseSenseAR` needs both.
+
+### Flutter and React Native
+
+`usesense_flutter` and `react-native-usesense` ship these XCFrameworks inside
+their packages, pinned by version and sha256, so their iOS installs need
+nothing from CocoaPods Trunk either.
+
+### Face mesh
+
+Face capture buffers a camera frame only when the on-device face mesh detects
+a face in it. Every channel above links it. A build without it (a source build
+with no MediaPipe) compiles, but `FaceMeshManager` reports `isReady=false` and
+the liveness step fails with **"No frames captured."**
 
 ## Quick Start
 
@@ -322,9 +320,45 @@ The client result is for your UI only. Decide on your server, from the `flow_run
 | `.unsupportedAction` | The Flow uses a step this SDK version cannot show; upgrade the SDK. |
 | `.cancelled`, `.invalidInput`, `.unknown` | `.invalidInput` is shown inline by the runner; treat the rest as a failed attempt. |
 
+### Human at Address (optional `UseSenseAddress`)
+
+The address steps below (location, address, check-in, door photos, agent
+visits and the background check over a few nights) ship as a separate
+product, `UseSenseAddress`, so an app that does not verify addresses never
+adds or links them (CoreLocation, MapKit, BackgroundTasks,
+UserNotifications). Without it the SDK announces none of these steps, and the
+server sends its fallback instead: a plain form for an address, so a typed
+address still works.
+
+- Swift Package Manager: add the `UseSenseAddress` product from this package
+  as well as `UseSenseSDK`.
+- XCFramework: add `UseSenseAddress.xcframework` from the same GitHub release
+  as `UseSenseSDK.xcframework`, embedded next to it.
+- CocoaPods: like `UseSenseAR`, `UseSenseAddress` is not on CocoaPods Trunk.
+  Take its podspec from this repository at the release tag, or from a local
+  checkout:
+
+  ```ruby
+  pod 'UseSenseAddress', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.15.0'
+  # or
+  pod 'UseSenseAddress', :path => '../usesense-ios-sdk'
+  ```
+
+Register it once at launch, before the first Flow run:
+
+```swift
+import UseSenseAddress
+
+AddressCheck.register()
+```
+
+`AddressCheck.configure(...)` (the background check, below) registers it
+too. The module carries its own privacy manifest (precise and coarse
+location, fitness, photos and the physical address).
+
 ### Location steps
 
-A Flow can ask where the person is right now (a location step). The SDK then
+With `UseSenseAddress` registered, a Flow can ask where the person is right now (a location step). The SDK then
 shows a short form, takes one location burst while the person fills it in, and
 sends the best position it got with its real accuracy.
 
@@ -343,10 +377,10 @@ no `NSLocationTemporaryUsageDescriptionDictionary`, no extra dependency.
   location (capability `location_v1`) only when the key is present. Without it
   the server does not send a location step to this app, and the SDK never asks
   iOS for location.
-- **App Store review.** From this version the SDK links CoreLocation. A build
-  that references location APIs without the key may be flagged by App Store
+- **App Store review.** `UseSenseAddress` links CoreLocation. A build that
+  references location APIs without the key may be flagged by App Store
   Connect (ITMS-90683), whether or not your Flows use a location step. Adding
-  the key avoids that.
+  the key avoids that. The core `UseSenseSDK` does not link CoreLocation.
 - **When in use only.** The SDK calls `requestWhenInUseAuthorization` and
   nothing else. It never asks for Always or background location, and it does
   not ask for temporary full accuracy.
@@ -377,14 +411,15 @@ asks for it once. A second Continue goes on without it. The photo is taken
 with the rear camera (or picked from the library when there is no camera), so
 `NSCameraUsageDescription` applies.
 
-**Privacy.** The SDK's `PrivacyInfo.xcprivacy` declares precise and coarse
-location and photos, linked to the user, not used for tracking, for app
+**Privacy.** `UseSenseAddress`'s `PrivacyInfo.xcprivacy` declares precise and
+coarse location and photos, linked to the user, not used for tracking, for app
 functionality.
 
 ### Address, check-in and door photo steps
 
-Three more Flow steps for confirming an address. Each is announced to the
-server only when it can work in your app, so a Flow never sends this app a
+Three more Flow steps for confirming an address, from `UseSenseAddress`. Each
+is announced to the server only when the module is registered and the step can
+work in your app, so a Flow never sends this app a
 step it cannot show; the server sends its fallback instead.
 
 | Step | Capability | Announced when | What the person does |
@@ -403,28 +438,32 @@ the door instead of taking frontage photos. The scan ships as a separate
 product so the core SDK does not grow and never links ARKit:
 
 - Swift Package Manager (recommended): add the `UseSenseAR` product from this
-  package as well as `UseSenseSDK`.
+  package as well as `UseSenseSDK` and `UseSenseAddress`.
 - XCFramework: add `UseSenseAR.xcframework` from the same GitHub release as
-  `UseSenseSDK.xcframework`, embedded next to it.
+  `UseSenseSDK.xcframework` and `UseSenseAddress.xcframework`, embedded next
+  to them.
 - CocoaPods: `UseSenseAR` is not on CocoaPods Trunk (Trunk is read-only from
   2 December 2026). Take its podspec from this repository at the release tag,
   or from a local checkout:
 
   ```ruby
-  pod 'UseSenseAR', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.14.1'
+  pod 'UseSenseAR', :git => 'https://github.com/qudusadeyemi/usesense-ios-sdk.git', :tag => 'v4.15.0'
   # or
   pod 'UseSenseAR', :path => '../usesense-ios-sdk'
   ```
 
-  It depends on `UseSenseSDK` of the same version; declare `UseSenseSDK` from
-  the same `:git`/`:tag` (or `:path`) if that version is not on Trunk.
+  It depends on `UseSenseSDK` and `UseSenseAddress` of the same version;
+  declare them from the same `:git`/`:tag` (or `:path`) if that version is not
+  on Trunk.
 
-Register it once at launch, next to `UseSenseAddress.configure`:
+Register it once at launch, next to `AddressCheck.configure` (it registers
+the address steps too):
 
 ```swift
+import UseSenseAddress
 import UseSenseAR
 
-UseSenseAddress.configure(launchOptions: launchOptions, deepLinkScheme: "acmebank")
+AddressCheck.configure(launchOptions: launchOptions, deepLinkScheme: "acmebank")
 UseSenseAR.register()
 ```
 
@@ -439,7 +478,7 @@ if the app is left. Three photos taken on the way (960 px, quality 80, no
 EXIF) and the path are sent; no video leaves the phone. `UseSenseAR` carries
 its own privacy manifest and reads no required-reason API.
 
-Out of a run, the progress screen (`UseSenseAddress.open(from:)`) offers
+Out of a run, the progress screen (`AddressCheck.open(from:)`) offers
 "Show us your door" when the door capture is the next action: the scan when
 `UseSenseAR` is registered and the server offers it, and frontage photos
 (one to three from the in-app camera) otherwise, or when the scan is
@@ -447,25 +486,25 @@ declined or fails. Photos need no extra module.
 
 ### Address module (first cut)
 
-`UseSenseAddress` keeps the address check's token in the Keychain, shows the
+`AddressCheck` (in `UseSenseAddress`) keeps the address check's token in the Keychain, shows the
 progress screen, schedules reminders on the device, and opens prompts. It does
 not collect location in the background in this release.
 
 ```swift
 // application(_:didFinishLaunchingWithOptions:)
-UseSenseAddress.configure(deepLinkScheme: "acmebank")   // your app's own scheme
+AddressCheck.configure(deepLinkScheme: "acmebank")   // your app's own scheme
 
 // When a URL opens your app:
-if UseSenseAddress.handle(url: url) { UseSenseAddress.open(from: rootViewController) }
+if AddressCheck.handle(url: url) { AddressCheck.open(from: rootViewController) }
 
 // UNUserNotificationCenterDelegate, userNotificationCenter(_:didReceive:withCompletionHandler:):
-if UseSenseAddress.handle(notificationResponse: response) { UseSenseAddress.open(from: rootViewController) }
+if AddressCheck.handle(notificationResponse: response) { AddressCheck.open(from: rootViewController) }
 
-UseSenseAddress.status()   // window id, claim id and expiry, from the Keychain
-UseSenseAddress.stop()     // the person stops the check; reminders are cancelled
+AddressCheck.status()   // window id, claim id and expiry, from the Keychain
+AddressCheck.stop()     // the person stops the check; reminders are cancelled
 
 // When the person signs out of your app:
-UseSenseAddress.clear()    // every token, the install's link binding, the SDK's reminders
+AddressCheck.clear()    // every token, the install's link binding, the SDK's reminders
 ```
 
 - Call `clear()` on sign-out, so the next person on this phone cannot open

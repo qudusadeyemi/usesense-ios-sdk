@@ -38,6 +38,10 @@ settings:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     BUILD_LIBRARY_FOR_DISTRIBUTION: YES
+    # UseSenseAR declares `public enum UseSenseAR`; without aliasing, the
+    # emitted .swiftinterface reads `UseSenseAR.X` as the enum, not the
+    # module, and the interface fails to compile in the integrator's Xcode.
+    OTHER_SWIFT_FLAGS: "$(inherited) -Xfrontend -alias-module-names-in-module-interface"
     SKIP_INSTALL: NO
     DEFINES_MODULE: YES
     CODE_SIGNING_ALLOWED: NO
@@ -56,7 +60,7 @@ targets:
         CFBundleIdentifier: ai.usesense.sdk
         CFBundleName: UseSenseSDK
         CFBundleDisplayName: UseSenseSDK
-        CFBundleShortVersionString: "4.4.1"
+        CFBundleShortVersionString: "${USESENSE_VERSION}"
         CFBundleVersion: "1"
         CFBundlePackageType: FMWK
         CFBundleExecutable: UseSenseSDK
@@ -77,12 +81,88 @@ targets:
         buildPhase: resources
       - path: ../Sources/UseSense/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: ../Sources/UseSense/Resources/selfie_multiclass_256x256.tflite
+        buildPhase: resources
+      # Fonts land at the framework root; UseSenseFonts falls back from the
+      # Fonts/ subdirectory to the root.
+      - path: ../Sources/UseSense/Resources/Fonts
+        buildPhase: resources
+        excludes:
+          - "*.txt"
+    # On-device face mesh: the patched, symbol-isolated MediaPipe frameworks
+    # from scripts/vendor-mediapipe.sh (MEDIAPIPE_DIR, set by
+    # scripts/build-xcframeworks.sh). They are static, so they link INTO
+    # UseSenseSDK.framework and the integrator adds nothing for face mesh.
+    dependencies:
+      - framework: ${MEDIAPIPE_DIR}/MediaPipeTasksVision.xcframework
+        embed: false
+      - framework: ${MEDIAPIPE_DIR}/MediaPipeTasksCommon.xcframework
+        embed: false
     settings:
       base:
+        # What MediaPipe needs from the system (as UseSenseMediaPipe.podspec).
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lc++"
+          - "-framework Accelerate"
+          - "-framework CoreMedia"
+          - "-framework CoreVideo"
+          - "-framework CoreImage"
+          - "-framework QuartzCore"
+          - "-framework AVFoundation"
+          - "-weak_framework AssetsLibrary"
         PRODUCT_NAME: UseSenseSDK
         PRODUCT_MODULE_NAME: UseSenseSDK
         PRODUCT_BUNDLE_IDENTIFIER: ai.usesense.sdk
-        MARKETING_VERSION: "4.14.0"
+        MARKETING_VERSION: "${USESENSE_VERSION}"
+        CURRENT_PROJECT_VERSION: "1"
+        INSTALL_PATH: "/Library/Frameworks"
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+
+  # Optional Human at Address (UseSenseAddress): address capture, check-ins,
+  # door photos, visits and background observation. The only framework that
+  # links CoreLocation, MapKit, BackgroundTasks and UserNotifications.
+  # Shipped as UseSenseAddress.xcframework next to UseSenseSDK's; an app that
+  # adds it also embeds UseSenseSDK.framework.
+  UseSenseAddress:
+    type: framework
+    platform: iOS
+    info:
+      path: Generated/UseSenseAddress-Info.plist
+      properties:
+        CFBundleIdentifier: ai.usesense.address
+        CFBundleName: UseSenseAddress
+        CFBundleDisplayName: UseSenseAddress
+        CFBundleShortVersionString: "${USESENSE_VERSION}"
+        CFBundleVersion: "1"
+        CFBundlePackageType: FMWK
+        CFBundleExecutable: UseSenseAddress
+        CFBundleInfoDictionaryVersion: "6.0"
+        NSHumanReadableCopyright: "Copyright © 2026 UseSense. All rights reserved."
+        MinimumOSVersion: "15.0"
+    sources:
+      - path: ../Sources/UseSenseAddress
+        excludes:
+          - "Resources/**"
+      - path: ../Sources/UseSenseAddress/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    dependencies:
+      - target: UseSenseSDK
+        embed: false
+      - sdk: CoreLocation.framework
+      - sdk: MapKit.framework
+      - sdk: BackgroundTasks.framework
+      - sdk: UserNotifications.framework
+      - sdk: libsqlite3.tbd
+    settings:
+      base:
+        PRODUCT_NAME: UseSenseAddress
+        PRODUCT_MODULE_NAME: UseSenseAddress
+        PRODUCT_BUNDLE_IDENTIFIER: ai.usesense.address
+        MARKETING_VERSION: "${USESENSE_VERSION}"
         CURRENT_PROJECT_VERSION: "1"
         INSTALL_PATH: "/Library/Frameworks"
         DYLIB_INSTALL_NAME_BASE: "@rpath"
@@ -92,7 +172,8 @@ targets:
 
   # Optional door scan (Human at Address Phase 2b): the only framework that
   # links ARKit. Shipped as UseSenseAR.xcframework next to UseSenseSDK's; an
-  # app that adds it also embeds UseSenseSDK.framework.
+  # app that adds it also embeds UseSenseSDK.framework and
+  # UseSenseAddress.framework.
   UseSenseAR:
     type: framework
     platform: iOS
@@ -102,7 +183,7 @@ targets:
         CFBundleIdentifier: ai.usesense.ar
         CFBundleName: UseSenseAR
         CFBundleDisplayName: UseSenseAR
-        CFBundleShortVersionString: "4.14.1"
+        CFBundleShortVersionString: "${USESENSE_VERSION}"
         CFBundleVersion: "1"
         CFBundlePackageType: FMWK
         CFBundleExecutable: UseSenseAR
@@ -118,13 +199,15 @@ targets:
     dependencies:
       - target: UseSenseSDK
         embed: false
+      - target: UseSenseAddress
+        embed: false
       - sdk: ARKit.framework
     settings:
       base:
         PRODUCT_NAME: UseSenseAR
         PRODUCT_MODULE_NAME: UseSenseAR
         PRODUCT_BUNDLE_IDENTIFIER: ai.usesense.ar
-        MARKETING_VERSION: "4.14.1"
+        MARKETING_VERSION: "${USESENSE_VERSION}"
         CURRENT_PROJECT_VERSION: "1"
         INSTALL_PATH: "/Library/Frameworks"
         DYLIB_INSTALL_NAME_BASE: "@rpath"

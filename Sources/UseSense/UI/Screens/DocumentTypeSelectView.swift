@@ -29,6 +29,8 @@ public struct DocumentTypeSelectView: View {
     public var body: some View {
         USScreenScaffold(branding: branding) {
             VStack(alignment: .leading, spacing: 0) {
+                UseSenseIllustrationSlot(name: .docPick)
+                    .padding(.bottom, 16)
                 Text(FlowCopyResolver.text(\.document?.selectTitle, default: "Pick a document"))
                     .font(.usDisplay(24, .bold))
                     .foregroundColor(USColors.foreground)
@@ -135,8 +137,11 @@ public struct DocumentPrimerView: View {
         self.onSecondary = onSecondary
     }
 
+    /// Our art: the photo primer, or the upload one when there is no camera.
+    var art: UseSenseArt { allowCamera ? .docCapture : .upload }
+
     public var body: some View {
-        PrimerView(
+        var primer = PrimerView(
             iconSystemName: "doc.text",
             title: FlowCopyResolver.text(
                 \.document?.primerTitle,
@@ -158,6 +163,8 @@ public struct DocumentPrimerView: View {
             brandColor: brandColor,
             branding: branding
         )
+        primer.art = art
+        return primer
     }
 
     private var noteText: String? {

@@ -345,6 +345,8 @@ enum CaptureIconTone {
 struct GuidedSheet: View {
     var icon: String?
     var iconTone: CaptureIconTone = .challenge
+    /// Art in place of the icon, on the sheet's surface.
+    var art: UseSenseArt?
     let title: String
     var message: String?
     var primary: String?
@@ -356,7 +358,11 @@ struct GuidedSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let icon {
+            if let art, let height = UseSenseIllustrationLayout.limit(cap: Self.artHeight, category: UseSenseIllustrationLayout.category) {
+                UseSenseIllustrationView(set: .core, name: art.rawValue, palette: UseSenseIllustrationPalette(theme: theme, paper: theme.surface))
+                    .frame(height: height)
+                    .frame(maxWidth: .infinity)
+            } else if let icon {
                 let ink = iconTone.ink(theme)
                 Image(systemName: icon)
                     .font(.system(size: 22, weight: .semibold))
@@ -392,6 +398,11 @@ struct GuidedSheet: View {
         .padding(8)
         .padding(.bottom, max(0, GuidedCaptureView<EmptyView>.windowInsets.bottom - 8))
     }
+}
+
+extension GuidedSheet {
+    /// The sheet sits over the scan, so its art stays small.
+    static let artHeight: CGFloat = 110
 }
 
 /// Blurred scan + a sheet, with the back button on top.
@@ -618,7 +629,8 @@ struct GuidedPageView: View {
         }
     }
 
-    /// The brand's result illustration when set, else the icon tile.
+    /// The brand's result illustration when set, else our art (scaled to
+    /// the room the words and buttons leave), else the icon tile.
     @ViewBuilder private var illustration: some View {
         if let slot = content.iconSlot, let url = theme.icon(slot) {
             AsyncImage(url: url) { image in
@@ -628,6 +640,8 @@ struct GuidedPageView: View {
             }
             .frame(width: 96, height: 96, alignment: .leading)
             .accessibilityHidden(true)
+        } else if let art = content.art, UseSenseIllustrationLayout.showsArt {
+            UseSenseIllustrationSlot(name: art, palette: UseSenseIllustrationPalette(theme: theme))
         } else {
             tile
         }
@@ -714,6 +728,9 @@ struct CaptureLoadingView: View {
             VStack(spacing: 0) {
                 CaptureLogoHeader().padding(.horizontal, 28).padding(.top, 72)
                 Spacer()
+                UseSenseIllustrationSlot(name: .gettingReady, palette: UseSenseIllustrationPalette(theme: theme))
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 24)
                 CaptureLoader()
                 Text(title)
                     .font(.usDisplay(20, .bold))

@@ -41,6 +41,8 @@ public struct FlowCopy: Codable, Equatable, Sendable {
     public var help: [String: String]?
     /// Face capture screens (BRAND-v1 section 5).
     public var capture: CaptureCopy?
+    /// Every photo and file upload (UPLOAD-v1 section 4).
+    public var upload: Upload?
 
     public struct Welcome: Codable, Equatable, Sendable {
         public var title: String?
@@ -226,7 +228,8 @@ public struct FlowCopy: Codable, Equatable, Sendable {
         privacy: Privacy? = nil,
         help: [String: String]? = nil,
         capture: CaptureCopy? = nil,
-        location: Location? = nil
+        location: Location? = nil,
+        upload: Upload? = nil
     ) {
         self.welcome = welcome
         self.buttons = buttons
@@ -241,6 +244,7 @@ public struct FlowCopy: Codable, Equatable, Sendable {
         self.privacy = privacy
         self.help = help
         self.capture = capture
+        self.upload = upload
     }
 }
 
@@ -337,7 +341,8 @@ public extension FlowCopy {
                 frontageHint: pick(high.location?.frontageHint, low.location?.frontageHint),
                 frontageDone: pick(high.location?.frontageDone, low.location?.frontageDone),
                 frontageFailed: pick(high.location?.frontageFailed, low.location?.frontageFailed)
-            )
+            ),
+            upload: Upload.merge(high: high.upload, low: low.upload)
         )
     }
 

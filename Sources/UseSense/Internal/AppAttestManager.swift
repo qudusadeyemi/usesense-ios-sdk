@@ -10,7 +10,7 @@ import CryptoKit
 
 /// The part of DCAppAttestService the SDK uses, so the key can be tested
 /// without a device.
-protocol AppAttestService: AnyObject {
+@_spi(UseSenseAddress) public protocol AppAttestService: AnyObject {
     var isSupported: Bool { get }
     func generateKey() async throws -> String
     func attestKey(_ keyId: String, clientDataHash: Data) async throws -> Data
@@ -18,7 +18,7 @@ protocol AppAttestService: AnyObject {
 }
 
 #if canImport(DeviceCheck)
-extension DCAppAttestService: AppAttestService {}
+@_spi(UseSenseAddress) extension DCAppAttestService: AppAttestService {}
 #endif
 
 /// The one App Attest key this install has, shared by the DeepSense face
@@ -35,15 +35,15 @@ extension DCAppAttestService: AppAttestService {}
 /// reused: by DeepSense on every face upload (the server registers the key
 /// for the session's organisation from it), and by the check-in's
 /// registration route when it was made over that route's client data.
-final class AppAttestKeyStore: @unchecked Sendable {
+@_spi(UseSenseAddress) public final class AppAttestKeyStore: @unchecked Sendable {
     #if canImport(Security)
-    static let shared = AppAttestKeyStore(
+    public static let shared = AppAttestKeyStore(
         keyId: KeychainHelperSecretStorage(key: "com.usesense.sdk.appAttest.keyId"),
         attestation: KeychainHelperSecretStorage(key: "com.usesense.sdk.appAttest.attestation"),
         registration: KeychainAddressSecretStorage(account: "check-in-app-attest-registration")
     )
     #else
-    static let shared = AppAttestKeyStore(keyId: InMemoryAddressSecretStorage(), attestation: InMemoryAddressSecretStorage(),
+    public static let shared = AppAttestKeyStore(keyId: InMemoryAddressSecretStorage(), attestation: InMemoryAddressSecretStorage(),
                                           registration: InMemoryAddressSecretStorage())
     #endif
 
@@ -56,7 +56,7 @@ final class AppAttestKeyStore: @unchecked Sendable {
     let registrationStorage: AddressSecretStorage
     private let gate = AsyncSerialGate()
 
-    init(keyId: AddressSecretStorage, attestation: AddressSecretStorage, registration: AddressSecretStorage) {
+    public init(keyId: AddressSecretStorage, attestation: AddressSecretStorage, registration: AddressSecretStorage) {
         self.keyIdStorage = keyId
         self.attestationStorage = attestation
         self.registrationStorage = registration
@@ -65,7 +65,7 @@ final class AppAttestKeyStore: @unchecked Sendable {
     /// Runs `body` alone: making the key and attesting it never overlap
     /// between the face capture and a check-in (two generateKey calls would
     /// leave two keys; a second attestKey on one key is refused).
-    func serialized<T>(_ body: () async throws -> T) async throws -> T {
+    public func serialized<T>(_ body: () async throws -> T) async throws -> T {
         await gate.acquire()
         do {
             let value = try await body()
@@ -77,32 +77,32 @@ final class AppAttestKeyStore: @unchecked Sendable {
         }
     }
 
-    var keyId: String? {
+    public var keyId: String? {
         guard let data = keyIdStorage.read(), let id = String(data: data, encoding: .utf8), !id.isEmpty else { return nil }
         return id
     }
 
-    func setKeyId(_ keyId: String) { keyIdStorage.write(Data(keyId.utf8)) }
+    public func setKeyId(_ keyId: String) { keyIdStorage.write(Data(keyId.utf8)) }
 
-    var attestation: Data? { attestationStorage.read() }
+    public var attestation: Data? { attestationStorage.read() }
 
-    func setAttestation(_ data: Data) { attestationStorage.write(data) }
+    public func setAttestation(_ data: Data) { attestationStorage.write(data) }
 
     /// The base64 registration attestation, when the key's attestation was
     /// made over the registration data for `keyId`.
-    func registrationAttestation(keyId: String) -> String? {
+    public func registrationAttestation(keyId: String) -> String? {
         guard let data = registrationStorage.read(), let text = String(data: data, encoding: .utf8) else { return nil }
         let parts = text.split(separator: "\n", maxSplits: 1).map(String.init)
         return parts.count == 2 && parts[0] == keyId ? parts[1] : nil
     }
 
-    func setRegistrationAttestation(keyId: String, attestation: String) {
+    public func setRegistrationAttestation(keyId: String, attestation: String) {
         registrationStorage.write(Data("\(keyId)\n\(attestation)".utf8))
     }
 
     /// Forgets the key and its attestation: the next face capture or
     /// check-in makes a new key, and both use it.
-    func reset() {
+    public func reset() {
         keyIdStorage.delete()
         attestationStorage.delete()
         registrationStorage.delete()
@@ -110,16 +110,18 @@ final class AppAttestKeyStore: @unchecked Sendable {
 }
 
 /// One holder at a time, in arrival order.
-actor AsyncSerialGate {
+@_spi(UseSenseAddress) public actor AsyncSerialGate {
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    func acquire() async {
+    public init() {}
+
+    public func acquire() async {
         guard busy else { busy = true; return }
         await withCheckedContinuation { waiters.append($0) }
     }
 
-    func release() {
+    public func release() {
         if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
     }
 }

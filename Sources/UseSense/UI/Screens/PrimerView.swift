@@ -27,6 +27,8 @@ public struct PrimerView: View {
     private let isBusy: Bool
     private let brandColor: Color
     private let branding: USBrandingHeader?
+    /// Art in place of the icon tile.
+    var art: UseSenseArt?
 
     public init(
         iconSystemName: String,
@@ -59,15 +61,20 @@ public struct PrimerView: View {
     public var body: some View {
         USScreenScaffold(branding: branding) {
             VStack(alignment: .leading, spacing: 0) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(brandColor.opacity(0.08))
-                        .frame(width: 56, height: 56)
-                    Image(systemName: iconSystemName)
-                        .font(.system(size: 28, weight: .regular))
-                        .foregroundColor(brandColor)
+                if let art, UseSenseIllustrationLayout.showsArt {
+                    UseSenseIllustrationSlot(name: art)
+                        .padding(.bottom, 20)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(brandColor.opacity(0.08))
+                            .frame(width: 56, height: 56)
+                        Image(systemName: iconSystemName)
+                            .font(.system(size: 28, weight: .regular))
+                            .foregroundColor(brandColor)
+                    }
+                    .padding(.bottom, 20)
                 }
-                .padding(.bottom, 20)
 
                 Text(title)
                     .font(.usDisplay(24, .bold))

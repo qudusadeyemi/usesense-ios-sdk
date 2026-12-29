@@ -1,7 +1,8 @@
 import CoreImage
 import ImageIO
 import XCTest
-@_spi(UseSenseAR) @testable import UseSenseSDK
+@_spi(UseSenseAddress) @testable import UseSenseSDK
+@_spi(UseSenseAR) @testable import UseSenseAddress
 @testable import UseSenseAR
 
 final class RequestLog: @unchecked Sendable {

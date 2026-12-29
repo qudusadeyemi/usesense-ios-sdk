@@ -49,14 +49,17 @@ final class DoorScanPackagingTests: XCTestCase {
         }
         let core = try XCTUnwrap(version(try read("Sources/UseSense/UseSense.swift"), after: "public static let version ="))
         XCTAssertEqual(version(try read("UseSenseAR.podspec"), after: "s.version"), core)
+        // The framework takes the core's version at build time
+        // (scripts/build-xcframeworks.sh exports USESENSE_VERSION from
+        // UseSense.version, and fails when a podspec disagrees).
         let project = try read("XCFrameworkBuild/project.yml")
         let arTarget = String(project[try XCTUnwrap(project.range(of: "\n  UseSenseAR:")).lowerBound...])
-        XCTAssertEqual(version(arTarget, after: "CFBundleShortVersionString:"), core)
-        XCTAssertEqual(version(arTarget, after: "MARKETING_VERSION:"), core)
+        XCTAssertEqual(version(arTarget, after: "CFBundleShortVersionString:"), "${USESENSE_VERSION}")
+        XCTAssertEqual(version(arTarget, after: "MARKETING_VERSION:"), "${USESENSE_VERSION}")
+        let script = try read("scripts/build-xcframeworks.sh")
+        XCTAssertTrue(script.contains("for spec in UseSenseSDK UseSenseMediaPipe UseSenseAddress UseSenseAR"))
         // The release checklist bumps UseSenseAR with the core.
-        let releasing = try read("RELEASING.md")
-        XCTAssertTrue(releasing.contains("UseSenseAR.podspec"))
-        XCTAssertTrue(releasing.contains("target `UseSenseAR`"))
+        XCTAssertTrue(try read("RELEASING.md").contains("UseSenseAR.podspec"))
     }
 
     func testNoRequiredReasonAPIsAndAnEmptyAccessedList() throws {

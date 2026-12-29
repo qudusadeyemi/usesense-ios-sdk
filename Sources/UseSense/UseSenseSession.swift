@@ -18,6 +18,8 @@ public final class UseSenseSession: @unchecked Sendable {
     var onGuideUpdate: ((GuidedCaptureUpdate) -> Void)?
     /// Guided capture: scan ring progress (called from the scan task).
     var onScanUpdate: ((ScanProgress) -> Void)?
+    /// Body bytes of the face scan upload (UPLOAD-v1 capture sheet bar).
+    var onUploadBytes: ((Int64, Int64) -> Void)?
     /// Guided extra check: what the challenge screen draws (called from the
     /// challenge task, ~20 Hz).
     var onChallengeUpdate: ((ChallengeDisplay) -> Void)?
@@ -350,6 +352,7 @@ public final class UseSenseSession: @unchecked Sendable {
             let percent = Int((Double(sent) / Double(total)) * 100)
             // Bytes moving = the upload is alive; push back the stall window.
             self?.watchdog?.kick()
+            self?.onUploadBytes?(sent, total)
             eventEmitter?.emit(.uploadProgress, data: [
                 "bytes_sent": String(sent),
                 "bytes_total": String(total),

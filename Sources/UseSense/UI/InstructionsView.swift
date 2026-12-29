@@ -13,95 +13,103 @@ struct InstructionsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 24) {
-                    Spacer().frame(height: 40)
+            GeometryReader { room in
+                ScrollView {
+                    VStack(spacing: 24) {
+                        Spacer().frame(height: 40)
 
-                    // Hero icon in tinted circle
-                    ZStack {
-                        Circle()
-                            .fill(Color.UseSense.primary.opacity(0.12))
-                            .frame(width: 96, height: 96)
+                        // Our art for the challenge, or the icon in a tinted
+                        // circle when there is no room.
+                        if UseSenseIllustrationLayout.height(available: room.size.height, category: UseSenseIllustrationLayout.category) != nil {
+                            UseSenseIllustrationHeader(UseSenseArt.challenge(challenge.challengeType), available: room.size.height)
+                                .padding(.horizontal, 24)
+                        } else {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.UseSense.primary.opacity(0.12))
+                                    .frame(width: 96, height: 96)
 
-                        Image(systemName: iconName)
-                            .font(.system(size: 40))
-                            .foregroundColor(Color.UseSense.primary)
-                    }
-
-                    // Title
-                    Text(title)
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundColor(USColors.foreground)
-                        .multilineTextAlignment(.center)
-
-                    // Subtitle
-                    Text(subtitle)
-                        .font(.system(size: 16))
-                        .foregroundColor(USColors.mutedForeground)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-
-                    // "What to expect" numbered list in gray container
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text("What to expect")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(USColors.foreground)
-
-                        ForEach(Array(instructions.enumerated()), id: \.offset) { index, instruction in
-                            HStack(alignment: .top, spacing: 12) {
-                                Text("\(index + 1)")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundColor(USColors.primaryForeground)
-                                    .frame(width: 24, height: 24)
-                                    .background(Color.UseSense.primary)
-                                    .clipShape(Circle())
-
-                                Text(instruction)
-                                    .font(.system(size: 15))
-                                    .foregroundColor(USColors.mutedForeground)
-                                    .padding(.top, 2)
+                                Image(systemName: iconName)
+                                    .font(.system(size: 40))
+                                    .foregroundColor(Color.UseSense.primary)
                             }
                         }
-                    }
-                    .padding(16)
-                    .background(USColors.secondary)
-                    .cornerRadius(12)
-                    .padding(.horizontal, 24)
 
-                    // Encryption badge
-                    HStack(spacing: 8) {
-                        Image(systemName: "lock.shield.fill")
+                        // Title
+                        Text(title)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundColor(USColors.foreground)
+                            .multilineTextAlignment(.center)
+
+                        // Subtitle
+                        Text(subtitle)
                             .font(.system(size: 16))
-                            .foregroundColor(Color.UseSense.primary)
-
-                        Text("End-to-end encrypted")
-                            .font(.system(size: 14))
                             .foregroundColor(USColors.mutedForeground)
-                    }
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 16)
-                    .background(Color.UseSense.primary.opacity(0.08))
-                    .cornerRadius(20)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
 
-                    // Continue button
-                    Button(action: {
-                        guard !continued else { return }
-                        continued = true
-                        onContinue()
-                    }) {
-                        Text("Got it - Start")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundColor(USColors.primaryForeground)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .background(Color.UseSense.primary)
-                            .cornerRadius(12)
-                    }
-                    .disabled(continued)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 8)
+                        // "What to expect" numbered list in gray container
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text("What to expect")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(USColors.foreground)
 
-                    Spacer().frame(height: 32)
+                            ForEach(Array(instructions.enumerated()), id: \.offset) { index, instruction in
+                                HStack(alignment: .top, spacing: 12) {
+                                    Text("\(index + 1)")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundColor(USColors.primaryForeground)
+                                        .frame(width: 24, height: 24)
+                                        .background(Color.UseSense.primary)
+                                        .clipShape(Circle())
+
+                                    Text(instruction)
+                                        .font(.system(size: 15))
+                                        .foregroundColor(USColors.mutedForeground)
+                                        .padding(.top, 2)
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .background(USColors.secondary)
+                        .cornerRadius(12)
+                        .padding(.horizontal, 24)
+
+                        // Encryption badge
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 16))
+                                .foregroundColor(Color.UseSense.primary)
+
+                            Text("End-to-end encrypted")
+                                .font(.system(size: 14))
+                                .foregroundColor(USColors.mutedForeground)
+                        }
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 16)
+                        .background(Color.UseSense.primary.opacity(0.08))
+                        .cornerRadius(20)
+
+                        // Continue button
+                        Button(action: {
+                            guard !continued else { return }
+                            continued = true
+                            onContinue()
+                        }) {
+                            Text("Got it - Start")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(USColors.primaryForeground)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 52)
+                                .background(Color.UseSense.primary)
+                                .cornerRadius(12)
+                        }
+                        .disabled(continued)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 8)
+
+                        Spacer().frame(height: 32)
+                    }
                 }
             }
         }

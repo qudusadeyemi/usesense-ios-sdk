@@ -1,5 +1,5 @@
 import XCTest
-@testable import UseSenseSDK
+@_spi(UseSenseAddress) @testable import UseSenseSDK
 
 /// A run parked for manual review. The server (watchtower
 /// modules/flows/runtime.ts + endpoints.ts hostedView) sets state
